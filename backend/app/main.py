@@ -1,9 +1,16 @@
 import logging
 
 from fastapi import FastAPI
+from sqlalchemy import text
 
 from app.core.config import settings
 from app.core.loader import configure_logging
+from app.database.connection import engine
+from app.database.models import Base
+from app.api.routes.auth import router as auth_router
+from app.api.routes import users
+
+
 
 
 configure_logging()
@@ -15,6 +22,14 @@ app = FastAPI(
     title=settings.app_name,
     version="0.1.0",
 )
+app.include_router(auth_router)
+app.include_router(users.router)
+
+
+@app.on_event("startup")
+async def startup():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
 
 
 @app.get("/")
@@ -31,4 +46,14 @@ async def health():
     return {
         "status": "healthy",
         "environment": settings.environment,
+    }
+
+
+@app.get("/health/db")
+async def database_health():
+    async with engine.connect() as connection:
+        await connection.execute(text("SELECT 1"))
+
+    return {
+        "database": "connected"
     }
