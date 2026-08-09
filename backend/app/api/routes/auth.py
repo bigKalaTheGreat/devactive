@@ -1,16 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.connection import get_database
 from app.database.models import User
-from app.security.password import hash_password, verify_password
 from app.security.jwt import create_access_token
+from app.security.password import hash_password, verify_password
 
 
 router = APIRouter(
     prefix="/auth",
-    tags=["Authentication"]
+    tags=["Authentication"],
 )
 
 
@@ -21,7 +22,6 @@ async def register(
     password: str,
     db: AsyncSession = Depends(get_database),
 ):
-
     existing_user = await db.execute(
         select(User).where(User.email == email)
     )
@@ -29,9 +29,8 @@ async def register(
     if existing_user.scalar_one_or_none():
         raise HTTPException(
             status_code=400,
-            detail="Email already registered"
+            detail="Email already registered",
         )
-
 
     user = User(
         email=email,
@@ -39,12 +38,10 @@ async def register(
         password_hash=hash_password(password),
     )
 
-
     db.add(user)
 
     await db.commit()
     await db.refresh(user)
-
 
     return {
         "message": "User created successfully",
@@ -52,49 +49,41 @@ async def register(
     }
 
 
-
 @router.post("/login")
 async def login(
-    email: str,
-    password: str,
+    form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_database),
 ):
-
     result = await db.execute(
-        select(User).where(User.email == email)
+        select(User).where(User.email == form_data.username)
     )
 
-
     user = result.scalar_one_or_none()
-
 
     if not user:
         raise HTTPException(
             status_code=401,
-            detail="Invalid credentials"
+            detail="Invalid credentials",
         )
 
-
     if not verify_password(
-        password,
-        user.password_hash
+        form_data.password,
+        user.password_hash,
     ):
         raise HTTPException(
             status_code=401,
-            detail="Invalid credentials"
+            detail="Invalid credentials",
         )
-
 
     token = create_access_token(
         {
             "sub": str(user.id),
             "email": user.email,
-            "type": "access"
+            "type": "access",
         }
     )
 
-
     return {
         "access_token": token,
-        "token_type": "bearer"
+        "token_type": "bearer",
     }
