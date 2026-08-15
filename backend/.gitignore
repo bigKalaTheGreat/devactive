@@ -1,1 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Environment variables
 .env
+*.env
+
+# IDE
+.vscode/
+.idea/
