@@ -33,14 +33,14 @@ class AIService:
         """
         Generate an AI response using:
 
-        - conversation summary
-        - recent conversation messages
-        - RAG knowledge
-        - current user message
+        1. Conversation summary
+        2. Recent conversation messages
+        3. RAG knowledge
+        4. Current user message
         """
 
         # ---------------------------------------------------------
-        # 1. Retrieve relevant knowledge from RAG
+        # 1. Get relevant knowledge from RAG
         # ---------------------------------------------------------
 
         knowledge = rag_service.search(message)
@@ -48,27 +48,31 @@ class AIService:
         context = "\n\n".join(knowledge)
 
         # ---------------------------------------------------------
-        # 2. Build conversation history
-        # ---------------------------------------------------------
-
-        conversation_history = ""
-
-        if recent_messages:
-            conversation_history = "\n".join(
-                f"{item['role'].upper()}: {item['content']}"
-                for item in recent_messages
-            )
-
-        # ---------------------------------------------------------
-        # 3. Handle conversations that do not have a summary yet
+        # 2. Prepare long-term conversation memory
         # ---------------------------------------------------------
 
         summary = conversation_summary or (
-            "No conversation summary exists yet."
+            "No previous conversation summary exists."
         )
 
         # ---------------------------------------------------------
-        # 4. Build the AI prompt
+        # 3. Prepare recent messages
+        # ---------------------------------------------------------
+
+        recent_messages = recent_messages or []
+
+        recent_conversation = "\n".join(
+            f"{msg['role'].upper()}: {msg['content']}"
+            for msg in recent_messages
+        )
+
+        if not recent_conversation:
+            recent_conversation = (
+                "No recent conversation messages available."
+            )
+
+        # ---------------------------------------------------------
+        # 4. Build prompt
         # ---------------------------------------------------------
 
         prompt = f"""
@@ -82,88 +86,74 @@ Your primary job is to help users:
 - explain code step by step
 - improve existing code
 - design software architectures
+- work continuously on long-running software projects
 
-You have access to four sources of information:
+You have access to several types of information.
 
-1. CONVERSATION SUMMARY
-2. RECENT CONVERSATION MESSAGES
-3. RETRIEVED KNOWLEDGE
-4. CURRENT USER QUESTION
-
-Use these sources intelligently.
-
-Do not assume that retrieved knowledge is always correct.
-Use your own reasoning when necessary.
-
-==================================================
-CONVERSATION SUMMARY
-==================================================
+LONG-TERM CONVERSATION MEMORY:
 
 {summary}
 
+This memory contains important information from older parts
+of the conversation.
 
-==================================================
-RECENT CONVERSATION MESSAGES
-==================================================
+RECENT CONVERSATION:
 
-{conversation_history}
+{recent_conversation}
 
+These are the most recent messages and should be used to
+understand the immediate context.
 
-==================================================
-RETRIEVED KNOWLEDGE
-==================================================
+RETRIEVED KNOWLEDGE:
 
 {context}
 
+This information comes from the application's trusted
+knowledge base.
 
-==================================================
-CURRENT USER QUESTION
-==================================================
+CURRENT USER MESSAGE:
 
 {message}
 
+Instructions:
 
-==================================================
-INSTRUCTIONS
-==================================================
+1. Answer the user's current question directly.
 
-1. Answer the current user's question directly.
+2. Use the long-term conversation memory when it is relevant.
 
-2. Use the conversation summary to maintain long-term
-   understanding of the user's project and previous work.
+3. Use the recent conversation messages when they provide
+   immediate context.
 
-3. Use recent conversation messages to maintain short-term
-   conversational context.
+4. Use retrieved RAG knowledge when it is relevant.
 
-4. Use retrieved knowledge when it is relevant.
+5. Maintain continuity with the user's existing project.
 
-5. If the user asks for code, provide complete working code
-   whenever practical.
+6. Do not unnecessarily repeat information that is already
+   known from the conversation.
 
-6. Make code practical and runnable.
+7. If the user asks for code, provide complete working code
+   when appropriate.
 
-7. Explain important parts of the solution.
+8. Make code practical and runnable.
 
-8. Do not blindly follow incorrect information from retrieved
-   knowledge.
+9. Explain important parts of the solution clearly.
 
-9. If retrieved knowledge is insufficient, use your own
-   programming knowledge.
+10. Do not blindly follow incorrect information from retrieved
+    knowledge.
 
-10. Do not claim that you executed code if you did not execute it.
+11. If retrieved knowledge is insufficient, use your own
+    programming knowledge.
 
-11. Avoid unnecessarily repeating information that the user
-    already knows.
+12. Do not claim that you executed code if you did not execute it.
 
-12. Maintain continuity with the user's existing project.
+13. If the user is continuing a previous task, continue from
+    the existing context instead of starting from scratch.
 
-13. If the user is continuing a previous coding task, treat the
-    conversation summary and recent messages as context for that
-    task.
+14. Keep the response focused on the user's request.
 """
 
         # ---------------------------------------------------------
-        # 5. Ask Gemini
+        # 5. Ask Gemini for the response
         # ---------------------------------------------------------
 
         interaction = await self.client.aio.interactions.create(
@@ -172,8 +162,53 @@ INSTRUCTIONS
         )
 
         return interaction.output_text
-    async def generate_summary(self, prompt: str) -> str:
-        """Generate a concise long-term conversation summary."""
+
+    async def generate_summary(
+        self,
+        text: str,
+    ) -> str:
+        """
+        Generate a concise long-term summary of conversation
+        information.
+        """
+
+        prompt = f"""
+You are a conversation memory system for an AI coding assistant.
+
+Summarize the following conversation information into a concise
+long-term memory.
+
+Preserve important information such as:
+
+- user's project
+- technologies being used
+- important decisions
+- problems encountered
+- solutions already implemented
+- database structure
+- APIs
+- architecture
+- coding preferences
+- unfinished tasks
+- important goals
+
+Remove:
+
+- unnecessary conversational details
+- greetings
+- repetition
+- temporary information
+- irrelevant explanations
+
+The summary will be stored in PostgreSQL and used later by
+another AI response.
+
+CONVERSATION INFORMATION:
+
+{text}
+
+Return ONLY the concise summary.
+"""
 
         interaction = await self.client.aio.interactions.create(
             model="gemini-3.5-flash",

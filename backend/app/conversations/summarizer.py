@@ -164,4 +164,4 @@ Return ONLY the updated summary.
         await db.refresh(conversation)
 
 
-conversation_summarizer = ConversationSummarizer()
+conversation_summarizer = ConversationSummarizer(

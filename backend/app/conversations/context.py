@@ -5,19 +5,19 @@ from app.database.models import Conversation, Message
 
 
 class ConversationContextService:
-    """Builds the context that will be sent to the AI."""
+    """Builds the context sent to the AI assistant."""
 
-    def __init__(self, recent_message_limit: int = 20):
-        self.recent_message_limit = recent_message_limit
+    RECENT_MESSAGE_LIMIT = 10
 
     async def get_context(
         self,
         conversation_id: int,
         db: AsyncSession,
     ) -> dict:
-        """Retrieve summary and recent messages for a conversation."""
+        # ---------------------------------------------------------
+        # 1. Get the conversation
+        # ---------------------------------------------------------
 
-        # Get the conversation
         result = await db.execute(
             select(Conversation).where(
                 Conversation.id == conversation_id
@@ -28,38 +28,49 @@ class ConversationContextService:
 
         if conversation is None:
             return {
-                "summary": None,
+                "summary": "",
                 "messages": [],
             }
 
-        # Get the most recent messages
+        # ---------------------------------------------------------
+        # 2. Get recent messages
+        # ---------------------------------------------------------
+
         result = await db.execute(
             select(Message)
             .where(
                 Message.conversation_id == conversation_id
             )
-            .order_by(Message.created_at.desc())
-            .limit(self.recent_message_limit)
+            .order_by(Message.id.desc())
+            .limit(self.RECENT_MESSAGE_LIMIT)
         )
 
-        messages = result.scalars().all()
+        recent_messages = result.scalars().all()
 
-        # We queried newest first, but Gemini should receive
-        # the conversation in chronological order.
-        messages.reverse()
+        # We queried newest first, so reverse them before
+        # sending them to Gemini.
+        recent_messages.reverse()
+
+        # ---------------------------------------------------------
+        # 3. Convert messages into a simple structure
+        # ---------------------------------------------------------
+
+        messages = [
+            {
+                "role": message.role,
+                "content": message.content,
+            }
+            for message in recent_messages
+        ]
+
+        # ---------------------------------------------------------
+        # 4. Return long-term + short-term memory
+        # ---------------------------------------------------------
 
         return {
-            "summary": conversation.summary,
-            "messages": [
-                {
-                    "role": message.role,
-                    "content": message.content,
-                }
-                for message in messages
-            ],
+            "summary": conversation.summary or "",
+            "messages": messages,
         }
 
 
-conversation_context_service = ConversationContextService(
-    recent_message_limit=20
-)
+conversation_context_service = ConversationContextService()
