@@ -8,6 +8,8 @@ from app.security.dependencies import get_current_user
 from app.users.types import BaseUser
 from app.messages.types import MessageCreate
 from app.ai.service import ai_service
+from app.conversations.context import conversation_context_service
+from app.conversations.summarizer import conversation_summarizer
 
 
 router = APIRouter(
@@ -23,9 +25,9 @@ async def create_message(
     current_user: BaseUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_database),
 ):
-    # -----------------------------------------
-    # 1. Find the conversation
-    # -----------------------------------------
+    # ---------------------------------------------------------
+    # 1. Make sure the conversation belongs to the current user
+    # ---------------------------------------------------------
 
     result = await db.execute(
         select(Conversation).where(
@@ -42,31 +44,9 @@ async def create_message(
             detail="Conversation not found",
         )
 
-    # -----------------------------------------
-    # 2. Load previous conversation messages
-    # -----------------------------------------
-
-    result = await db.execute(
-        select(Message)
-        .where(
-            Message.conversation_id == conversation.id
-        )
-        .order_by(Message.created_at.asc())
-    )
-
-    previous_messages = result.scalars().all()
-
-    conversation_history = [
-        {
-            "role": message.role,
-            "content": message.content,
-        }
-        for message in previous_messages
-    ]
-
-    # -----------------------------------------
-    # 3. Save the new user message
-    # -----------------------------------------
+    # ---------------------------------------------------------
+    # 2. Save the user's message
+    # ---------------------------------------------------------
 
     user_message = Message(
         conversation_id=conversation.id,
@@ -79,18 +59,30 @@ async def create_message(
     await db.commit()
     await db.refresh(user_message)
 
-    # -----------------------------------------
-    # 4. Generate AI response
-    # -----------------------------------------
+    # ---------------------------------------------------------
+    # 3. Get conversation memory
+    # ---------------------------------------------------------
+
+    conversation_context = (
+        await conversation_context_service.get_context(
+            conversation_id=conversation.id,
+            db=db,
+        )
+    )
+
+    # ---------------------------------------------------------
+    # 4. Generate AI response using memory
+    # ---------------------------------------------------------
 
     ai_response = await ai_service.generate_response(
         message=message_data.content,
-        conversation_history=conversation_history,
+        conversation_summary=conversation_context["summary"],
+        recent_messages=conversation_context["messages"],
     )
 
-    # -----------------------------------------
+    # ---------------------------------------------------------
     # 5. Save AI response
-    # -----------------------------------------
+    # ---------------------------------------------------------
 
     assistant_message = Message(
         conversation_id=conversation.id,
@@ -102,10 +94,17 @@ async def create_message(
 
     await db.commit()
     await db.refresh(assistant_message)
-
-    # -----------------------------------------
+    if await conversation_summarizer.should_summarize(
+        conversation.id,
+        db,
+    ):
+        await conversation_summarizer.summarize(
+            conversation,
+            db,
+        )    
+    # ---------------------------------------------------------
     # 6. Return both messages
-    # -----------------------------------------
+    # ---------------------------------------------------------
 
     return {
         "user_message": {
@@ -131,9 +130,9 @@ async def get_messages(
     current_user: BaseUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_database),
 ):
-    # -----------------------------------------
-    # 1. Verify conversation ownership
-    # -----------------------------------------
+    # ---------------------------------------------------------
+    # 1. Make sure the conversation belongs to the current user
+    # ---------------------------------------------------------
 
     result = await db.execute(
         select(Conversation).where(
@@ -150,9 +149,9 @@ async def get_messages(
             detail="Conversation not found",
         )
 
-    # -----------------------------------------
-    # 2. Get all messages
-    # -----------------------------------------
+    # ---------------------------------------------------------
+    # 2. Retrieve messages
+    # ---------------------------------------------------------
 
     result = await db.execute(
         select(Message)
@@ -164,9 +163,9 @@ async def get_messages(
 
     messages = result.scalars().all()
 
-    # -----------------------------------------
+    # ---------------------------------------------------------
     # 3. Return messages
-    # -----------------------------------------
+    # ---------------------------------------------------------
 
     return [
         {

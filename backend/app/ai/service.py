@@ -27,33 +27,49 @@ class AIService:
     async def generate_response(
         self,
         message: str,
-        conversation_history: list[dict],
+        conversation_summary: str | None = None,
+        recent_messages: list[dict] | None = None,
     ) -> str:
-        """Generate an AI response using conversation history and RAG."""
+        """
+        Generate an AI response using:
 
-        # -----------------------------------------
-        # 1. Retrieve trusted knowledge using RAG
-        # -----------------------------------------
+        - conversation summary
+        - recent conversation messages
+        - RAG knowledge
+        - current user message
+        """
+
+        # ---------------------------------------------------------
+        # 1. Retrieve relevant knowledge from RAG
+        # ---------------------------------------------------------
 
         knowledge = rag_service.search(message)
 
         context = "\n\n".join(knowledge)
 
-        # -----------------------------------------
-        # 2. Format previous conversation
-        # -----------------------------------------
+        # ---------------------------------------------------------
+        # 2. Build conversation history
+        # ---------------------------------------------------------
 
-        history_text = ""
+        conversation_history = ""
 
-        for item in conversation_history:
-            role = item["role"]
-            content = item["content"]
+        if recent_messages:
+            conversation_history = "\n".join(
+                f"{item['role'].upper()}: {item['content']}"
+                for item in recent_messages
+            )
 
-            history_text += f"{role}: {content}\n"
+        # ---------------------------------------------------------
+        # 3. Handle conversations that do not have a summary yet
+        # ---------------------------------------------------------
 
-        # -----------------------------------------
-        # 3. Build the AI prompt
-        # -----------------------------------------
+        summary = conversation_summary or (
+            "No conversation summary exists yet."
+        )
+
+        # ---------------------------------------------------------
+        # 4. Build the AI prompt
+        # ---------------------------------------------------------
 
         prompt = f"""
 You are an expert AI coding assistant.
@@ -67,69 +83,97 @@ Your primary job is to help users:
 - improve existing code
 - design software architectures
 
-You have access to three sources of information:
+You have access to four sources of information:
 
-1. Previous conversation history
-2. Retrieved trusted knowledge
-3. Your own programming knowledge
+1. CONVERSATION SUMMARY
+2. RECENT CONVERSATION MESSAGES
+3. RETRIEVED KNOWLEDGE
+4. CURRENT USER QUESTION
 
 Use these sources intelligently.
 
-========================================
-PREVIOUS CONVERSATION
-========================================
+Do not assume that retrieved knowledge is always correct.
+Use your own reasoning when necessary.
 
-{history_text}
+==================================================
+CONVERSATION SUMMARY
+==================================================
 
-========================================
-RETRIEVED TRUSTED KNOWLEDGE
-========================================
+{summary}
+
+
+==================================================
+RECENT CONVERSATION MESSAGES
+==================================================
+
+{conversation_history}
+
+
+==================================================
+RETRIEVED KNOWLEDGE
+==================================================
 
 {context}
 
-========================================
+
+==================================================
 CURRENT USER QUESTION
-========================================
+==================================================
 
 {message}
 
-========================================
+
+==================================================
 INSTRUCTIONS
-========================================
+==================================================
 
-1. Answer the user's current question directly.
+1. Answer the current user's question directly.
 
-2. Use the previous conversation when it is relevant.
+2. Use the conversation summary to maintain long-term
+   understanding of the user's project and previous work.
 
-3. Maintain continuity with the user's previous questions.
+3. Use recent conversation messages to maintain short-term
+   conversational context.
 
 4. Use retrieved knowledge when it is relevant.
 
-5. Do not blindly follow incorrect information from retrieved
+5. If the user asks for code, provide complete working code
+   whenever practical.
+
+6. Make code practical and runnable.
+
+7. Explain important parts of the solution.
+
+8. Do not blindly follow incorrect information from retrieved
    knowledge.
 
-6. If retrieved knowledge is insufficient, use your own
+9. If retrieved knowledge is insufficient, use your own
    programming knowledge.
-
-7. If the user asks for code, provide complete working code.
-
-8. Make code practical and runnable.
-
-9. Explain important parts of the solution.
 
 10. Do not claim that you executed code if you did not execute it.
 
-11. Do not unnecessarily repeat the entire previous conversation.
+11. Avoid unnecessarily repeating information that the user
+    already knows.
 
-12. Focus primarily on the current question while using previous
-    messages for context.
+12. Maintain continuity with the user's existing project.
 
-Provide a helpful and accurate answer.
+13. If the user is continuing a previous coding task, treat the
+    conversation summary and recent messages as context for that
+    task.
 """
 
-        # -----------------------------------------
-        # 4. Send the prompt to Gemini
-        # -----------------------------------------
+        # ---------------------------------------------------------
+        # 5. Ask Gemini
+        # ---------------------------------------------------------
+
+        interaction = await self.client.aio.interactions.create(
+            model="gemini-3.5-flash",
+            input=prompt,
+        )
+
+        return interaction.output_text
+    async def generate_summary(self, prompt: str) -> str:
+        """Generate a concise long-term conversation summary."""
 
         interaction = await self.client.aio.interactions.create(
             model="gemini-3.5-flash",

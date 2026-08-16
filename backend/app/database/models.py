@@ -1,7 +1,5 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, String
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -63,6 +61,7 @@ class User(Base):
         nullable=False,
     )
 
+
 class Conversation(Base):
     __tablename__ = "conversations"
 
@@ -80,6 +79,20 @@ class Conversation(Base):
     title: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
+    )
+
+    # Long-term compressed memory of the conversation.
+    summary: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    # ID of the last message included in the summary.
+    # This prevents us from summarizing the same messages repeatedly.
+    summary_message_id: Mapped[int | None] = mapped_column(
+        ForeignKey("messages.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
     )
 
     created_at: Mapped[datetime] = mapped_column(
