@@ -11,39 +11,40 @@ class ConversationSummarizer:
     SUMMARY_THRESHOLD = 20
     SUMMARY_BATCH_SIZE = 20
 
-async def should_summarize(
-    self,
-    conversation_id: int,
-    db: AsyncSession,
-) -> bool:
-    """
-    Determine whether enough unsummarized messages exist
-    to create or update the conversation summary.
-    """
+    async def should_summarize(
+        self,
+        conversation_id: int,
+        db: AsyncSession,
+    ) -> bool:
+        """
+        Determine whether enough unsummarized messages exist
+        to create or update the conversation summary.
+        """
 
-    result = await db.execute(
-        select(Conversation.summary_message_id).where(
-            Conversation.id == conversation_id
-        )
-    )
-
-    summary_message_id = result.scalar_one_or_none()
-
-    query = select(Message).where(
-        Message.conversation_id == conversation_id
-    )
-
-    if summary_message_id is not None:
-        query = query.where(
-            Message.id > summary_message_id
+        result = await db.execute(
+            select(Conversation.summary_message_id).where(
+                Conversation.id == conversation_id
+            )
         )
 
-    result = await db.execute(query)
+        summary_message_id = result.scalar_one_or_none()
 
-    messages = result.scalars().all()
+        query = select(Message).where(
+            Message.conversation_id == conversation_id
+        )
 
-    return len(messages) >= self.SUMMARY_THRESHOLD
-async def summarize(
+        if summary_message_id is not None:
+            query = query.where(
+                Message.id > summary_message_id
+            )
+
+        result = await db.execute(query)
+
+        messages = result.scalars().all()
+
+        return len(messages) >= self.SUMMARY_THRESHOLD
+
+    async def summarize(
         self,
         conversation: Conversation,
         db: AsyncSession,
