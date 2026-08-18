@@ -43,8 +43,7 @@ async def should_summarize(
     messages = result.scalars().all()
 
     return len(messages) >= self.SUMMARY_THRESHOLD
-
-    async def summarize(
+async def summarize(
         self,
         conversation: Conversation,
         db: AsyncSession,
@@ -164,4 +163,4 @@ Return ONLY the updated summary.
         await db.refresh(conversation)
 
 
-conversation_summarizer = ConversationSummarizer(
+conversation_summarizer = ConversationSummarizer()
