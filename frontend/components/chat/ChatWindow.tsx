@@ -1,56 +1,148 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import MessageInput from "./MessageInput";
 import MessageList, { Message } from "./MessageList";
 
+import {
+  getConversations,
+  createConversation,
+} from "../../lib/api/conversations";
+
+import {
+  getMessages,
+  sendMessage,
+} from "../../lib/api/messages";
+
+import { getToken } from "../../lib/auth/storage";
+
 export default function ChatWindow() {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: 1,
-      role: "assistant",
-      content:
-        "Hello John 👋. I'm your AI assistant. How can I help you today?",
-    },
-    {
-      id: 2,
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [conversationId, setConversationId] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    async function loadConversation() {
+      try {
+        const token = getToken();
+
+        if (!token) {
+          console.error("No access token found.");
+          return;
+        }
+
+        const conversations = await getConversations(token);
+
+        let conversation;
+
+        if (conversations.length > 0) {
+          conversation = conversations[0];
+        } else {
+          conversation = await createConversation(token);
+        }
+
+        setConversationId(conversation.id);
+
+        const existingMessages = await getMessages(
+          conversation.id,
+          token,
+        );
+
+        setMessages(
+          existingMessages.map((message) => ({
+            id: message.id,
+            role: message.role,
+            content: message.content,
+          })),
+        );
+      } catch (error) {
+        console.error(
+          "Failed to load conversation:",
+          error,
+        );
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    loadConversation();
+  }, []);
+
+  async function handleSend(message: string) {
+    const token = getToken();
+
+    if (!token) {
+      console.error("No access token found.");
+      return;
+    }
+
+    if (!conversationId) {
+      console.error("No conversation selected.");
+      return;
+    }
+
+    const temporaryUserMessage: Message = {
+      id: Date.now(),
       role: "user",
-      content: "Explain generators in Python.",
-    },
-    {
-      id: 3,
-      role: "assistant",
-      content:
-        "Generators are a way to produce values lazily. Instead of creating all the values in memory at once, a generator produces one value at a time using the yield keyword.",
-    },
-  ]);
-
-  function handleSend(message: string) {
-  const userMessage: Message = {
-    id: Date.now(),
-    role: "user",
-    content: message,
-  };
-
-  setMessages((currentMessages) => [
-    ...currentMessages,
-    userMessage,
-  ]);
-
-  setTimeout(() => {
-    const assistantMessage: Message = {
-      id: Date.now() + 1,
-      role: "assistant",
-      content: `You said: "${message}"`,
+      content: message,
     };
 
     setMessages((currentMessages) => [
       ...currentMessages,
-      assistantMessage,
+      temporaryUserMessage,
     ]);
-  }, 800);
-}
+
+    setSending(true);
+
+    try {
+      const response = await sendMessage(
+        conversationId,
+        message,
+        token,
+      );
+
+      setMessages((currentMessages) => [
+        ...currentMessages.filter(
+          (msg) => msg.id !== temporaryUserMessage.id,
+        ),
+        {
+          id: response.user_message.id,
+          role: response.user_message.role,
+          content: response.user_message.content,
+        },
+        {
+          id: response.assistant_message.id,
+          role: response.assistant_message.role,
+          content: response.assistant_message.content,
+        },
+      ]);
+    } catch (error) {
+      console.error(
+        "Failed to send message:",
+        error,
+      );
+
+      setMessages((currentMessages) =>
+        currentMessages.filter(
+          (msg) => msg.id !== temporaryUserMessage.id,
+        ),
+      );
+    } finally {
+      setSending(false);
+    }
+  }
+
+  if (loading) {
+    return (
+      <main className="flex min-w-0 flex-1 items-center justify-center bg-white">
+        <p className="text-sm text-gray-500">
+          Loading conversation...
+        </p>
+      </main>
+    );
+  }
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-white">
