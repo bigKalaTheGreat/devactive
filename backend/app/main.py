@@ -27,8 +27,6 @@ app = FastAPI(
 )
 app.include_router(auth_router)
 app.include_router(users.router)
-app.include_router(auth_router)
-app.include_router(users.router)
 app.include_router(conversations.router)
 app.include_router(messages.router)
 
