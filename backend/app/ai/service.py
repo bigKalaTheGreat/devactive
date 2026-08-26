@@ -1,3 +1,4 @@
+from app.ai.agent.router import agent_router
 import os
 
 from dotenv import load_dotenv
@@ -58,6 +59,7 @@ class AIService:
         """
         Generate a response using DevActive's context pipeline.
         """
+        intent = agent_router.classify(message)
 
         # ---------------------------------------------------------
         # 1. Retrieve trusted knowledge
@@ -130,6 +132,10 @@ RETRIEVED KNOWLEDGE:
 
 {context}
 
+REQUEST TYPE:
+
+{intent.value}
+
 CURRENT USER MESSAGE:
 
 {message}
@@ -166,6 +172,17 @@ Instructions:
     starting over.
 
 13. Keep the answer focused on the user's request.
+14. Use the REQUEST TYPE to determine what capabilities should
+    eventually be used to answer the request.
+
+15. For LIVE_INFORMATION requests, do not invent current facts.
+    DevActive will eventually use a live information tool.
+
+16. For TOOL_REQUIRED requests, identify the tool that would
+    be appropriate before attempting the task.
+
+17. For CODING requests, prioritize accurate technical reasoning,
+    teaching, debugging, and practical implementation.
 """
 
         # ---------------------------------------------------------
