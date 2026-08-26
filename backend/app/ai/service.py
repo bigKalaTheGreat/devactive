@@ -1,8 +1,9 @@
 import os
 
 from dotenv import load_dotenv
-from google import genai
 
+from app.ai.providers.base import AIProvider
+from app.ai.providers.gemini import GeminiProvider
 from app.rag.service import rag_service
 
 
@@ -10,18 +11,42 @@ load_dotenv()
 
 
 class AIService:
-    """Service responsible for generating AI assistant responses."""
+    """
+    DevActive AI orchestration layer.
+
+    The service is responsible for assembling:
+    - RAG knowledge
+    - conversation memory
+    - recent conversation
+    - user request
+
+    The actual response generation is delegated to an AI provider.
+
+    This allows DevActive to move from Gemini to a local model
+    without redesigning the rest of the application.
+    """
 
     def __init__(self):
-        api_key = os.getenv("GEMINI_API_KEY")
+        self.provider: AIProvider = self._create_provider()
 
-        if not api_key:
-            raise ValueError(
-                "GEMINI_API_KEY is not set in the environment."
-            )
+    def _create_provider(self) -> AIProvider:
+        """
+        Select the active AI provider.
 
-        self.client = genai.Client(
-            api_key=api_key
+        For now Gemini is the provider because a local model
+        is not installed yet.
+        """
+
+        provider = os.getenv(
+            "AI_PROVIDER",
+            "gemini",
+        ).lower()
+
+        if provider == "gemini":
+            return GeminiProvider()
+
+        raise ValueError(
+            f"Unsupported AI provider: {provider}"
         )
 
     async def generate_response(
@@ -31,24 +56,22 @@ class AIService:
         recent_messages: list[dict] | None = None,
     ) -> str:
         """
-        Generate an AI response using:
-
-        1. Conversation summary
-        2. Recent conversation messages
-        3. RAG knowledge
-        4. Current user message
+        Generate a response using DevActive's context pipeline.
         """
 
         # ---------------------------------------------------------
-        # 1. Get relevant knowledge from RAG
+        # 1. Retrieve trusted knowledge
         # ---------------------------------------------------------
 
         knowledge = rag_service.search(message)
 
         context = "\n\n".join(knowledge)
 
+        if not context:
+            context = "No relevant knowledge was retrieved."
+
         # ---------------------------------------------------------
-        # 2. Prepare long-term conversation memory
+        # 2. Long-term memory
         # ---------------------------------------------------------
 
         summary = conversation_summary or (
@@ -56,7 +79,7 @@ class AIService:
         )
 
         # ---------------------------------------------------------
-        # 3. Prepare recent messages
+        # 3. Recent conversation
         # ---------------------------------------------------------
 
         recent_messages = recent_messages or []
@@ -72,13 +95,13 @@ class AIService:
             )
 
         # ---------------------------------------------------------
-        # 4. Build prompt
+        # 4. Build DevActive context
         # ---------------------------------------------------------
 
         prompt = f"""
-You are an expert AI coding assistant.
+You are DevActive, an AI coding assistant.
 
-Your primary job is to help users:
+Your purpose is to help users:
 
 - understand programming concepts
 - debug code
@@ -88,28 +111,24 @@ Your primary job is to help users:
 - design software architectures
 - work continuously on long-running software projects
 
-You have access to several types of information.
+You have access to:
+
+1. Long-term conversation memory
+2. Recent conversation messages
+3. Retrieved trusted knowledge
+4. Your underlying reasoning capability
 
 LONG-TERM CONVERSATION MEMORY:
 
 {summary}
 
-This memory contains important information from older parts
-of the conversation.
-
 RECENT CONVERSATION:
 
 {recent_conversation}
 
-These are the most recent messages and should be used to
-understand the immediate context.
-
 RETRIEVED KNOWLEDGE:
 
 {context}
-
-This information comes from the application's trusted
-knowledge base.
 
 CURRENT USER MESSAGE:
 
@@ -117,105 +136,88 @@ CURRENT USER MESSAGE:
 
 Instructions:
 
-1. Answer the user's current question directly.
+1. Answer the current question directly.
 
-2. Use the long-term conversation memory when it is relevant.
+2. Maintain continuity with the conversation.
 
-3. Use the recent conversation messages when they provide
-   immediate context.
+3. Use long-term memory when relevant.
 
-4. Use retrieved RAG knowledge when it is relevant.
+4. Use recent messages when relevant.
 
-5. Maintain continuity with the user's existing project.
+5. Use retrieved knowledge when relevant.
 
-6. Do not unnecessarily repeat information that is already
-   known from the conversation.
+6. Do not blindly trust retrieved knowledge if it conflicts
+   with established facts.
 
-7. If the user asks for code, provide complete working code
-   when appropriate.
+7. If the retrieved knowledge is insufficient, use your
+   reasoning and programming knowledge.
 
-8. Make code practical and runnable.
+8. If the user asks for code, provide practical,
+   complete, runnable code when appropriate.
 
-9. Explain important parts of the solution clearly.
+9. Explain important parts clearly.
 
-10. Do not blindly follow incorrect information from retrieved
-    knowledge.
+10. Do not claim that you executed code unless you actually did.
 
-11. If retrieved knowledge is insufficient, use your own
-    programming knowledge.
+11. Do not unnecessarily repeat information already known.
 
-12. Do not claim that you executed code if you did not execute it.
+12. If the user is continuing an existing development task,
+    continue from the existing architecture instead of
+    starting over.
 
-13. If the user is continuing a previous task, continue from
-    the existing context instead of starting from scratch.
-
-14. Keep the response focused on the user's request.
+13. Keep the answer focused on the user's request.
 """
 
         # ---------------------------------------------------------
-        # 5. Ask Gemini for the response
+        # 5. Generate through the selected provider
         # ---------------------------------------------------------
 
-        interaction = await self.client.aio.interactions.create(
-            model="gemini-3.5-flash",
-            input=prompt,
-        )
-
-        return interaction.output_text
+        return await self.provider.generate(prompt)
 
     async def generate_summary(
         self,
         text: str,
     ) -> str:
         """
-        Generate a concise long-term summary of conversation
-        information.
+        Generate a long-term conversation summary.
         """
 
         prompt = f"""
-You are a conversation memory system for an AI coding assistant.
+You are DevActive's conversation memory system.
 
-Summarize the following conversation information into a concise
-long-term memory.
+Create a concise long-term memory from the conversation below.
 
 Preserve important information such as:
 
 - user's project
-- technologies being used
+- technologies
+- architecture
 - important decisions
 - problems encountered
-- solutions already implemented
+- solutions implemented
 - database structure
 - APIs
-- architecture
 - coding preferences
 - unfinished tasks
 - important goals
 
 Remove:
 
-- unnecessary conversational details
 - greetings
 - repetition
-- temporary information
+- temporary details
 - irrelevant explanations
 
-The summary will be stored in PostgreSQL and used later by
-another AI response.
+The memory will be stored and used by DevActive later.
 
-CONVERSATION INFORMATION:
+CONVERSATION:
 
 {text}
 
 Return ONLY the concise summary.
 """
 
-        interaction = await self.client.aio.interactions.create(
-            model="gemini-3.5-flash",
-            input=prompt,
-        )
-
-        return interaction.output_text
+        return await self.provider.generate(prompt)
 
 
 ai_service = AIService()
