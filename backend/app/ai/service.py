@@ -1,11 +1,12 @@
-from app.ai.agent.router import agent_router
 import os
 
 from dotenv import load_dotenv
 
+from app.ai.orchestrator import orchestrator, Decision
 from app.ai.providers.base import AIProvider
 from app.ai.providers.gemini import GeminiProvider
 from app.rag.service import rag_service
+from app.tools.executor import tool_executor
 
 
 load_dotenv()
@@ -13,18 +14,20 @@ load_dotenv()
 
 class AIService:
     """
-    DevActive AI orchestration layer.
+    DevActive AI orchestration and response-generation service.
 
-    The service is responsible for assembling:
-    - RAG knowledge
+    DevActive is designed as a reasoning system that can combine:
+
     - conversation memory
-    - recent conversation
-    - user request
+    - trusted knowledge
+    - external tools
+    - live information
+    - model reasoning
 
-    The actual response generation is delegated to an AI provider.
+    Gemini is currently the response-generation provider.
 
-    This allows DevActive to move from Gemini to a local model
-    without redesigning the rest of the application.
+    The rest of the architecture remains provider-independent so
+    a local model can eventually become the reasoning engine.
     """
 
     def __init__(self):
@@ -32,10 +35,7 @@ class AIService:
 
     def _create_provider(self) -> AIProvider:
         """
-        Select the active AI provider.
-
-        For now Gemini is the provider because a local model
-        is not installed yet.
+        Create the currently configured response provider.
         """
 
         provider = os.getenv(
@@ -57,23 +57,123 @@ class AIService:
         recent_messages: list[dict] | None = None,
     ) -> str:
         """
-        Generate a response using DevActive's context pipeline.
+        Process a user request through DevActive's capability
+        pipeline and generate the final response.
+
+        Pipeline:
+
+            User request
+                  ↓
+            Orchestrator
+                  ↓
+        ┌─────────┼─────────┐
+        ↓         ↓         ↓
+       RAG       Tools    Direct
+        │         │         │
+        └─────────┼─────────┘
+                  ↓
+              AI Provider
+                  ↓
+            Final response
         """
-        intent = agent_router.classify(message)
 
         # ---------------------------------------------------------
-        # 1. Retrieve trusted knowledge
+        # 1. Determine required capability
         # ---------------------------------------------------------
 
-        knowledge = rag_service.search(message)
+        routing = orchestrator.decide(message)
+
+        print(
+            f"[DevActive] Decision: {routing.decision.value} "
+            f"| Reason: {routing.reason}"
+        )
+
+        # ---------------------------------------------------------
+        # 2. Retrieve trusted knowledge
+        # ---------------------------------------------------------
+
+        knowledge: list[str] = []
+
+        if routing.decision == Decision.KNOWLEDGE:
+            knowledge = rag_service.search(message)
+
+        # ---------------------------------------------------------
+        # 3. Execute required tools
+        # ---------------------------------------------------------
+
+        tool_results = []
+
+        if routing.decision == Decision.WEB_SEARCH:
+            tool_name = getattr(
+                routing,
+                "tool_name",
+                None,
+            )
+
+            if tool_name:
+                result = await tool_executor.execute(
+                    tool_name,
+                    query=message,
+                )
+
+                tool_results.append(result)
+
+        # ---------------------------------------------------------
+        # 4. Prepare knowledge context
+        # ---------------------------------------------------------
 
         context = "\n\n".join(knowledge)
 
         if not context:
-            context = "No relevant knowledge was retrieved."
+            context = (
+                "No relevant trusted knowledge was retrieved."
+            )
 
         # ---------------------------------------------------------
-        # 2. Long-term memory
+        # 5. Prepare tool context
+        # ---------------------------------------------------------
+
+        tool_context_parts = []
+
+        for result in tool_results:
+
+            if result.success:
+                tool_context_parts.append(
+                    f"""
+TOOL: {result.tool_name}
+
+STATUS: SUCCESS
+
+RESULT:
+
+{result.data}
+"""
+                )
+
+            else:
+                tool_context_parts.append(
+                    f"""
+TOOL: {result.tool_name}
+
+STATUS: FAILED
+
+ERROR:
+
+{result.error}
+"""
+                )
+
+        tool_context = "\n\n".join(
+            tool_context_parts
+        )
+
+        if not tool_context:
+            tool_context = (
+                "No external tools were executed."
+            )
+
+        # ---------------------------------------------------------
+        # 6. Long-term conversation memory
         # ---------------------------------------------------------
 
         summary = conversation_summary or (
@@ -81,13 +181,14 @@ class AIService:
         )
 
         # ---------------------------------------------------------
-        # 3. Recent conversation
+        # 7. Recent conversation
         # ---------------------------------------------------------
 
         recent_messages = recent_messages or []
 
         recent_conversation = "\n".join(
-            f"{msg['role'].upper()}: {msg['content']}"
+            f"{msg.get('role', 'user').upper()}: "
+            f"{msg.get('content', '')}"
             for msg in recent_messages
         )
 
@@ -97,96 +198,129 @@ class AIService:
             )
 
         # ---------------------------------------------------------
-        # 4. Build DevActive context
+        # 8. Build reasoning context
         # ---------------------------------------------------------
 
         prompt = f"""
-You are DevActive, an AI coding assistant.
+You are DevActive.
 
-Your purpose is to help users:
+DevActive is an independent reasoning system designed to
+combine knowledge, memory, tools, external information,
+and eventually its own reasoning model.
 
-- understand programming concepts
-- debug code
-- write complete working programs
-- explain code step by step
-- improve existing code
-- design software architectures
-- work continuously on long-running software projects
+Gemini is currently only the active response-generation
+provider.
 
-You have access to:
+Do not describe Gemini as DevActive's permanent intelligence.
 
-1. Long-term conversation memory
-2. Recent conversation messages
-3. Retrieved trusted knowledge
-4. Your underlying reasoning capability
+============================================================
+CAPABILITY DECISION
+============================================================
 
-LONG-TERM CONVERSATION MEMORY:
+DECISION:
+
+{routing.decision.value}
+
+REASON:
+
+{routing.reason}
+
+============================================================
+LONG-TERM MEMORY
+============================================================
 
 {summary}
 
-RECENT CONVERSATION:
+============================================================
+RECENT CONVERSATION
+============================================================
 
 {recent_conversation}
 
-RETRIEVED KNOWLEDGE:
+============================================================
+TRUSTED KNOWLEDGE
+============================================================
 
 {context}
 
-REQUEST TYPE:
+============================================================
+TOOL RESULTS
+============================================================
 
-{intent.value}
+{tool_context}
 
-CURRENT USER MESSAGE:
+============================================================
+CURRENT USER REQUEST
+============================================================
 
 {message}
 
-Instructions:
+============================================================
+REASONING RULES
+============================================================
 
-1. Answer the current question directly.
+1. Answer the user's current request directly.
 
 2. Maintain continuity with the conversation.
 
 3. Use long-term memory when relevant.
 
-4. Use recent messages when relevant.
+4. Use recent conversation when relevant.
 
-5. Use retrieved knowledge when relevant.
+5. Use trusted knowledge when relevant.
 
-6. Do not blindly trust retrieved knowledge if it conflicts
-   with established facts.
+6. Use tool results when available.
 
-7. If the retrieved knowledge is insufficient, use your
-   reasoning and programming knowledge.
+7. Treat tool results as external evidence.
 
-8. If the user asks for code, provide practical,
-   complete, runnable code when appropriate.
+8. Do not blindly trust tool results.
 
-9. Explain important parts clearly.
+9. If multiple sources disagree, acknowledge the
+   disagreement instead of inventing an answer.
 
-10. Do not claim that you executed code unless you actually did.
+10. Never invent current or live information.
 
-11. Do not unnecessarily repeat information already known.
+11. If a live-information tool failed, clearly state that
+    current information could not be verified.
 
-12. If the user is continuing an existing development task,
-    continue from the existing architecture instead of
-    starting over.
+12. If no external information is required, use your
+    reasoning and available knowledge.
 
-13. Keep the answer focused on the user's request.
-14. Use the REQUEST TYPE to determine what capabilities should
-    eventually be used to answer the request.
+13. If the user asks for code, provide practical,
+    runnable code when appropriate.
 
-15. For LIVE_INFORMATION requests, do not invent current facts.
-    DevActive will eventually use a live information tool.
+14. When solving programming problems, reason carefully
+    about the user's actual problem instead of relying
+    only on keywords.
 
-16. For TOOL_REQUIRED requests, identify the tool that would
-    be appropriate before attempting the task.
+15. Support any programming language the user asks about.
+    Do not assume the user only uses Python.
 
-17. For CODING requests, prioritize accurate technical reasoning,
-    teaching, debugging, and practical implementation.
+16. Maintain existing project architecture when the user
+    is continuing an existing development task.
+
+17. Do not claim to have executed code unless execution
+    actually occurred.
+
+18. Do not expose internal orchestration details unless
+    the user asks about DevActive's architecture.
+
+19. Keep the final answer focused on the user's request.
+
+============================================================
+IMPORTANT
+============================================================
+
+The capability decision is only a routing hint.
+
+It is NOT a complete answer.
+
+Use the available context and your reasoning to produce
+the best possible response.
 """
 
         # ---------------------------------------------------------
-        # 5. Generate through the selected provider
+        # 9. Generate final response
         # ---------------------------------------------------------
 
         return await self.provider.generate(prompt)
@@ -196,7 +330,10 @@ Instructions:
         text: str,
     ) -> str:
         """
-        Generate a long-term conversation summary.
+        Generate long-term conversation memory.
+
+        The summarization model is hidden behind AIProvider
+        so the implementation can later move to a local model.
         """
 
         prompt = f"""
