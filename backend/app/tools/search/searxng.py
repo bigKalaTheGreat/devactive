@@ -13,17 +13,16 @@ class SearXNGSearchProvider(SearchProvider):
     """
     Free web-search provider backed by a SearXNG instance.
 
-    The rest of DevActive only depends on SearchProvider,
-    so the search backend can be replaced without changing
-    the orchestrator, tool executor, RAG, memory, or AI provider.
+    DevActive depends only on SearchProvider, so the rest of
+    the application does not care which search backend is used.
     """
 
-    DEFAULT_ENDPOINT = "https://search.sapti.me/search"
+    DEFAULT_URL = "https://search.sapti.me"
 
     def __init__(self):
-        self.endpoint = os.getenv(
+        self.base_url = os.getenv(
             "SEARXNG_URL",
-            self.DEFAULT_ENDPOINT,
+            self.DEFAULT_URL,
         ).rstrip("/")
 
     @property
@@ -53,22 +52,38 @@ class SearXNGSearchProvider(SearchProvider):
             "language": "en",
         }
 
-        async with httpx.AsyncClient(
-            timeout=15.0,
-            follow_redirects=True,
-        ) as client:
+        try:
+            async with httpx.AsyncClient(
+                timeout=15.0,
+                follow_redirects=True,
+            ) as client:
 
-            response = await client.get(
-                f"{self.endpoint}/search",
-                params=params,
-                headers={
-                    "Accept": "application/json",
-                },
-            )
+                response = await client.get(
+                    f"{self.base_url}/search",
+                    params=params,
+                    headers={
+                        "Accept": "application/json",
+                    },
+                )
 
-        response.raise_for_status()
+                response.raise_for_status()
 
-        payload = response.json()
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                "SearXNG search timed out."
+            ) from exc
+
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"SearXNG request failed: {exc}"
+            ) from exc
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "SearXNG returned an invalid JSON response."
+            ) from exc
 
         results: list[SearchResult] = []
 

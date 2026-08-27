@@ -1,20 +1,19 @@
 from app.tools.base import BaseTool, ToolResult
-from app.tools.search.base import SearchProvider
-from app.tools.search.google import GoogleSearchProvider
+from app.tools.search.factory import create_search_provider
 
 
 class WebSearchTool(BaseTool):
     """
     DevActive's web-search tool.
 
-    The tool does not know how Google or any other search
-    provider works.
+    The tool does not know which search engine is being used.
 
-    It only depends on the SearchProvider abstraction.
+    The configured provider is created through the search-provider
+    factory.
     """
 
-    def __init__(self, provider: SearchProvider):
-        self.provider = provider
+    def __init__(self):
+        self.provider = create_search_provider()
 
     @property
     def name(self) -> str:
@@ -69,17 +68,4 @@ class WebSearchTool(BaseTool):
             )
 
 
-# -------------------------------------------------------------
-# Active search provider
-# -------------------------------------------------------------
-
-google_search_provider = GoogleSearchProvider()
-
-
-# -------------------------------------------------------------
-# Registered DevActive web-search tool
-# -------------------------------------------------------------
-
-web_search_tool = WebSearchTool(
-    provider=google_search_provider,
-)
+web_search_tool = WebSearchTool()
