@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
 import json
+import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,6 +34,20 @@ class FileChange:
     action: str = "write"
 
 
+@dataclass
+class OriginalFileState:
+    """
+    Represents the state of a file before DevActive modifies it.
+
+    This allows DevActive to safely restore files if validation
+    fails after the automatic fix is applied.
+    """
+
+    path: str
+    existed: bool
+    content: str | None
+
+
 # ============================================================
 # AGENT EXECUTOR
 # ============================================================
@@ -42,17 +59,25 @@ class AgentExecutor:
 
     Project fixing follows this pipeline:
 
-        AI analysis
+        Git safety check
             ↓
-        AI proposed changes
+        collect project context
+            ↓
+        AI analysis / fix planning
+            ↓
+        parse proposed changes
             ↓
         validate proposed paths
             ↓
+        capture original file state
+            ↓
         apply changes
             ↓
-        validate project
+        layered project validation
             ↓
-        inspect Git diff
+        rollback if critical validation fails
+            ↓
+        inspect Git changes
             ↓
         create Git branch
             ↓
@@ -66,9 +91,24 @@ class AgentExecutor:
 
     DevActive does NOT merge pull requests.
 
-    The implementation is project-agnostic and
-    language-agnostic.
+    Validation is intentionally layered and project-aware.
+    DevActive does not claim universal correctness. It runs
+    the strongest safe validation commands it can detect.
     """
+
+    # =========================================================
+    # VALIDATION CONFIGURATION
+    # =========================================================
+
+    VALIDATION_TIMEOUT = 180
+
+    COMMAND_OUTPUT_LIMIT = 12000
+
+    RUNTIME_OUTPUT_LIMIT = 6000
+
+    # Commands that can create caches/build artifacts are
+    # allowed because they are part of project validation.
+    # Generated artifacts are ignored by Git where appropriate.
 
     # =========================================================
     # MAIN EXECUTION
@@ -178,6 +218,7 @@ class AgentExecutor:
             )
 
         try:
+
             results = await web_search_tool.search(
                 query
             )
@@ -244,6 +285,7 @@ USER QUESTION:
 """
 
         try:
+
             answer = await ai_service.provider.generate(
                 synthesis_prompt
             )
@@ -286,6 +328,7 @@ USER QUESTION:
         )
 
         try:
+
             matches = project_tool.search(
                 query
             )
@@ -323,7 +366,9 @@ USER QUESTION:
                 f"...and {len(matches) - 30} more."
             )
 
-        return "\n".join(lines)
+        return "\n".join(
+            lines
+        )
 
     # =========================================================
     # PROJECT FILE READING
@@ -348,6 +393,7 @@ USER QUESTION:
             )
 
         try:
+
             content = project_tool.read_file(
                 relative_path
             )
@@ -391,10 +437,12 @@ USER QUESTION:
         )
 
         try:
+
             project_context = (
                 project_tool.collect_project_context(
                     max_files=30,
                     max_chars_per_file=10000,
+                    request=message,
                 )
             )
 
@@ -494,6 +542,7 @@ USER REQUEST:
         )
 
         try:
+
             answer = await ai_service.provider.generate(
                 analysis_prompt
             )
@@ -525,6 +574,8 @@ USER REQUEST:
 
         Pipeline:
 
+            check Git working tree
+                ↓
             collect context
                 ↓
             AI proposes changes
@@ -533,11 +584,15 @@ USER REQUEST:
                 ↓
             validate paths
                 ↓
+            capture original files
+                ↓
             apply changes
                 ↓
-            validate project
+            layered validation
                 ↓
-            inspect git diff
+            rollback on critical failure
+                ↓
+            inspect Git changes
                 ↓
             create branch
                 ↓
@@ -550,6 +605,37 @@ USER REQUEST:
             return PR URL
         """
 
+        # -----------------------------------------------------
+        # Git safety check
+        # -----------------------------------------------------
+
+        print(
+            "[ProjectFix] Checking Git working tree..."
+        )
+
+        try:
+
+            if not self._git_working_tree_clean():
+
+                return (
+                    "DevActive did not apply the automatic fix "
+                    "because the Git working tree already contains "
+                    "uncommitted changes.\n\n"
+                    "Please commit or stash your existing changes "
+                    "and run the fix again."
+                )
+
+        except Exception as exc:
+
+            return (
+                "DevActive could not safely inspect the Git "
+                f"working tree: {exc}"
+            )
+
+        # -----------------------------------------------------
+        # Collect project files
+        # -----------------------------------------------------
+
         print(
             "[ProjectFix] Collecting project files..."
         )
@@ -560,10 +646,12 @@ USER REQUEST:
         )
 
         try:
+
             project_context = (
                 project_tool.collect_project_context(
                     max_files=30,
                     max_chars_per_file=10000,
+                    request=message,
                 )
             )
 
@@ -575,6 +663,7 @@ USER REQUEST:
             )
 
         if not project_context.strip():
+
             return (
                 "DevActive could not find analyzable "
                 "project files."
@@ -678,6 +767,7 @@ Return ONLY JSON.
         )
 
         try:
+
             raw_response = (
                 await ai_service.provider.generate(
                     fix_prompt
@@ -705,6 +795,7 @@ Return ONLY JSON.
         )
 
         try:
+
             fix_plan = self._parse_fix_plan(
                 raw_response
             )
@@ -752,6 +843,7 @@ Return ONLY JSON.
         )
 
         try:
+
             validated_changes = (
                 self._validate_changes(
                     changes
@@ -775,8 +867,40 @@ Return ONLY JSON.
         )
 
         # -----------------------------------------------------
-        # Capture initial git state
+        # Capture original file state
         # -----------------------------------------------------
+
+        print(
+            "[ProjectFix] Capturing original file state..."
+        )
+
+        try:
+
+            original_states = (
+                self._capture_original_file_states(
+                    validated_changes
+                )
+            )
+
+        except Exception as exc:
+
+            print(
+                "[ProjectFix] Could not capture original "
+                f"file state: {exc}"
+            )
+
+            return (
+                "DevActive could not safely prepare the "
+                f"automatic fix: {exc}"
+            )
+
+        # -----------------------------------------------------
+        # Capture initial Git state
+        # -----------------------------------------------------
+
+        before_status = (
+            self._git_status_porcelain()
+        )
 
         before_diff = self._git_diff()
 
@@ -788,7 +912,7 @@ Return ONLY JSON.
             "[ProjectFix] Applying changes..."
         )
 
-        applied_files = []
+        applied_files: list[str] = []
 
         try:
 
@@ -816,82 +940,109 @@ Return ONLY JSON.
                 f"{exc}"
             )
 
+            rollback_success = (
+                self._restore_original_file_states(
+                    original_states
+                )
+            )
+
+            if rollback_success:
+
+                return (
+                    "DevActive started applying the fix "
+                    f"but could not complete it: {exc}\n\n"
+                    "The changes were rolled back."
+                )
+
             return (
-                "DevActive started applying the fix but "
-                f"could not complete it: {exc}"
+                "DevActive started applying the fix "
+                f"but could not complete it: {exc}\n\n"
+                "WARNING: Automatic rollback failed. "
+                "Please inspect the Git working tree manually."
             )
 
         # -----------------------------------------------------
-        # Validate resulting project
+        # Layered project validation
         # -----------------------------------------------------
 
         print(
             "[ProjectFix] Validating resulting project..."
         )
 
-        validation_result = (
+        validation_report = (
             self._validate_project()
         )
 
-        # -----------------------------------------------------
-        # Git diff
-        # -----------------------------------------------------
-
-        print(
-            "[ProjectFix] Collecting Git diff..."
-        )
-
-        after_diff = self._git_diff()
-
-        diff_summary = self._summarize_diff(
-            before_diff,
-            after_diff,
-        )
-
-        # -----------------------------------------------------
-        # Result summary
-        # -----------------------------------------------------
-
-        summary = fix_plan.get(
-            "summary",
-            "Project changes applied.",
-        )
-
-        result_lines = [
-            "PROJECT FIX RESULT",
-            "",
-            f"Summary: {summary}",
-            "",
-            "Files changed:",
-        ]
-
-        for path in applied_files:
-
-            result_lines.append(
-                f"- {path}"
-            )
-
-        result_lines.extend(
-            [
-                "",
-                "Validation:",
-                validation_result,
-                "",
-                "Git diff:",
-                diff_summary,
-            ]
-        )
-
-        # -----------------------------------------------------
-        # DO NOT PUSH FAILED FIXES
-        # -----------------------------------------------------
-
         validation_failed = (
-            "FAIL:" in validation_result
-            or "failed." in validation_result.lower()
+            validation_report.get(
+                "critical_failure",
+                False,
+            )
         )
+
+        validation_summary = (
+            validation_report.get(
+                "summary",
+                "Validation completed.",
+            )
+        )
+
+        validation_details = (
+            validation_report.get(
+                "details",
+                "",
+            )
+        )
+
+        # -----------------------------------------------------
+        # Validation failure → rollback
+        # -----------------------------------------------------
 
         if validation_failed:
+
+            print(
+                "[ProjectFix] Validation failed."
+            )
+
+            print(
+                "[ProjectFix] Rolling back DevActive changes..."
+            )
+
+            rollback_success = (
+                self._restore_original_file_states(
+                    original_states
+                )
+            )
+
+            result_lines = [
+                "PROJECT FIX RESULT",
+                "",
+                "Status: FAILED",
+                "",
+                "The automatic fix was not published because "
+                "project validation failed.",
+                "",
+                "Validation Summary:",
+                validation_summary,
+                "",
+                "Validation Details:",
+                validation_details,
+                "",
+                "Rollback:",
+            ]
+
+            if rollback_success:
+
+                result_lines.append(
+                    "DevActive changes were rolled back successfully."
+                )
+
+            else:
+
+                result_lines.append(
+                    "WARNING: Automatic rollback failed. "
+                    "Please inspect the Git working tree manually."
+                )
 
             result_lines.extend(
                 [
@@ -909,10 +1060,74 @@ Return ONLY JSON.
             )
 
         # -----------------------------------------------------
-        # No diff means nothing useful to publish
+        # Git diff / status after successful validation
         # -----------------------------------------------------
 
-        if not after_diff.strip():
+        print(
+            "[ProjectFix] Collecting Git changes..."
+        )
+
+        after_status = (
+            self._git_status_porcelain()
+        )
+
+        after_diff = (
+            self._git_diff()
+        )
+
+        diff_summary = (
+            self._summarize_diff(
+                before_diff,
+                after_diff,
+                before_status,
+                after_status,
+            )
+        )
+
+        # -----------------------------------------------------
+        # Result summary
+        # -----------------------------------------------------
+
+        summary = fix_plan.get(
+            "summary",
+            "Project changes applied.",
+        )
+
+        result_lines = [
+            "PROJECT FIX RESULT",
+            "",
+            "Status: VALIDATION PASSED",
+            "",
+            f"Summary: {summary}",
+            "",
+            "Files changed:",
+        ]
+
+        for path in applied_files:
+
+            result_lines.append(
+                f"- {path}"
+            )
+
+        result_lines.extend(
+            [
+                "",
+                "Validation Summary:",
+                validation_summary,
+                "",
+                "Validation Details:",
+                validation_details,
+                "",
+                "Git changes:",
+                diff_summary,
+            ]
+        )
+
+        # -----------------------------------------------------
+        # Verify DevActive actually produced changes
+        # -----------------------------------------------------
+
+        if not self._git_changes_exist():
 
             result_lines.extend(
                 [
@@ -920,7 +1135,8 @@ Return ONLY JSON.
                     "GitHub:",
                     (
                         "PUBLISH SKIPPED because no Git "
-                        "diff was detected."
+                        "changes were detected after applying "
+                        "the fix."
                     ),
                 ]
             )
@@ -945,7 +1161,7 @@ Return ONLY JSON.
             self._publish_changes(
                 message=message,
                 summary=summary,
-                validation_result=validation_result,
+                validation_result=validation_details,
                 diff=after_diff,
                 applied_files=applied_files,
             )
@@ -982,10 +1198,6 @@ Return ONLY JSON.
             )
 
         text = response.strip()
-
-        # -----------------------------------------------------
-        # Remove accidental markdown fences
-        # -----------------------------------------------------
 
         if text.startswith("```"):
 
@@ -1058,12 +1270,10 @@ Return ONLY JSON.
         """
         Validate all proposed changes before anything
         is written.
-
-        This prevents the AI from writing outside the
-        detected project root.
         """
 
         validated: list[FileChange] = []
+        seen_paths: set[str] = set()
 
         for index, raw_change in enumerate(
             changes,
@@ -1119,24 +1329,27 @@ Return ONLY JSON.
 
             path = path.strip()
 
-            if not path:
-
-                raise ValueError(
-                    f"Change #{index} has an empty path."
-                )
-
-            # -------------------------------------------------
-            # Normalize Windows separators
-            # -------------------------------------------------
-
             normalized = path.replace(
                 "\\",
                 "/",
             )
 
-            # -------------------------------------------------
-            # Reject absolute Windows paths
-            # -------------------------------------------------
+            if normalized in seen_paths:
+
+                raise ValueError(
+                    f"Duplicate file path in change plan: "
+                    f"{normalized}"
+                )
+
+            seen_paths.add(
+                normalized
+            )
+
+            if not path:
+
+                raise ValueError(
+                    f"Change #{index} has an empty path."
+                )
 
             if re.match(
                 r"^[A-Za-z]:/",
@@ -1147,19 +1360,21 @@ Return ONLY JSON.
                     f"Absolute path rejected: {path}"
                 )
 
-            # -------------------------------------------------
-            # Reject Unix absolute paths
-            # -------------------------------------------------
-
-            if normalized.startswith("/"):
+            if normalized.startswith(
+                "//"
+            ):
 
                 raise ValueError(
                     f"Absolute path rejected: {path}"
                 )
 
-            # -------------------------------------------------
-            # Reject traversal
-            # -------------------------------------------------
+            if normalized.startswith(
+                "/"
+            ):
+
+                raise ValueError(
+                    f"Absolute path rejected: {path}"
+                )
 
             parts = Path(
                 normalized
@@ -1170,10 +1385,6 @@ Return ONLY JSON.
                 raise ValueError(
                     f"Path traversal rejected: {path}"
                 )
-
-            # -------------------------------------------------
-            # Validate through ProjectTool
-            # -------------------------------------------------
 
             try:
 
@@ -1199,229 +1410,429 @@ Return ONLY JSON.
         return validated
 
     # =========================================================
+    # ORIGINAL FILE STATE
+    # =========================================================
+
+    def _capture_original_file_states(
+        self,
+        changes: list[FileChange],
+    ) -> list[OriginalFileState]:
+        """
+        Capture the state of every file before DevActive
+        modifies it.
+        """
+
+        states: list[OriginalFileState] = []
+
+        for change in changes:
+
+            safe_path = (
+                project_tool._resolve_safe_path(
+                    change.path
+                )
+            )
+
+            if safe_path.exists():
+
+                if not safe_path.is_file():
+
+                    raise ValueError(
+                        f"Target path is not a file: "
+                        f"{change.path}"
+                    )
+
+                content = safe_path.read_text(
+                    encoding="utf-8"
+                )
+
+                states.append(
+                    OriginalFileState(
+                        path=change.path,
+                        existed=True,
+                        content=content,
+                    )
+                )
+
+            else:
+
+                states.append(
+                    OriginalFileState(
+                        path=change.path,
+                        existed=False,
+                        content=None,
+                    )
+                )
+
+        return states
+
+    def _restore_original_file_states(
+        self,
+        states: list[OriginalFileState],
+    ) -> bool:
+        """
+        Restore files to the state they had before
+        DevActive applied the automatic fix.
+        """
+
+        try:
+
+            for state in states:
+
+                safe_path = (
+                    project_tool._resolve_safe_path(
+                        state.path
+                    )
+                )
+
+                if state.existed:
+
+                    if state.content is None:
+
+                        print(
+                            "[Rollback] Original content "
+                            f"missing for {state.path}"
+                        )
+
+                        return False
+
+                    safe_path.parent.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+
+                    safe_path.write_text(
+                        state.content,
+                        encoding="utf-8",
+                    )
+
+                    print(
+                        "[Rollback] Restored: "
+                        f"{state.path}"
+                    )
+
+                else:
+
+                    if safe_path.exists():
+
+                        if safe_path.is_file():
+
+                            safe_path.unlink()
+
+                            print(
+                                "[Rollback] Removed newly "
+                                f"created file: {state.path}"
+                            )
+
+                        elif safe_path.is_dir():
+
+                            return False
+
+            return True
+
+        except Exception as exc:
+
+            print(
+                "[Rollback] File restoration failed: "
+                f"{exc}"
+            )
+
+            return False
+
+    # =========================================================
     # PROJECT VALIDATION
     # =========================================================
 
     def _validate_project(
         self,
-    ) -> str:
+    ) -> dict[str, Any]:
         """
-        Perform lightweight project validation.
+        Perform layered project validation.
 
-        This is language-agnostic.
+        Validation layers:
 
-        Validation commands are selected from recognizable
-        project configuration files.
+            1. Static validation
+            2. Dependency/import validation
+            3. Project tests
+            4. Build validation
+            5. Runtime smoke validation
+
+        The validator distinguishes:
+
+            PASS
+            FAIL
+            SKIPPED
+
+        A skipped validator is NOT treated as a failure.
+
+        However, DevActive will not report complete validation
+        when no meaningful project-specific validation could
+        be executed.
+
+        Critical failures cause the automatic fix to roll back.
         """
 
         root = project_tool.root
 
-        checks: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
 
-        # -----------------------------------------------------
-        # Python
-        # -----------------------------------------------------
+        print(
+            "[ProjectValidation] Starting layered validation..."
+        )
+
+        # =====================================================
+        # PYTHON
+        # =====================================================
+
+        python_files = self._discover_python_files()
 
         if (
-            (root / "pyproject.toml").exists()
+            python_files
+            or (root / "pyproject.toml").exists()
             or (root / "requirements.txt").exists()
-            or list(root.glob("*.py"))
+            or (root / "requirements-dev.txt").exists()
+            or (root / "Pipfile").exists()
+            or (root / "poetry.lock").exists()
         ):
 
-            checks.append(
-                self._run_command(
-                    [
-                        "python",
-                        "-m",
-                        "compileall",
-                        "-q",
-                        ".",
-                    ],
-                    timeout=60,
+            print(
+                "[ProjectValidation] Python project detected."
+            )
+
+            results.append(
+                self._validate_python_syntax(
+                    python_files
                 )
             )
 
-        # -----------------------------------------------------
-        # Node / JavaScript / TypeScript
-        # -----------------------------------------------------
+            results.append(
+                self._validate_python_imports(
+                    python_files
+                )
+            )
 
-        package_json = (
-            root / "package.json"
-        )
+            pytest_result = (
+                self._detect_and_run_python_tests()
+            )
+
+            if pytest_result is not None:
+
+                results.append(
+                    pytest_result
+                )
+
+        # =====================================================
+        # NODE / JAVASCRIPT / TYPESCRIPT
+        # =====================================================
+
+        package_json = root / "package.json"
 
         if package_json.exists():
 
-            try:
+            print(
+                "[ProjectValidation] Node project detected."
+            )
 
-                package_data = json.loads(
-                    package_json.read_text(
-                        encoding="utf-8"
-                    )
+            package_data = (
+                self._read_json_file(
+                    package_json
                 )
-
-            except Exception:
-
-                package_data = {}
+            )
 
             scripts = package_data.get(
                 "scripts",
                 {},
             )
 
+            if not isinstance(
+                scripts,
+                dict,
+            ):
+
+                scripts = {}
+
+            node_modules_exists = (
+                root / "node_modules"
+            ).exists()
+
             if (
-                isinstance(
-                    scripts,
-                    dict,
-                )
-                and "build" in scripts
+                "test" in scripts
+                and node_modules_exists
             ):
 
-                checks.append(
-                    self._run_command(
-                        [
-                            "npm",
-                            "run",
-                            "build",
-                        ],
-                        timeout=180,
-                    )
-                )
-
-            elif (
-                isinstance(
-                    scripts,
-                    dict,
-                )
-                and "test" in scripts
-            ):
-
-                checks.append(
+                results.append(
                     self._run_command(
                         [
                             "npm",
                             "test",
-                            "--",
-                            "--runInBand",
                         ],
-                        timeout=180,
+                        timeout=self.VALIDATION_TIMEOUT,
                     )
                 )
 
-            else:
+            elif "test" in scripts:
 
-                print(
-                    "[ProjectValidation] package.json "
-                    "found but no build/test script detected."
+                results.append(
+                    self._skipped_validation(
+                        "npm test",
+                        (
+                            "node_modules directory was not "
+                            "found."
+                        ),
+                    )
                 )
 
-        # -----------------------------------------------------
-        # Go
-        # -----------------------------------------------------
+            if "build" in scripts:
+
+                if node_modules_exists:
+
+                    results.append(
+                        self._run_command(
+                            [
+                                "npm",
+                                "run",
+                                "build",
+                            ],
+                            timeout=self.VALIDATION_TIMEOUT,
+                        )
+                    )
+
+                else:
+
+                    results.append(
+                        self._skipped_validation(
+                            "npm run build",
+                            (
+                                "node_modules directory was "
+                                "not found."
+                            ),
+                        )
+                    )
+
+            elif "build" not in scripts:
+
+                print(
+                    "[ProjectValidation] No npm build script detected."
+                )
+
+        # =====================================================
+        # GO
+        # =====================================================
 
         if (
             root / "go.mod"
         ).exists():
 
-            checks.append(
+            print(
+                "[ProjectValidation] Go project detected."
+            )
+
+            results.append(
                 self._run_command(
                     [
                         "go",
                         "test",
                         "./...",
                     ],
-                    timeout=180,
+                    timeout=self.VALIDATION_TIMEOUT,
                 )
             )
 
-        # -----------------------------------------------------
-        # Rust
-        # -----------------------------------------------------
+        # =====================================================
+        # RUST
+        # =====================================================
 
         if (
             root / "Cargo.toml"
         ).exists():
 
-            checks.append(
+            print(
+                "[ProjectValidation] Rust project detected."
+            )
+
+            results.append(
                 self._run_command(
                     [
                         "cargo",
                         "check",
                     ],
-                    timeout=180,
+                    timeout=self.VALIDATION_TIMEOUT,
                 )
             )
 
-        # -----------------------------------------------------
-        # Java / Maven
-        # -----------------------------------------------------
+            results.append(
+                self._run_command(
+                    [
+                        "cargo",
+                        "test",
+                    ],
+                    timeout=self.VALIDATION_TIMEOUT,
+                )
+            )
+
+        # =====================================================
+        # JAVA / MAVEN
+        # =====================================================
 
         if (
             root / "pom.xml"
         ).exists():
 
-            checks.append(
+            print(
+                "[ProjectValidation] Maven project detected."
+            )
+
+            results.append(
                 self._run_command(
                     [
                         "mvn",
                         "test",
                         "-q",
                     ],
-                    timeout=180,
+                    timeout=self.VALIDATION_TIMEOUT,
                 )
             )
 
-        # -----------------------------------------------------
-        # Java / Gradle
-        # -----------------------------------------------------
+        # =====================================================
+        # JAVA / GRADLE
+        # =====================================================
 
         if (
             (root / "build.gradle").exists()
             or (root / "build.gradle.kts").exists()
         ):
 
-            if (
-                root / "gradlew.bat"
-            ).exists():
+            print(
+                "[ProjectValidation] Gradle project detected."
+            )
 
-                checks.append(
+            gradle_command = (
+                self._detect_gradle_test_command()
+            )
+
+            if gradle_command:
+
+                results.append(
                     self._run_command(
-                        [
-                            "gradlew.bat",
-                            "test",
-                        ],
-                        timeout=180,
-                    )
-                )
-
-            elif (
-                root / "gradlew"
-            ).exists():
-
-                checks.append(
-                    self._run_command(
-                        [
-                            "./gradlew",
-                            "test",
-                        ],
-                        timeout=180,
+                        gradle_command,
+                        timeout=self.VALIDATION_TIMEOUT,
                     )
                 )
 
             else:
 
-                checks.append(
-                    self._run_command(
-                        [
-                            "gradle",
-                            "test",
-                        ],
-                        timeout=180,
+                results.append(
+                    self._skipped_validation(
+                        "Gradle test",
+                        (
+                            "No usable Gradle executable "
+                            "was detected."
+                        ),
                     )
                 )
 
-        # -----------------------------------------------------
+        # =====================================================
         # .NET
-        # -----------------------------------------------------
+        # =====================================================
 
         if (
             list(root.glob("*.sln"))
@@ -1429,110 +1840,838 @@ Return ONLY JSON.
             or list(root.glob("*.csproj"))
         ):
 
-            checks.append(
+            print(
+                "[ProjectValidation] .NET project detected."
+            )
+
+            results.append(
                 self._run_command(
                     [
                         "dotnet",
                         "test",
                     ],
-                    timeout=180,
+                    timeout=self.VALIDATION_TIMEOUT,
                 )
             )
 
-        # -----------------------------------------------------
-        # PHP / Composer
-        # -----------------------------------------------------
+        # =====================================================
+        # PHP / COMPOSER
+        # =====================================================
 
-        composer_json = (
-            root / "composer.json"
-        )
+        composer_json = root / "composer.json"
 
         if composer_json.exists():
 
-            vendor_dir = (
-                root / "vendor"
+            print(
+                "[ProjectValidation] Composer project detected."
             )
 
-            if vendor_dir.exists():
+            composer_data = (
+                self._read_json_file(
+                    composer_json
+                )
+            )
 
-                checks.append(
-                    self._run_command(
-                        [
-                            "composer",
-                            "test",
-                        ],
-                        timeout=180,
+            composer_scripts = composer_data.get(
+                "scripts",
+                {},
+            )
+
+            if (
+                isinstance(
+                    composer_scripts,
+                    dict,
+                )
+                and "test" in composer_scripts
+            ):
+
+                if (root / "vendor").exists():
+
+                    results.append(
+                        self._run_command(
+                            [
+                                "composer",
+                                "test",
+                            ],
+                            timeout=self.VALIDATION_TIMEOUT,
+                        )
+                    )
+
+                else:
+
+                    results.append(
+                        self._skipped_validation(
+                            "composer test",
+                            (
+                                "vendor directory was not "
+                                "found."
+                            ),
+                        )
+                    )
+
+        # =====================================================
+        # RUNTIME SMOKE TEST
+        # =====================================================
+
+        runtime_result = (
+            self._runtime_smoke_validation()
+        )
+
+        if runtime_result is not None:
+
+            results.append(
+                runtime_result
+            )
+
+        # =====================================================
+        # ANALYZE RESULTS
+        # =====================================================
+
+        return self._build_validation_report(
+            results
+        )
+
+    # =========================================================
+    # PYTHON FILE DISCOVERY
+    # =========================================================
+
+    def _discover_python_files(
+        self,
+    ) -> list[Path]:
+        """
+        Discover Python source files while ignoring generated
+        and dependency directories.
+        """
+
+        root = project_tool.root
+
+        try:
+
+            files = list(
+                root.rglob("*.py")
+            )
+
+        except Exception as exc:
+
+            print(
+                "[ProjectValidation] Python discovery failed: "
+                f"{exc}"
+            )
+
+            return []
+
+        return [
+            path
+            for path in files
+            if not self._is_ignored_validation_path(
+                path
+            )
+        ]
+
+    # =========================================================
+    # PYTHON SYNTAX
+    # =========================================================
+
+    def _validate_python_syntax(
+        self,
+        python_files: list[Path],
+    ) -> dict[str, Any]:
+        """
+        Validate Python files using AST parsing.
+
+        This catches syntax errors without creating
+        __pycache__ or .pyc files.
+        """
+
+        print(
+            "[ProjectValidation] Checking Python syntax..."
+        )
+
+        if not python_files:
+
+            return self._skipped_validation(
+                "Python AST syntax validation",
+                "No Python source files were found.",
+            )
+
+        failures: list[str] = []
+
+        for path in python_files:
+
+            try:
+
+                source = path.read_text(
+                    encoding="utf-8"
+                )
+
+                ast.parse(
+                    source,
+                    filename=str(path),
+                )
+
+            except SyntaxError as exc:
+
+                try:
+
+                    relative_path = (
+                        path.relative_to(
+                            project_tool.root
+                        )
+                    )
+
+                except ValueError:
+
+                    relative_path = path
+
+                failures.append(
+                    (
+                        f"{relative_path}: "
+                        f"line {exc.lineno}: "
+                        f"{exc.msg}"
                     )
                 )
 
-        # -----------------------------------------------------
-        # No recognized validation command
-        # -----------------------------------------------------
+            except UnicodeDecodeError as exc:
 
-        if not checks:
-
-            return (
-                "No project-specific validation command "
-                "was detected. Changes were applied, but "
-                "automatic validation was not available."
-            )
-
-        successful = [
-            result
-            for result in checks
-            if result["success"]
-        ]
-
-        failed = [
-            result
-            for result in checks
-            if not result["success"]
-        ]
-
-        lines: list[str] = []
-
-        for result in checks:
-
-            if result["success"]:
-
-                lines.append(
-                    f"PASS: {result['command']}"
-                )
-
-            else:
-
-                lines.append(
-                    f"FAIL: {result['command']}"
-                )
-
-                if result["output"]:
-
-                    lines.append(
-                        result["output"][-3000:]
+                failures.append(
+                    (
+                        f"{path}: "
+                        f"could not decode file as UTF-8: "
+                        f"{exc}"
                     )
+                )
 
-        if failed:
+            except Exception as exc:
 
-            lines.insert(
-                0,
-                (
-                    f"{len(failed)} validation command(s) "
-                    "failed."
+                failures.append(
+                    (
+                        f"{path}: "
+                        f"validation error: "
+                        f"{exc}"
+                    )
+                )
+
+        if failures:
+
+            return {
+                "status": "FAIL",
+                "success": False,
+                "critical": True,
+                "command": "Python AST syntax validation",
+                "output": "\n".join(
+                    failures
                 ),
+                "returncode": 1,
+            }
+
+        return {
+            "status": "PASS",
+            "success": True,
+            "critical": True,
+            "command": "Python AST syntax validation",
+            "output": (
+                f"Validated {len(python_files)} Python file(s)."
+            ),
+            "returncode": 0,
+        }
+
+    # =========================================================
+    # PYTHON IMPORT VALIDATION
+    # =========================================================
+
+    def _validate_python_imports(
+        self,
+        python_files: list[Path],
+    ) -> dict[str, Any]:
+        """
+        Perform Python import validation.
+
+        This attempts to detect missing Python dependencies
+        and invalid imports.
+
+        It intentionally uses a subprocess so a failing import
+        cannot corrupt the main DevActive process.
+        """
+
+        print(
+            "[ProjectValidation] Checking Python imports..."
+        )
+
+        if not python_files:
+
+            return self._skipped_validation(
+                "Python import validation",
+                "No Python source files were found.",
             )
+
+        if not self._command_exists(
+            "python"
+        ):
+
+            if not self._command_exists(
+                "python3"
+            ):
+
+                return self._skipped_validation(
+                    "Python import validation",
+                    "Python executable was not found.",
+                )
+
+            python_command = "python3"
 
         else:
 
-            lines.insert(
-                0,
+            python_command = "python"
+
+        script = r"""
+import ast
+import importlib
+import sys
+from pathlib import Path
+
+root = Path.cwd()
+
+ignored = {
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+}
+
+modules = set()
+
+for path in root.rglob("*.py"):
+    if any(part in ignored for part in path.parts):
+        continue
+
+    try:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+    except Exception:
+        continue
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                modules.add(alias.name.split(".")[0])
+
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and node.level == 0:
+                modules.add(node.module.split(".")[0])
+
+stdlib = set(sys.stdlib_module_names)
+
+failures = []
+
+for module in sorted(modules):
+    if module in stdlib:
+        continue
+
+    try:
+        importlib.import_module(module)
+    except ModuleNotFoundError as exc:
+        missing_name = exc.name or module
+
+        if missing_name == module:
+            failures.append(
+                f"Missing import/dependency: {module}"
+            )
+    except ImportError as exc:
+        failures.append(
+            f"ImportError for {module}: {exc}"
+        )
+    except Exception as exc:
+        print(
+            f"WARNING: importing {module} raised "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+
+if failures:
+    for failure in failures:
+        print(failure, file=sys.stderr)
+
+    sys.exit(1)
+
+print(
+    f"Validated imports for {len(modules)} module(s)."
+)
+"""
+
+        result = self._run_command(
+            [
+                python_command,
+                "-c",
+                script,
+            ],
+            timeout=60,
+        )
+
+        result["command"] = (
+            "Python import/dependency validation"
+        )
+
+        result["critical"] = True
+
+        return result
+
+    # =========================================================
+    # PYTHON TEST DETECTION
+    # =========================================================
+
+    def _detect_and_run_python_tests(
+        self,
+    ) -> dict[str, Any] | None:
+        """
+        Detect pytest and run it when a test suite appears
+        to exist.
+        """
+
+        root = project_tool.root
+
+        test_directories = (
+            root / "tests",
+            root / "test",
+        )
+
+        test_files = []
+
+        for directory in test_directories:
+
+            if directory.exists():
+
+                test_files.extend(
+                    directory.rglob("test_*.py")
+                )
+
+                test_files.extend(
+                    directory.rglob("*_test.py")
+                )
+
+        test_files.extend(
+            root.glob("test_*.py")
+        )
+
+        test_files.extend(
+            root.glob("*_test.py")
+        )
+
+        test_files = [
+            path
+            for path in test_files
+            if not self._is_ignored_validation_path(
+                path
+            )
+        ]
+
+        if not test_files:
+
+            return self._skipped_validation(
+                "pytest",
+                "No Python test files were detected.",
+            )
+
+        if not self._command_exists(
+            "pytest"
+        ):
+
+            return self._skipped_validation(
+                "pytest",
                 (
-                    f"{len(successful)} validation "
-                    "command(s) passed."
+                    "pytest is not installed or is not "
+                    "available in PATH."
                 ),
             )
 
-        return "\n".join(
-            lines
+        print(
+            "[ProjectValidation] Running pytest..."
+        )
+
+        return self._run_command(
+            [
+                "pytest",
+                "-q",
+            ],
+            timeout=self.VALIDATION_TIMEOUT,
+        )
+
+    # =========================================================
+    # JSON HELPER
+    # =========================================================
+
+    @staticmethod
+    def _read_json_file(
+        path: Path,
+    ) -> dict[str, Any]:
+        """
+        Safely read a JSON project configuration file.
+        """
+
+        try:
+
+            data = json.loads(
+                path.read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            if isinstance(
+                data,
+                dict,
+            ):
+
+                return data
+
+        except Exception as exc:
+
+            print(
+                f"[ProjectValidation] Could not parse "
+                f"{path.name}: {exc}"
+            )
+
+        return {}
+
+    # =========================================================
+    # GRADLE COMMAND DETECTION
+    # =========================================================
+
+    def _detect_gradle_test_command(
+        self,
+    ) -> list[str] | None:
+        """
+        Detect the safest Gradle test command.
+        """
+
+        root = project_tool.root
+
+        if os.name == "nt":
+
+            gradlew_bat = root / "gradlew.bat"
+
+            if gradlew_bat.exists():
+
+                return [
+                    str(gradlew_bat),
+                    "test",
+                ]
+
+        else:
+
+            gradlew = root / "gradlew"
+
+            if gradlew.exists():
+
+                return [
+                    "./gradlew",
+                    "test",
+                ]
+
+        if self._command_exists(
+            "gradle"
+        ):
+
+            return [
+                "gradle",
+                "test",
+            ]
+
+        return None
+
+    # =========================================================
+    # RUNTIME SMOKE VALIDATION
+    # =========================================================
+
+    def _runtime_smoke_validation(
+        self,
+    ) -> dict[str, Any] | None:
+        """
+        Attempt a safe runtime smoke test when a clear
+        project-native command exists.
+
+        DevActive intentionally avoids blindly starting arbitrary
+        applications because doing so can create side effects,
+        hang indefinitely, bind ports, connect to production
+        systems, or mutate databases.
+
+        Therefore this layer only executes explicit, recognizable
+        smoke/test scripts.
+        """
+
+        root = project_tool.root
+
+        package_json = root / "package.json"
+
+        if package_json.exists():
+
+            package_data = (
+                self._read_json_file(
+                    package_json
+                )
+            )
+
+            scripts = package_data.get(
+                "scripts",
+                {},
+            )
+
+            if isinstance(
+                scripts,
+                dict,
+            ):
+
+                smoke_script = None
+
+                for name in (
+                    "smoke",
+                    "test:smoke",
+                    "integration",
+                ):
+
+                    if name in scripts:
+
+                        smoke_script = name
+                        break
+
+                if smoke_script:
+
+                    if not (
+                        root / "node_modules"
+                    ).exists():
+
+                        return self._skipped_validation(
+                            f"npm run {smoke_script}",
+                            "node_modules directory was not found.",
+                        )
+
+                    return self._run_command(
+                        [
+                            "npm",
+                            "run",
+                            smoke_script,
+                        ],
+                        timeout=self.VALIDATION_TIMEOUT,
+                    )
+
+        return None
+
+    # =========================================================
+    # SKIPPED VALIDATION
+    # =========================================================
+
+    @staticmethod
+    def _skipped_validation(
+        command: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """
+        Create a standardized skipped validation result.
+        """
+
+        print(
+            "[ProjectValidation] SKIPPED: "
+            f"{command} — {reason}"
+        )
+
+        return {
+            "status": "SKIPPED",
+            "success": True,
+            "critical": False,
+            "command": command,
+            "output": reason,
+            "returncode": None,
+        }
+
+    # =========================================================
+    # VALIDATION REPORT
+    # =========================================================
+
+    def _build_validation_report(
+        self,
+        results: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """
+        Build a normalized project validation report.
+        """
+
+        if not results:
+
+            return {
+                "critical_failure": True,
+                "validated": False,
+                "summary": (
+                    "FAIL: No project-specific validation "
+                    "could be detected."
+                ),
+                "details": (
+                    "DevActive could not identify a safe "
+                    "validation strategy for this project."
+                ),
+                "results": [],
+            }
+
+        failures = [
+            result
+            for result in results
+            if result.get("status") == "FAIL"
+        ]
+
+        passes = [
+            result
+            for result in results
+            if result.get("status") == "PASS"
+        ]
+
+        skipped = [
+            result
+            for result in results
+            if result.get("status") == "SKIPPED"
+        ]
+
+        critical_failures = [
+            result
+            for result in failures
+            if result.get("critical", True)
+        ]
+
+        details: list[str] = []
+
+        for result in results:
+
+            status = result.get(
+                "status",
+                "UNKNOWN",
+            )
+
+            command = result.get(
+                "command",
+                "unknown validation",
+            )
+
+            details.append(
+                f"{status}: {command}"
+            )
+
+            output = result.get(
+                "output",
+                "",
+            )
+
+            if output:
+
+                clean_output = (
+                    str(output).strip()
+                )
+
+                if len(clean_output) > 3000:
+
+                    clean_output = (
+                        clean_output[-3000:]
+                    )
+
+                details.append(
+                    clean_output
+                )
+
+                details.append("")
+
+        if critical_failures:
+
+            summary = (
+                f"FAIL: {len(critical_failures)} "
+                "critical validation check(s) failed."
+            )
+
+            critical_failure = True
+            validated = False
+
+        elif failures:
+
+            summary = (
+                f"FAIL: {len(failures)} validation "
+                "check(s) failed."
+            )
+
+            critical_failure = True
+            validated = False
+
+        elif passes:
+
+            summary = (
+                f"PASS: {len(passes)} validation "
+                "check(s) passed; "
+                f"{len(skipped)} check(s) skipped."
+            )
+
+            critical_failure = False
+            validated = True
+
+        else:
+
+            summary = (
+                "FAIL: No meaningful validation "
+                "check was executed."
+            )
+
+            critical_failure = True
+            validated = False
+
+        print(
+            "[ProjectValidation] "
+            f"{summary}"
+        )
+
+        return {
+            "critical_failure": critical_failure,
+            "validated": validated,
+            "summary": summary,
+            "details": "\n".join(
+                details
+            ).strip(),
+            "results": results,
+        }
+
+    # =========================================================
+    # VALIDATION PATH FILTER
+    # =========================================================
+
+    @staticmethod
+    def _is_ignored_validation_path(
+        path: Path,
+    ) -> bool:
+        """
+        Ignore common generated/dependency directories
+        during recursive validation.
+        """
+
+        ignored = {
+            ".git",
+            ".venv",
+            "venv",
+            "env",
+            "node_modules",
+            "__pycache__",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".ruff_cache",
+            ".tox",
+            ".nox",
+            "dist",
+            "build",
+            "target",
+            "vendor",
+            ".gradle",
+        }
+
+        return any(
+            part in ignored
+            for part in path.parts
         )
 
     # =========================================================
@@ -1546,10 +2685,16 @@ Return ONLY JSON.
     ) -> dict[str, Any]:
         """
         Run a command inside the project root.
+
+        Output is truncated to prevent enormous compiler/test
+        logs from consuming DevActive memory or AI context.
         """
 
         command_text = " ".join(
-            command
+            self._safe_command_display(
+                item
+                for item in command
+            )
         )
 
         print(
@@ -1573,8 +2718,23 @@ Return ONLY JSON.
                 + process.stderr
             ).strip()
 
+            output = self._truncate_output(
+                output,
+                self.COMMAND_OUTPUT_LIMIT,
+            )
+
+            success = (
+                process.returncode == 0
+            )
+
             return {
-                "success": process.returncode == 0,
+                "status": (
+                    "PASS"
+                    if success
+                    else "FAIL"
+                ),
+                "success": success,
+                "critical": True,
                 "command": command_text,
                 "output": output,
                 "returncode": process.returncode,
@@ -1583,7 +2743,9 @@ Return ONLY JSON.
         except subprocess.TimeoutExpired:
 
             return {
+                "status": "FAIL",
                 "success": False,
+                "critical": True,
                 "command": command_text,
                 "output": (
                     f"Command timed out after "
@@ -1595,7 +2757,9 @@ Return ONLY JSON.
         except FileNotFoundError:
 
             return {
+                "status": "FAIL",
                 "success": False,
+                "critical": True,
                 "command": command_text,
                 "output": (
                     "Required command was not found "
@@ -1607,11 +2771,62 @@ Return ONLY JSON.
         except Exception as exc:
 
             return {
+                "status": "FAIL",
                 "success": False,
+                "critical": True,
                 "command": command_text,
                 "output": str(exc),
                 "returncode": None,
             }
+
+    # =========================================================
+    # COMMAND DISPLAY SAFETY
+    # =========================================================
+
+    @staticmethod
+    def _safe_command_display(
+        values: Any,
+    ) -> list[str]:
+        """
+        Convert command values into safe display strings.
+        """
+
+        return [
+            str(value)
+            for value in values
+        ]
+
+    # =========================================================
+    # OUTPUT TRUNCATION
+    # =========================================================
+
+    @staticmethod
+    def _truncate_output(
+        output: str,
+        limit: int,
+    ) -> str:
+        """
+        Keep command output within a safe size.
+        """
+
+        if not output:
+
+            return ""
+
+        if len(output) <= limit:
+
+            return output
+
+        omitted = (
+            len(output) - limit
+        )
+
+        return (
+            output[:limit]
+            + "\n\n"
+            f"... DevActive truncated {omitted} "
+            "characters of command output ..."
+        )
 
     # =========================================================
     # GIT DIFF
@@ -1621,10 +2836,11 @@ Return ONLY JSON.
         self,
     ) -> str:
         """
-        Return the current Git diff.
-
-        Read-only operation.
+        Return a Git diff containing tracked changes and
+        untracked DevActive files.
         """
+
+        sections: list[str] = []
 
         try:
 
@@ -1632,6 +2848,8 @@ Return ONLY JSON.
                 [
                     "git",
                     "diff",
+                    "--no-ext-diff",
+                    "HEAD",
                     "--",
                 ],
                 cwd=project_tool.root,
@@ -1641,34 +2859,166 @@ Return ONLY JSON.
                 shell=False,
             )
 
-            return process.stdout.strip()
+            if process.returncode == 0:
+
+                if process.stdout.strip():
+
+                    sections.append(
+                        process.stdout.strip()
+                    )
+
+            else:
+
+                print(
+                    "[Git] Could not collect tracked diff: "
+                    f"{process.stderr.strip()}"
+                )
 
         except Exception as exc:
 
             print(
-                "[Git] Could not collect diff: "
+                "[Git] Could not collect tracked diff: "
                 f"{exc}"
             )
 
-            return ""
+        try:
+
+            status = self._git_status_porcelain()
+
+            for line in status.splitlines():
+
+                if not line:
+                    continue
+
+                status_code = line[:2]
+
+                path_text = line[3:]
+
+                if " -> " in path_text:
+
+                    path_text = (
+                        path_text.split(
+                            " -> ",
+                            1,
+                        )[-1]
+                    )
+
+                if "?" not in status_code:
+                    continue
+
+                normalized = (
+                    path_text.strip()
+                    .replace(
+                        "\\",
+                        "/",
+                    )
+                )
+
+                try:
+
+                    safe_path = (
+                        project_tool._resolve_safe_path(
+                            normalized
+                        )
+                    )
+
+                except Exception:
+
+                    continue
+
+                if not safe_path.exists():
+                    continue
+
+                if not safe_path.is_file():
+                    continue
+
+                try:
+
+                    content = safe_path.read_text(
+                        encoding="utf-8"
+                    )
+
+                except Exception:
+
+                    content = (
+                        "[Binary or unreadable file]"
+                    )
+
+                sections.append(
+                    (
+                        f"diff --git a/{normalized} "
+                        f"b/{normalized}\n"
+                        f"new file mode 100644\n"
+                        f"--- /dev/null\n"
+                        f"+++ b/{normalized}\n"
+                        f"@@ -0,0 +1 @@\n"
+                        + "\n".join(
+                            f"+{line}"
+                            for line in content.splitlines()
+                        )
+                    )
+                )
+
+        except Exception as exc:
+
+            print(
+                "[Git] Could not collect untracked "
+                f"files: {exc}"
+            )
+
+        return "\n\n".join(
+            sections
+        ).strip()
+
+    # =========================================================
+    # GIT CHANGES EXIST
+    # =========================================================
+
+    def _git_changes_exist(
+        self,
+    ) -> bool:
+        """
+        Return True when Git reports any working-tree changes.
+        """
+
+        try:
+
+            status = (
+                self._git_status_porcelain()
+            )
+
+            return bool(
+                status.strip()
+            )
+
+        except Exception as exc:
+
+            print(
+                "[Git] Could not determine whether "
+                f"changes exist: {exc}"
+            )
+
+            return False
 
     # =========================================================
     # DIFF SUMMARY
     # =========================================================
 
-    @staticmethod
     def _summarize_diff(
+        self,
         before: str,
         after: str,
+        before_status: str = "",
+        after_status: str = "",
     ) -> str:
         """
-        Produce a user-readable summary of the Git diff.
+        Produce a user-readable summary of Git changes.
         """
 
-        if not after.strip():
+        if not after_status.strip():
 
             return (
-                "No Git diff detected."
+                "No Git changes detected."
             )
 
         lines = after.splitlines()
@@ -1682,6 +3032,37 @@ Return ONLY JSON.
             ):
 
                 path = line[6:]
+
+                if path not in changed_files:
+
+                    changed_files.append(
+                        path
+                    )
+
+        for status_line in after_status.splitlines():
+
+            if not status_line:
+                continue
+
+            status_code = status_line[:2]
+
+            if "?" in status_code:
+
+                path = status_line[3:].strip()
+
+                if " -> " in path:
+
+                    path = (
+                        path.split(
+                            " -> ",
+                            1,
+                        )[-1]
+                    )
+
+                path = path.replace(
+                    "\\",
+                    "/",
+                )
 
                 if path not in changed_files:
 
@@ -1736,6 +3117,52 @@ Return ONLY JSON.
         )
 
     # =========================================================
+    # GIT STATUS
+    # =========================================================
+
+    def _git_status_porcelain(
+        self,
+    ) -> str:
+        """
+        Return the Git working-tree status.
+        """
+
+        result = self._run_command(
+            [
+                "git",
+                "status",
+                "--porcelain",
+            ],
+            timeout=30,
+        )
+
+        if not result["success"]:
+
+            raise RuntimeError(
+                result["output"]
+                or
+                "Could not determine Git "
+                "working-tree status."
+            )
+
+        return result["output"].strip()
+
+    # =========================================================
+    # GIT WORKING TREE
+    # =========================================================
+
+    def _git_working_tree_clean(
+        self,
+    ) -> bool:
+        """
+        Return True when the Git working tree is clean.
+        """
+
+        return not bool(
+            self._git_status_porcelain()
+        )
+
+    # =========================================================
     # GIT / GITHUB PUBLISHING
     # =========================================================
 
@@ -1751,35 +3178,11 @@ Return ONLY JSON.
         Commit, push, and create a GitHub pull request.
 
         DevActive NEVER merges the pull request.
-
-        Pipeline:
-
-            verify Git
-                ↓
-            verify GitHub CLI
-                ↓
-            verify authentication
-                ↓
-            create fix branch if necessary
-                ↓
-            git add
-                ↓
-            git commit
-                ↓
-            git push
-                ↓
-            gh pr create
-                ↓
-            return PR URL
         """
 
         print(
             "[GitPublish] Preparing project for GitHub..."
         )
-
-        # -----------------------------------------------------
-        # Verify Git repository
-        # -----------------------------------------------------
 
         if not self._is_git_repository():
 
@@ -1787,10 +3190,6 @@ Return ONLY JSON.
                 "Publishing skipped.\n\n"
                 "The project is not a Git repository."
             )
-
-        # -----------------------------------------------------
-        # Verify GitHub CLI
-        # -----------------------------------------------------
 
         if not self._command_exists(
             "gh"
@@ -1803,10 +3202,6 @@ Return ONLY JSON.
                 "Install GitHub CLI and authenticate "
                 "before asking DevActive to publish."
             )
-
-        # -----------------------------------------------------
-        # Verify GitHub authentication
-        # -----------------------------------------------------
 
         auth_result = self._run_command(
             [
@@ -1826,10 +3221,6 @@ Return ONLY JSON.
                 "your GitHub account."
             )
 
-        # -----------------------------------------------------
-        # Get current branch
-        # -----------------------------------------------------
-
         current_branch = (
             self._git_current_branch()
         )
@@ -1842,13 +3233,9 @@ Return ONLY JSON.
             )
 
         print(
-            f"[GitPublish] Current branch: "
+            "[GitPublish] Current branch: "
             f"{current_branch}"
         )
-
-        # -----------------------------------------------------
-        # Never publish directly to main/master
-        # -----------------------------------------------------
 
         protected_branches = {
             "main",
@@ -1873,13 +3260,9 @@ Return ONLY JSON.
             branch_name = current_branch
 
         print(
-            f"[GitPublish] Publishing branch: "
+            "[GitPublish] Publishing branch: "
             f"{branch_name}"
         )
-
-        # -----------------------------------------------------
-        # Check working tree
-        # -----------------------------------------------------
 
         status_result = self._run_command(
             [
@@ -1904,10 +3287,6 @@ Return ONLY JSON.
                 "Publishing stopped because there are "
                 "no changes to commit."
             )
-
-        # -----------------------------------------------------
-        # Stage only files DevActive changed
-        # -----------------------------------------------------
 
         print(
             "[GitPublish] Staging DevActive changes..."
@@ -1937,10 +3316,6 @@ Return ONLY JSON.
                 f"changes:\n{add_result['output']}"
             )
 
-        # -----------------------------------------------------
-        # Verify staged changes
-        # -----------------------------------------------------
-
         staged_result = self._run_command(
             [
                 "git",
@@ -1965,19 +3340,11 @@ Return ONLY JSON.
                 "did not produce any staged changes."
             )
 
-        # -----------------------------------------------------
-        # Extract issue references
-        # -----------------------------------------------------
-
         issue_references = (
             self._extract_issue_references(
                 message
             )
         )
-
-        # -----------------------------------------------------
-        # Build commit message
-        # -----------------------------------------------------
 
         commit_message = (
             self._build_commit_message(
@@ -1986,13 +3353,9 @@ Return ONLY JSON.
         )
 
         print(
-            f"[GitPublish] Commit message: "
+            "[GitPublish] Commit message: "
             f"{commit_message}"
         )
-
-        # -----------------------------------------------------
-        # Commit
-        # -----------------------------------------------------
 
         commit_result = self._run_command(
             [
@@ -2015,10 +3378,6 @@ Return ONLY JSON.
         print(
             "[GitPublish] Commit successful."
         )
-
-        # -----------------------------------------------------
-        # Push
-        # -----------------------------------------------------
 
         print(
             "[GitPublish] Pushing changes..."
@@ -2049,19 +3408,11 @@ Return ONLY JSON.
             "[GitPublish] Push successful."
         )
 
-        # -----------------------------------------------------
-        # Build PR title
-        # -----------------------------------------------------
-
         pr_title = (
             self._build_pr_title(
                 summary
             )
         )
-
-        # -----------------------------------------------------
-        # Build PR body
-        # -----------------------------------------------------
 
         pr_body = (
             self._build_pr_body(
@@ -2072,10 +3423,6 @@ Return ONLY JSON.
                 issue_references=issue_references,
             )
         )
-
-        # -----------------------------------------------------
-        # Create PR
-        # -----------------------------------------------------
 
         print(
             "[GitPublish] Creating pull request..."
@@ -2105,10 +3452,6 @@ Return ONLY JSON.
                 f"{pr_result['output']}"
             )
 
-        # -----------------------------------------------------
-        # Extract PR URL
-        # -----------------------------------------------------
-
         pr_url = (
             self._extract_pr_url(
                 pr_result["output"]
@@ -2128,13 +3471,9 @@ Return ONLY JSON.
             )
 
         print(
-            f"[GitPublish] Pull request created: "
+            "[GitPublish] Pull request created: "
             f"{pr_url}"
         )
-
-        # -----------------------------------------------------
-        # Final result
-        # -----------------------------------------------------
 
         result_lines = [
             "GITHUB PUBLISH RESULT",
@@ -2217,16 +3556,12 @@ Return ONLY JSON.
         """
         Check whether a command exists in PATH.
 
-        This implementation works on Windows and Unix-like
-        systems.
+        Works on Windows and Unix-like systems.
         """
 
         try:
 
-            if (
-                __import__("os").name
-                == "nt"
-            ):
+            if os.name == "nt":
 
                 check_command = [
                     "where",
@@ -2314,7 +3649,7 @@ Return ONLY JSON.
         )
 
         print(
-            f"[GitPublish] Creating branch: "
+            "[GitPublish] Creating branch: "
             f"{branch_name}"
         )
 
@@ -2349,15 +3684,6 @@ Return ONLY JSON.
     ) -> list[str]:
         """
         Extract GitHub issue references from the user's request.
-
-        Examples:
-
-            close #123
-            closes #123
-            fix #45
-            fixes #45
-            resolve #99
-            resolves #99
         """
 
         if not message:
@@ -2503,9 +3829,6 @@ Return ONLY JSON.
     ) -> str:
         """
         Build the GitHub pull request body.
-
-        Issue-closing references are included using GitHub's
-        supported syntax.
         """
 
         lines = [
@@ -2526,10 +3849,6 @@ Return ONLY JSON.
             "### Changes",
             "",
         ]
-
-        # -----------------------------------------------------
-        # Changed files
-        # -----------------------------------------------------
 
         if diff.strip():
 
@@ -2573,10 +3892,6 @@ Return ONLY JSON.
                 "Git changes were detected."
             )
 
-        # -----------------------------------------------------
-        # Issue references
-        # -----------------------------------------------------
-
         if issue_references:
 
             lines.extend(
@@ -2592,10 +3907,6 @@ Return ONLY JSON.
                 lines.append(
                     reference
                 )
-
-        # -----------------------------------------------------
-        # Footer
-        # -----------------------------------------------------
 
         lines.extend(
             [
@@ -2815,3 +4126,4 @@ Return ONLY JSON.
 
 
 agent_executor = AgentExecutor()
+

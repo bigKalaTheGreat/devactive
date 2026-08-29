@@ -4,7 +4,7 @@ from app.database.connection import AsyncSessionLocal
 from app.conversations.context import conversation_context_service
 
 
-async def test():
+async def run_context_test():
     async with AsyncSessionLocal() as db:
         context = await conversation_context_service.get_context(
             10,
@@ -23,4 +23,4 @@ async def test():
 
 
 if __name__ == "__main__":
-    asyncio.run(test())
+    asyncio.run(run_context_test())
