@@ -18,14 +18,13 @@ class WebSearchTool(BaseTool):
 
     DevActive decides WHEN web search is required.
 
-    This class is responsible only for:
+    This class is responsible for:
         1. receiving a search query
-        2. contacting the configured search backend
-        3. normalizing the results
-        4. returning them to DevActive
-
-    The reasoning system does not depend on a specific
-    search provider.
+        2. cleaning the query
+        3. contacting the configured search backend
+        4. normalizing the results
+        5. formatting results for the AI
+        6. returning them to DevActive
     """
 
     @property
@@ -38,6 +37,52 @@ class WebSearchTool(BaseTool):
             "Search the live web when current, recent, "
             "or externally verified information is required."
         )
+
+    # =========================================================
+    # QUERY CLEANING
+    # =========================================================
+
+    @staticmethod
+    def clean_query(message: str) -> str:
+        """
+        Convert a natural-language request into a clean
+        web-search query.
+        """
+
+        if not message:
+            return ""
+
+        query = message.strip()
+
+        prefixes = (
+            "search the web for ",
+            "search web for ",
+            "search for ",
+            "search ",
+            "find current information about ",
+            "find information about ",
+            "look up ",
+            "look for ",
+            "tell me the latest about ",
+            "what is the latest about ",
+            "what's the latest about ",
+        )
+
+        lowered = query.lower()
+
+        for prefix in prefixes:
+            if lowered.startswith(prefix):
+                query = query[len(prefix):].strip()
+                break
+
+        if query.endswith("?"):
+            query = query[:-1].strip()
+
+        return query
+
+    # =========================================================
+    # TOOL EXECUTION
+    # =========================================================
 
     async def execute(self, query: str) -> ToolResult:
         """
@@ -100,16 +145,111 @@ class WebSearchTool(BaseTool):
                 error=f"Web search failed: {exc}",
             )
 
-    async def _google_search(self, query: str) -> ToolResult:
-        """
-        Google search backend.
+    # =========================================================
+    # SEARCH COMPATIBILITY METHOD
+    # =========================================================
 
-        This method is deliberately isolated from the tool
-        interface so the provider can be replaced later.
+    async def search(
+        self,
+        query: str,
+    ) -> list[dict]:
+        """
+        Compatibility wrapper used by AgentExecutor.
+
+        Returns a simple list of normalized search results.
         """
 
-        api_key = os.getenv("GOOGLE_SEARCH_API_KEY")
-        search_engine_id = os.getenv("GOOGLE_SEARCH_ENGINE_ID")
+        result = await self.execute(query)
+
+        if not result.success:
+            raise RuntimeError(
+                result.error or "Web search failed."
+            )
+
+        if not result.data:
+            return []
+
+        if isinstance(result.data, dict):
+            return result.data.get(
+                "results",
+                [],
+            )
+
+        if isinstance(result.data, list):
+            return result.data
+
+        return []
+
+    # =========================================================
+    # RESULT FORMATTING
+    # =========================================================
+
+    @staticmethod
+    def format_results(
+        results: list[dict],
+    ) -> str:
+        """
+        Format normalized search results into text that
+        can be supplied to the AI provider.
+        """
+
+        if not results:
+            return "No search results were found."
+
+        formatted = []
+
+        for index, result in enumerate(
+            results,
+            start=1,
+        ):
+            title = result.get(
+                "title",
+                "Untitled",
+            )
+
+            url = result.get(
+                "url",
+                "",
+            )
+
+            snippet = result.get(
+                "snippet",
+                "",
+            )
+
+            formatted.append(
+                f"""Source {index}
+Title: {title}
+URL: {url}
+Snippet: {snippet}
+"""
+            )
+
+        return "\n".join(formatted)
+
+    # =========================================================
+    # GOOGLE SEARCH
+    # =========================================================
+
+    async def _google_search(
+        self,
+        query: str,
+    ) -> ToolResult:
+        """
+        Google Custom Search backend.
+
+        This method is deliberately isolated from the
+        public tool interface so another provider can
+        be added later.
+        """
+
+        api_key = os.getenv(
+            "GOOGLE_SEARCH_API_KEY"
+        )
+
+        search_engine_id = os.getenv(
+            "GOOGLE_SEARCH_ENGINE_ID"
+        )
 
         if not api_key:
             return ToolResult(
@@ -129,7 +269,10 @@ class WebSearchTool(BaseTool):
                 ),
             )
 
-        url = "https://www.googleapis.com/customsearch/v1"
+        url = (
+            "https://www.googleapis.com/"
+            "customsearch/v1"
+        )
 
         params = {
             "key": api_key,
@@ -153,20 +296,22 @@ class WebSearchTool(BaseTool):
 
         results = []
 
-        for item in payload.get("items", []):
+        for item in payload.get(
+            "items",
+            [],
+        ):
             results.append(
                 {
-                    "title": item.get("title"),
-                    "url": item.get("link"),
-                    "snippet": item.get("snippet"),
+                    "title": item.get(
+                        "title"
+                    ),
+                    "url": item.get(
+                        "link"
+                    ),
+                    "snippet": item.get(
+                        "snippet"
+                    ),
                 }
-            )
-
-        if not results:
-            return ToolResult(
-                success=True,
-                data=[],
-                error=None,
             )
 
         return ToolResult(
