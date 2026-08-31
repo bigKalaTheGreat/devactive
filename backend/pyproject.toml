@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "devactive"
+version = "0.1.0"
+description = "DevActive cross-platform AI coding agent"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+devactive = "devactive_cli:cli"
+
+[tool.setuptools]
+py-modules = ["devactive_cli"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
