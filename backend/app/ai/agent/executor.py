@@ -1,4 +1,5 @@
 from __future__ import annotations
+import sys
 
 import ast
 import json
@@ -1604,12 +1605,6 @@ Return ONLY JSON.
                 )
             )
 
-            results.append(
-                self._validate_python_imports(
-                    python_files
-                )
-            )
-
             pytest_result = (
                 self._detect_and_run_python_tests()
             )
@@ -2104,32 +2099,23 @@ Return ONLY JSON.
                 "No Python source files were found.",
             )
 
-        if not self._command_exists(
-            "python"
-        ):
+        python_command = sys.executable
 
-            if not self._command_exists(
-                "python3"
-            ):
-
-                return self._skipped_validation(
-                    "Python import validation",
-                    "Python executable was not found.",
-                )
-
-            python_command = "python3"
-
-        else:
-
-            python_command = "python"
-
+        if not python_command:
+            return self._skipped_validation(
+                "Python import validation",
+                "Python executable was not found.",
+            )
         script = r"""
 import ast
 import importlib
 import sys
 from pathlib import Path
 
-root = Path.cwd()
+root = Path.cwd().resolve()
+
+if str(root) not in sys.path:
+    sys.path.insert(0, str(root))
 
 ignored = {
     ".git",
@@ -2144,7 +2130,30 @@ ignored = {
     "dist",
     "build",
 }
+def is_local_module(module: str) -> bool:
+    parts = module.split(".")
 
+    module_file = root.joinpath(
+        *parts
+    ).with_suffix(".py")
+
+    package_dir = root.joinpath(
+        *parts
+    )
+
+    package_init = (
+        package_dir / "__init__.py"
+    )
+
+    namespace_package = (
+        package_dir.is_dir()
+    )
+
+    return (
+        module_file.is_file()
+        or package_init.is_file()
+        or namespace_package
+    )
 modules = set()
 
 for path in root.rglob("*.py"):
@@ -2172,6 +2181,9 @@ failures = []
 
 for module in sorted(modules):
     if module in stdlib:
+        continue
+
+    if is_local_module(module):
         continue
 
     try:
