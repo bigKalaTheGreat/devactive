@@ -1099,9 +1099,95 @@ class ProjectTool:
 
 
 # =============================================================
+# PROJECT ROOT DISCOVERY
+# =============================================================
+
+PROJECT_ROOT_MARKERS = {
+    ".git",
+    "pyproject.toml",
+    "requirements.txt",
+    "package.json",
+    "go.mod",
+    "Cargo.toml",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
+    "Gemfile",
+    "mix.exs",
+    "pubspec.yaml",
+}
+
+
+def discover_project_root(
+    start_path: str | Path | None = None,
+) -> Path:
+    """
+    Discover the user's project root.
+
+    Git repository roots are preferred over nested language/package
+    markers. This allows projects such as:
+
+        project/
+        ├── .git/
+        ├── backend/
+        │   └── requirements.txt
+        └── frontend/
+            └── package.json
+
+    to correctly resolve to:
+
+        project/
+
+    If no Git repository is found, recognized project markers are
+    used as a fallback.
+    """
+
+    if start_path is None:
+        current = Path.cwd().resolve()
+    else:
+        current = Path(start_path).resolve()
+
+    if current.is_file():
+        current = current.parent
+
+    candidates = [
+        current,
+        *current.parents,
+    ]
+
+    # ---------------------------------------------------------
+    # 1. Prefer Git repository root.
+    # ---------------------------------------------------------
+
+    for candidate in candidates:
+
+        if (candidate / ".git").exists():
+            return candidate
+
+    # ---------------------------------------------------------
+    # 2. Fall back to recognized project markers.
+    # ---------------------------------------------------------
+
+    for candidate in candidates:
+
+        for marker in PROJECT_ROOT_MARKERS:
+
+            marker_path = candidate / marker
+
+            if marker_path.exists():
+                return candidate
+
+    # ---------------------------------------------------------
+    # 3. No recognizable project structure.
+    # ---------------------------------------------------------
+
+    return current
+
+# =============================================================
 # GLOBAL PROJECT TOOL
 # =============================================================
 
 project_tool = ProjectTool(
-    Path(__file__).resolve().parents[4]
+    discover_project_root()
 )

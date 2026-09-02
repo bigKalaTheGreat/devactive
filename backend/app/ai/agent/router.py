@@ -7,10 +7,12 @@ class Intent(str, Enum):
     LIVE_INFORMATION = "live_information"
     KNOWLEDGE = "knowledge"
     TOOL_REQUIRED = "tool_required"
+
     PROJECT_SEARCH = "project_search"
     PROJECT_READ = "project_read"
     PROJECT_ANALYSIS = "project_analysis"
     PROJECT_FIX = "project_fix"
+    DEPENDENCY_AUDIT = "dependency_audit"
 
 
 class AgentRouter:
@@ -19,8 +21,8 @@ class AgentRouter:
 
     The router is project-agnostic and language-agnostic.
 
-    It determines what the user wants to do rather than assuming
-    a particular programming language or framework.
+    It determines what the user wants DevActive to do rather than
+    assuming a particular programming language or framework.
     """
 
     LIVE_KEYWORDS = {
@@ -64,7 +66,6 @@ class AgentRouter:
     }
 
     PROJECT_FIX_TARGETS = {
-        # Project-level targets
         "project",
         "code",
         "codebase",
@@ -75,8 +76,6 @@ class AgentRouter:
         "system",
         "repository",
         "repo",
-
-        # Application layers
         "frontend",
         "backend",
         "server",
@@ -84,8 +83,6 @@ class AgentRouter:
         "api",
         "website",
         "webapp",
-
-        # Code structures
         "module",
         "component",
         "function",
@@ -95,8 +92,6 @@ class AgentRouter:
         "service",
         "route",
         "endpoint",
-
-        # Infrastructure / data
         "database",
         "db",
         "migration",
@@ -107,11 +102,8 @@ class AgentRouter:
         "login",
         "config",
         "configuration",
-
-        # Features / implementation
         "feature",
         "implementation",
-        "integration",
         "dependency",
         "dependencies",
         "build",
@@ -143,50 +135,110 @@ class AgentRouter:
         "find bugs",
         "find a bug",
         "find this bug",
-
         "debug my project",
         "debug the project",
         "debug this project",
-
         "debug my code",
         "debug the code",
         "debug this code",
-
         "analyze my project",
         "analyse my project",
         "analyze the project",
         "analyse the project",
         "analyze this project",
         "analyse this project",
-
         "analyze my code",
         "analyse my code",
         "analyze the code",
         "analyse the code",
         "analyze this code",
         "analyse this code",
-
         "review my project",
         "review the project",
-        "review this project",
-
         "review my code",
         "review the code",
         "review this code",
-
         "find the problem",
         "find the issue",
         "find issues",
-
         "why is this failing",
         "why does this fail",
         "why is my project failing",
         "why is the project failing",
-
         "what is wrong with my code",
         "what is wrong with the code",
         "what is wrong with my project",
         "what is wrong with the project",
+    }
+
+    PROJECT_ANALYSIS_ACTIONS = {
+        "check",
+        "inspect",
+        "analyze",
+        "analyse",
+        "review",
+        "debug",
+        "audit",
+        "examine",
+    }
+
+    PROJECT_REFERENCES = {
+        "project",
+        "codebase",
+        "repository",
+        "repo",
+        "code",
+        "application",
+        "app",
+        "software",
+        "system",
+        "frontend",
+        "backend",
+        "front end",
+        "back end",
+    }
+
+    PROJECT_ANALYSIS_PHRASES = {
+        "check the project",
+        "check my project",
+        "check this project",
+        "check the code",
+        "check my code",
+        "check this code",
+        "check the codebase",
+        "check my codebase",
+        "check this codebase",
+        "check the repository",
+        "check my repository",
+        "check this repository",
+        "check the repo",
+        "check my repo",
+        "check this repo",
+        "check the frontend",
+        "check my frontend",
+        "check this frontend",
+        "check the backend",
+        "check my backend",
+        "check this backend",
+        "check the frontend and backend",
+        "check my frontend and backend",
+        "check the front end and back end",
+        "check the project root",
+        "inspect the project",
+        "inspect my project",
+        "inspect this project",
+        "inspect the codebase",
+        "inspect my codebase",
+        "analyze the project",
+        "analyse the project",
+        "analyze my project",
+        "analyse my project",
+        "review the project",
+        "review my project",
+        "review this project",
+        "audit the project",
+        "audit my project",
+        "audit this project",
     }
 
     # =========================================================
@@ -197,30 +249,39 @@ class AgentRouter:
         "search project",
         "search the project",
         "search this project",
-
         "search codebase",
         "search the codebase",
         "search this codebase",
-
         "find in project",
         "find in the project",
         "find in this project",
-
         "find in codebase",
         "find in the codebase",
         "find in this codebase",
-
         "locate in project",
         "locate in the project",
-
         "look for in project",
         "look for in the project",
-
         "search for in project",
         "search for in the project",
-
         "search my project",
         "search my codebase",
+    }
+
+    PROJECT_LIST_ACTIONS = {
+        "list",
+        "show",
+        "display",
+        "enumerate",
+    }
+
+    PROJECT_LIST_REFERENCES = {
+        "files",
+        "file",
+        "directories",
+        "directory",
+        "folders",
+        "folder",
     }
 
     # =========================================================
@@ -231,30 +292,71 @@ class AgentRouter:
         "read file",
         "read the file",
         "read this file",
-
         "open file",
         "open the file",
         "open this file",
-
         "show file",
         "show the file",
         "show this file",
-
         "inspect file",
         "inspect the file",
         "inspect this file",
-
         "view file",
         "view the file",
         "view this file",
-
         "read project file",
         "open project file",
         "show project file",
     }
 
     # =========================================================
-    # GENERAL CODING
+    # DEPENDENCY AUDIT
+    # =========================================================
+
+    DEPENDENCY_KEYWORDS = {
+        "dependency",
+        "dependencies",
+        "package",
+        "packages",
+        "requirements",
+        "requirement",
+        "libraries",
+        "library",
+        "modules",
+    }
+
+    DEPENDENCY_AUDIT_ACTIONS = {
+        "check",
+        "audit",
+        "find",
+        "detect",
+        "identify",
+        "compare",
+        "verify",
+    }
+
+    DEPENDENCY_AUDIT_PHRASES = {
+        "missing dependencies",
+        "missing dependency",
+        "missing packages",
+        "missing package",
+        "missing requirements",
+        "dependencies missing",
+        "dependency missing",
+        "packages missing",
+        "package missing",
+        "dependencies not included",
+        "dependency not included",
+        "packages not included",
+        "requirements not included",
+        "not in requirements.txt",
+        "not included in requirements.txt",
+        "missing from requirements.txt",
+        "missing from package.json",
+    }
+
+    # =========================================================
+    # CODING
     # =========================================================
 
     CODING_KEYWORDS = {
@@ -282,7 +384,6 @@ class AgentRouter:
         "shell",
         "bash",
         "powershell",
-
         "fastapi",
         "django",
         "flask",
@@ -292,12 +393,10 @@ class AgentRouter:
         "vue",
         "angular",
         "svelte",
-
         "sqlalchemy",
         "postgresql",
         "mysql",
         "mongodb",
-
         "function",
         "class",
         "api",
@@ -317,26 +416,16 @@ class AgentRouter:
     # CLASSIFICATION
     # =========================================================
 
-    def classify(self, message: str) -> Intent:
-        """
-        Classify the user's request.
-
-        Project-fixing requests have higher priority than ordinary
-        coding requests so that messages such as:
-
-            "fix my Go backend"
-
-        become PROJECT_FIX instead of CODING.
-        """
-
+    def classify(
+        self,
+        message: str,
+    ) -> Intent:
         text = message.lower().strip()
 
         if not text:
             return Intent.GENERAL
 
-        # -----------------------------------------------------
-        # 1. Explicit local tool execution
-        # -----------------------------------------------------
+        # Most specific operations first.
 
         if self._contains(
             text,
@@ -344,26 +433,25 @@ class AgentRouter:
         ):
             return Intent.TOOL_REQUIRED
 
-        # -----------------------------------------------------
-        # 2. Project modification
-        # -----------------------------------------------------
+        if self._is_dependency_audit_request(
+            text
+        ):
+            return Intent.DEPENDENCY_AUDIT
 
-        if self._is_project_fix_request(text):
+        if self._is_project_fix_request(
+            text
+        ):
             return Intent.PROJECT_FIX
 
-        # -----------------------------------------------------
-        # 3. Project analysis
-        # -----------------------------------------------------
-
-        if self._contains(
-            text,
-            self.PROJECT_ANALYSIS_KEYWORDS,
+        if self._is_project_analysis_request(
+            text
         ):
             return Intent.PROJECT_ANALYSIS
 
-        # -----------------------------------------------------
-        # 4. Project file reading
-        # -----------------------------------------------------
+        if self._is_project_list_request(
+            text
+        ):
+            return Intent.PROJECT_SEARCH
 
         if self._contains(
             text,
@@ -371,19 +459,11 @@ class AgentRouter:
         ):
             return Intent.PROJECT_READ
 
-        # -----------------------------------------------------
-        # 5. Project searching
-        # -----------------------------------------------------
-
         if self._contains(
             text,
             self.PROJECT_SEARCH_KEYWORDS,
         ):
             return Intent.PROJECT_SEARCH
-
-        # -----------------------------------------------------
-        # 6. Live information
-        # -----------------------------------------------------
 
         if self._contains(
             text,
@@ -391,19 +471,11 @@ class AgentRouter:
         ):
             return Intent.LIVE_INFORMATION
 
-        # -----------------------------------------------------
-        # 7. General coding
-        # -----------------------------------------------------
-
         if self._contains(
             text,
             self.CODING_KEYWORDS,
         ):
             return Intent.CODING
-
-        # -----------------------------------------------------
-        # 8. General conversation
-        # -----------------------------------------------------
 
         return Intent.GENERAL
 
@@ -415,26 +487,6 @@ class AgentRouter:
         self,
         text: str,
     ) -> bool:
-        """
-        Detect requests to modify/fix a project.
-
-        This is deliberately language-agnostic.
-
-        Examples that should match:
-
-            fix my project
-            fix the frontend
-            fix the backend
-            fix my Go backend
-            fix my Rust application
-            fix my Java project
-            repair the API
-            correct the frontend
-            resolve the backend issue
-            debug and fix my project
-            find and fix the bug
-        """
-
         if self._contains(
             text,
             self.PROJECT_FIX_PHRASES,
@@ -454,7 +506,111 @@ class AgentRouter:
         return has_action and has_target
 
     # =========================================================
-    # KEYWORD MATCHING
+    # PROJECT ANALYSIS DETECTION
+    # =========================================================
+
+    def _is_project_analysis_request(
+        self,
+        text: str,
+    ) -> bool:
+        if self._contains(
+            text,
+            self.PROJECT_ANALYSIS_KEYWORDS,
+        ):
+            return True
+
+        if self._contains(
+            text,
+            self.PROJECT_ANALYSIS_PHRASES,
+        ):
+            return True
+
+        has_action = self._contains(
+            text,
+            self.PROJECT_ANALYSIS_ACTIONS,
+        )
+
+        has_project_reference = self._contains(
+            text,
+            self.PROJECT_REFERENCES,
+        )
+
+        return (
+            has_action
+            and has_project_reference
+        )
+
+    # =========================================================
+    # PROJECT LIST DETECTION
+    # =========================================================
+
+    def _is_project_list_request(
+        self,
+        text: str,
+    ) -> bool:
+        has_list_action = self._contains(
+            text,
+            self.PROJECT_LIST_ACTIONS,
+        )
+
+        has_file_reference = self._contains(
+            text,
+            self.PROJECT_LIST_REFERENCES,
+        )
+
+        has_project_reference = self._contains(
+            text,
+            self.PROJECT_REFERENCES,
+        )
+
+        return (
+            has_list_action
+            and has_file_reference
+            and has_project_reference
+        )
+
+    # =========================================================
+    # DEPENDENCY AUDIT DETECTION
+    # =========================================================
+
+    def _is_dependency_audit_request(
+        self,
+        text: str,
+    ) -> bool:
+        if self._contains(
+            text,
+            self.DEPENDENCY_AUDIT_PHRASES,
+        ):
+            return True
+
+        has_dependency = self._contains(
+            text,
+            self.DEPENDENCY_KEYWORDS,
+        )
+
+        has_audit_action = self._contains(
+            text,
+            self.DEPENDENCY_AUDIT_ACTIONS,
+        )
+
+        has_project_reference = self._contains(
+            text,
+            self.PROJECT_REFERENCES,
+        )
+
+        return (
+            has_dependency
+            and has_audit_action
+            and (
+                has_project_reference
+                or "requirements.txt" in text
+                or "package.json" in text
+                or "pyproject.toml" in text
+            )
+        )
+
+    # =========================================================
+    # KEYWORD HELPER
     # =========================================================
 
     @staticmethod
@@ -462,11 +618,6 @@ class AgentRouter:
         text: str,
         keywords: set[str],
     ) -> bool:
-        """
-        Return True if any keyword or phrase appears
-        in the user's message.
-        """
-
         return any(
             keyword in text
             for keyword in keywords
