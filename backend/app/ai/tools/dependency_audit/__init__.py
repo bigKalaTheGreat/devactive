@@ -4,6 +4,8 @@ from .detector import EcosystemDetector
 from .go import GoDependencyAuditor
 from .node import NodeDependencyAuditor
 from .python import PythonDependencyAuditor
+from .rust import RustDependencyAuditor
+from .jvm import JVMDependencyAuditor
 
 __all__ = [
     "DependencyAuditor",
@@ -12,4 +14,6 @@ __all__ = [
     "GoDependencyAuditor",
     "NodeDependencyAuditor",
     "PythonDependencyAuditor",
+    "RustDependencyAuditor",
+    "JVMDependencyAuditor",
 ]

@@ -4,7 +4,9 @@ from pathlib import Path
 from typing import Any
 
 from .detector import EcosystemDetector
+from .rust import RustDependencyAuditor
 from .node import NodeDependencyAuditor
+from .jvm import JVMDependencyAuditor
 from .manifests import Manifest
 from .go import GoDependencyAuditor
 from .python import PythonDependencyAuditor
@@ -30,6 +32,8 @@ class DependencyAuditor:
         "python": PythonDependencyAuditor,
         "node": NodeDependencyAuditor,
         "go": GoDependencyAuditor,
+        "rust": RustDependencyAuditor,
+        "jvm": JVMDependencyAuditor,
     }
 
     def __init__(

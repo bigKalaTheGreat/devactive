@@ -17,10 +17,21 @@ app/ai/providers/gemini.py
 app/ai/providers/local.py
 app/ai/tools/__init__.py
 app/ai/tools/calculator.py
+app/ai/tools/dependency_audit_old.py
 app/ai/tools/git.py
 app/ai/tools/project.py
 app/ai/tools/web_fetch.py
 app/ai/tools/web_search.py
+app/ai/tools/dependency_audit/__init__.py
+app/ai/tools/dependency_audit/auditor.py
+app/ai/tools/dependency_audit/base.py
+app/ai/tools/dependency_audit/detector.py
+app/ai/tools/dependency_audit/go.py
+app/ai/tools/dependency_audit/jvm.py
+app/ai/tools/dependency_audit/manifests.py
+app/ai/tools/dependency_audit/node.py
+app/ai/tools/dependency_audit/python.py
+app/ai/tools/dependency_audit/rust.py
 app/api/__init__.py
 app/api/routes/__init__.py
 app/api/routes/auth.py
@@ -68,3 +79,4 @@ devactive.egg-info/SOURCES.txt
 devactive.egg-info/dependency_links.txt
 devactive.egg-info/entry_points.txt
 devactive.egg-info/top_level.txt
+tests/test_dependency_audit.py
