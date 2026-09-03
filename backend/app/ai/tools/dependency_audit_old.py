@@ -493,25 +493,64 @@ class DependencyAuditor:
         dependencies: set[str] = set()
 
         try:
-            text = path.read_text(
-                encoding="utf-8-sig"
-            )
-
-        except (
-            OSError,
-            UnicodeDecodeError,
-        ):
+            raw = path.read_bytes()
+        except OSError:
             return dependencies
 
-        for line in text.splitlines():
+        # Requirements files are normally UTF-8, but projects can
+        # contain UTF-8/UTF-16 BOMs depending on how the file was created.
+        text = None
+
+        for encoding in (
+            "utf-8-sig",
+            "utf-16",
+            "utf-32",
+            "latin-1",
+        ):
+            try:
+                text = raw.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+
+        if text is None:
+            text = raw.decode(
+                "utf-8",
+                errors="replace",
+            )
+
+        # Join continuation lines used by requirements.txt.
+        logical_lines: list[str] = []
+        current = ""
+
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+
+            if not line:
+                continue
+
+            if line.endswith("\\"):
+                current += line[:-1].rstrip() + " "
+                continue
+
+            current += line
+            logical_lines.append(current)
+            current = ""
+
+        if current:
+            logical_lines.append(current)
+
+        for line in logical_lines:
             line = line.strip()
 
             if not line:
                 continue
 
+            # Full-line comments.
             if line.startswith("#"):
                 continue
 
+            # pip options and include/constraint directives.
             if line.startswith(
                 (
                     "-r ",
@@ -522,23 +561,46 @@ class DependencyAuditor:
                     "--index-url ",
                     "--find-links ",
                     "--trusted-host ",
+                    "--no-index",
+                    "--pre",
+                    "--upgrade",
+                    "--upgrade-strategy",
+                    "--use-pep517",
+                    "--no-use-pep517",
                 )
             ):
                 continue
 
-            line = line.split(
-                " #",
-                1,
+            # Editable installs and VCS/path dependencies cannot
+            # reliably be reduced to a distribution name here.
+            if line.startswith(
+                (
+                    "-e ",
+                    "--editable ",
+                    "git+",
+                    "hg+",
+                    "svn+",
+                    "bzr+",
+                    "http://",
+                    "https://",
+                )
+            ):
+                continue
+
+            # Remove inline comments while preserving URLs and markers.
+            line = re.split(
+                r"\s+#",
+                line,
+                maxsplit=1,
             )[0].strip()
 
-            dependency = (
-                self._dependency_name(line)
-            )
+            if not line:
+                continue
+
+            dependency = self._dependency_name(line)
 
             if dependency:
-                dependencies.add(
-                    dependency
-                )
+                dependencies.add(dependency)
 
         return dependencies
 

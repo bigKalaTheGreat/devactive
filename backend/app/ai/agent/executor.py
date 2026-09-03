@@ -16,6 +16,7 @@ from app.ai.agent.router import Intent
 from app.ai.service import ai_service
 from app.ai.tools.calculator import calculator_tool
 from app.ai.tools.project import project_tool
+from app.ai.tools.dependency_audit import DependencyAuditor
 from app.ai.tools.web_search import web_search_tool
 
 
@@ -148,6 +149,9 @@ class AgentExecutor:
 
         if intent == Intent.PROJECT_ANALYSIS:
             return await self._analyze_project(message)
+
+        if intent == Intent.DEPENDENCY_AUDIT:
+            return self._audit_dependencies(message)
 
         if intent == Intent.PROJECT_FIX:
             return await self._fix_project(message)
@@ -561,6 +565,172 @@ USER REQUEST:
             )
 
         return answer
+        # =========================================================
+    # DEPENDENCY AUDIT
+    # =========================================================
+
+    def _audit_dependencies(
+        self,
+        message: str,
+    ) -> str:
+        """
+        Audit project dependencies across detected ecosystems.
+
+        The auditor is read-only.
+
+        It does NOT:
+            - modify dependency manifests
+            - install packages
+            - uninstall packages
+            - modify source code
+            - create Git branches
+            - commit changes
+            - push changes
+            - create pull requests
+
+        Its responsibility is to inspect the project and report
+        dependency problems. Modification is handled separately
+        by the project-fixing pipeline.
+        """
+
+        print(
+            "[DependencyAudit] Starting dependency audit..."
+        )
+
+        print(
+            "[DependencyAudit] Project root: "
+            f"{project_tool.root}"
+        )
+
+        try:
+
+            auditor = DependencyAuditor(
+                project_tool.root
+            )
+
+            report = auditor.audit()
+
+        except Exception as exc:
+
+            print(
+                "[DependencyAudit] Audit failed: "
+                f"{exc}"
+            )
+
+            return (
+                "DevActive dependency audit failed: "
+                f"{exc}"
+            )
+
+        status = report.get(
+            "status",
+            "UNKNOWN",
+        )
+
+        summary = report.get(
+            "summary",
+            "Dependency audit completed.",
+        )
+
+        ecosystems = report.get(
+            "ecosystems",
+            [],
+        )
+
+        problems = report.get(
+            "problems",
+            [],
+        )
+
+        lines = [
+            "DEPENDENCY AUDIT RESULT",
+            "",
+            f"Status: {status}",
+            "",
+            f"Summary: {summary}",
+        ]
+
+        if ecosystems:
+
+            lines.extend(
+                [
+                    "",
+                    "Detected ecosystems:",
+                ]
+            )
+
+            for ecosystem in ecosystems:
+
+                lines.append(
+                    f"- {ecosystem}"
+                )
+
+        if problems:
+
+            lines.extend(
+                [
+                    "",
+                    "Dependency issues:",
+                ]
+            )
+
+            for problem in problems:
+
+                problem_type = problem.get(
+                    "type",
+                    "dependency_issue",
+                )
+
+                module = problem.get(
+                    "module",
+                )
+
+                message_text = problem.get(
+                    "message",
+                )
+
+                if message_text:
+
+                    lines.append(
+                        f"- [{problem_type}] "
+                        f"{message_text}"
+                    )
+
+                elif module:
+
+                    lines.append(
+                        f"- [{problem_type}] "
+                        f"{module}"
+                    )
+
+                else:
+
+                    lines.append(
+                        f"- [{problem_type}] "
+                        f"{problem}"
+                    )
+
+        else:
+
+            lines.extend(
+                [
+                    "",
+                    "Dependency issues:",
+                    "- None detected.",
+                ]
+            )
+
+        lines.extend(
+            [
+                "",
+                "Audit mode:",
+                "Read-only. No project files were modified.",
+            ]
+        )
+
+        return "\n".join(
+            lines
+        )
 
     # =========================================================
     # PROJECT FIX
