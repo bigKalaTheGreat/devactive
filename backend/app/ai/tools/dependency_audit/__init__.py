@@ -7,6 +7,7 @@ from .python import PythonDependencyAuditor
 from .rust import RustDependencyAuditor
 from .jvm import JVMDependencyAuditor
 from .dotnet import DotNetDependencyAuditor
+from .php import PHPDependencyAuditor
 
 __all__ = [
     "DependencyAuditor",
@@ -18,4 +19,5 @@ __all__ = [
     "RustDependencyAuditor",
     "JVMDependencyAuditor",
     "DotNetDependencyAuditor",
+    "PHPDependencyAuditor",
 ]

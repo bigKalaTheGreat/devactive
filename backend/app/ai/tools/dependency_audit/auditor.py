@@ -6,6 +6,7 @@ from typing import Any
 from .detector import EcosystemDetector
 from .dotnet import DotNetDependencyAuditor
 from .rust import RustDependencyAuditor
+from .php import PHPDependencyAuditor
 from .node import NodeDependencyAuditor
 from .jvm import JVMDependencyAuditor
 from .manifests import Manifest
@@ -36,6 +37,7 @@ class DependencyAuditor:
         "rust": RustDependencyAuditor,
         "jvm": JVMDependencyAuditor,
         "dotnet": DotNetDependencyAuditor,
+        "php": PHPDependencyAuditor,
     }
 
     def __init__(

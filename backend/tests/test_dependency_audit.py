@@ -1055,3 +1055,204 @@ Log.Logger = new LoggerConfiguration().CreateLogger();
 
     assert str(tmp_path / "Api") in project_roots
     assert str(tmp_path / "Worker") in project_roots
+def test_php_declared_dependency_passes(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/composer.json",
+        """
+{
+    "name": "devactive/api",
+    "require": {
+        "guzzlehttp/guzzle": "^7.9"
+    }
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/src/Client.php",
+        """
+<?php
+
+use GuzzleHttp\\Client;
+
+$client = new Client();
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_php_undeclared_dependency_is_detected(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/composer.json",
+        """
+{
+    "name": "devactive/api",
+    "require": {}
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/src/Client.php",
+        """
+<?php
+
+use GuzzleHttp\\Client;
+
+$client = new Client();
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "ISSUES_FOUND"
+    assert result["success"] is False
+
+    php_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "php"
+    )
+
+    assert any(
+        problem["type"] == "undeclared_dependency"
+        and problem["namespace"] == "GuzzleHttp\\Client"
+        for problem in php_result["problems"]
+    )
+
+
+def test_php_local_namespace_is_not_reported_as_external(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/composer.json",
+        """
+{
+    "name": "devactive/api",
+    "autoload": {
+        "psr-4": {
+            "App\\\\": "src/"
+        }
+    },
+    "require": {}
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/src/Services/UserService.php",
+        """
+<?php
+
+namespace App\\Services;
+
+class UserService
+{
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/src/index.php",
+        """
+<?php
+
+use App\\Services\\UserService;
+
+$service = new UserService();
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_php_projects_are_audited_independently(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/composer.json",
+        """
+{
+    "name": "devactive/api",
+    "require": {
+        "guzzlehttp/guzzle": "^7.9"
+    }
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/src/Client.php",
+        """
+<?php
+
+use GuzzleHttp\\Client;
+
+$client = new Client();
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Admin/composer.json",
+        """
+{
+    "name": "devactive/admin",
+    "require": {
+        "monolog/monolog": "^3.0"
+    }
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Admin/src/Logger.php",
+        """
+<?php
+
+use Monolog\\Logger;
+
+$logger = new Logger("admin");
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["ecosystems"] == ["php"]
+
+    php_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "php"
+    )
+
+    assert len(php_result["projects"]) == 2
+
+    project_roots = {
+        project["project_root"]
+        for project in php_result["projects"]
+    }
+
+    assert str(tmp_path / "Api") in project_roots
+    assert str(tmp_path / "Admin") in project_roots
