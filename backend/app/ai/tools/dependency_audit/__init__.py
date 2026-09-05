@@ -6,6 +6,7 @@ from .node import NodeDependencyAuditor
 from .python import PythonDependencyAuditor
 from .rust import RustDependencyAuditor
 from .jvm import JVMDependencyAuditor
+from .dotnet import DotNetDependencyAuditor
 
 __all__ = [
     "DependencyAuditor",
@@ -16,4 +17,5 @@ __all__ = [
     "PythonDependencyAuditor",
     "RustDependencyAuditor",
     "JVMDependencyAuditor",
+    "DotNetDependencyAuditor",
 ]

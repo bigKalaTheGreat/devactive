@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from .detector import EcosystemDetector
+from .dotnet import DotNetDependencyAuditor
 from .rust import RustDependencyAuditor
 from .node import NodeDependencyAuditor
 from .jvm import JVMDependencyAuditor
@@ -34,6 +35,7 @@ class DependencyAuditor:
         "go": GoDependencyAuditor,
         "rust": RustDependencyAuditor,
         "jvm": JVMDependencyAuditor,
+        "dotnet": DotNetDependencyAuditor,
     }
 
     def __init__(

@@ -858,3 +858,200 @@ import axios from "axios";
 
     assert str(tmp_path / "frontend") in project_roots
     assert str(tmp_path / "admin") in project_roots
+def test_dotnet_declared_dependency_passes(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/Api.csproj",
+        """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+</Project>
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/Program.cs",
+        """
+using Newtonsoft.Json;
+
+var json = JsonConvert.SerializeObject(new { name = "DevActive" });
+Console.WriteLine(json);
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_dotnet_undeclared_dependency_is_detected(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/Api.csproj",
+        """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/Program.cs",
+        """
+using Newtonsoft.Json;
+
+var json = JsonConvert.SerializeObject(new { name = "DevActive" });
+Console.WriteLine(json);
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "ISSUES_FOUND"
+    assert result["success"] is False
+
+    dotnet_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "dotnet"
+    )
+
+    assert any(
+        problem["type"] == "undeclared_dependency"
+        and problem["namespace"] == "Newtonsoft.Json"
+        for problem in dotnet_result["problems"]
+    )
+
+
+def test_dotnet_local_namespace_is_not_reported_as_external(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/Api.csproj",
+        """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/Services/UserService.cs",
+        """
+namespace Api.Services;
+
+public class UserService
+{
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/Program.cs",
+        """
+using Api.Services;
+
+var service = new UserService();
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_dotnet_projects_are_audited_independently(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/Api.csproj",
+        """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+</Project>
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/Program.cs",
+        """
+using Newtonsoft.Json;
+
+var json = JsonConvert.SerializeObject(new { name = "API" });
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Worker/Worker.csproj",
+        """
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Serilog" Version="4.0.0" />
+  </ItemGroup>
+</Project>
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Worker/Program.cs",
+        """
+using Serilog;
+
+Log.Logger = new LoggerConfiguration().CreateLogger();
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["ecosystems"] == ["dotnet"]
+
+    dotnet_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "dotnet"
+    )
+
+    assert len(dotnet_result["projects"]) == 2
+
+    project_roots = {
+        project["project_root"]
+        for project in dotnet_result["projects"]
+    }
+
+    assert str(tmp_path / "Api") in project_roots
+    assert str(tmp_path / "Worker") in project_roots
