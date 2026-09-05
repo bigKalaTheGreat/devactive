@@ -1256,3 +1256,987 @@ $logger = new Logger("admin");
 
     assert str(tmp_path / "Api") in project_roots
     assert str(tmp_path / "Admin") in project_roots
+def test_ruby_declared_dependency_passes(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/Gemfile",
+        """
+source "https://rubygems.org"
+
+gem "sinatra"
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/app.rb",
+        """
+require "sinatra"
+
+get "/" do
+  "DevActive"
+end
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_ruby_undeclared_dependency_is_detected(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/Gemfile",
+        """
+source "https://rubygems.org"
+
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/app.rb",
+        """
+require "sinatra"
+
+get "/" do
+  "DevActive"
+end
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "ISSUES_FOUND"
+    assert result["success"] is False
+
+    ruby_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "ruby"
+    )
+
+    assert any(
+        problem["type"] == "undeclared_dependency"
+        and problem["require"] == "sinatra"
+        for problem in ruby_result["problems"]
+    )
+
+
+def test_ruby_local_require_is_not_reported_as_external(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/Gemfile",
+        """
+source "https://rubygems.org"
+
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/lib/user.rb",
+        """
+class User
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/app.rb",
+        """
+require_relative "lib/user"
+
+user = User.new
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_ruby_projects_are_audited_independently(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/Gemfile",
+        """
+source "https://rubygems.org"
+
+gem "sinatra"
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/app.rb",
+        """
+require "sinatra"
+
+get "/" do
+  "API"
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Worker/Gemfile",
+        """
+source "https://rubygems.org"
+
+gem "redis"
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Worker/worker.rb",
+        """
+require "redis"
+
+client = Redis.new
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["ecosystems"] == ["ruby"]
+
+    ruby_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "ruby"
+    )
+
+    assert len(ruby_result["projects"]) == 2
+
+    project_roots = {
+        project["project_root"]
+        for project in ruby_result["projects"]
+    }
+
+    assert str(tmp_path / "Api") in project_roots
+    assert str(tmp_path / "Worker") in project_roots
+def test_elixir_declared_dependency_passes(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/mix.exs",
+        """
+defmodule Api.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :api,
+      version: "0.1.0",
+      deps: deps()
+    ]
+  end
+
+  defp deps do
+    [
+      {:phoenix, "~> 1.7"}
+    ]
+  end
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/lib/api_web.ex",
+        """
+defmodule ApiWeb do
+  use Phoenix.Controller
+end
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_elixir_undeclared_dependency_is_detected(tmp_path):
+    write_file(
+        tmp_path,
+        "Api/mix.exs",
+        """
+defmodule Api.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :api,
+      version: "0.1.0",
+      deps: deps()
+    ]
+  end
+
+  defp deps do
+    []
+  end
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/lib/api_web.ex",
+        """
+defmodule ApiWeb do
+  use Phoenix.Controller
+end
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "ISSUES_FOUND"
+    assert result["success"] is False
+
+    elixir_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "elixir"
+    )
+
+    assert any(
+        problem["type"] == "undeclared_dependency"
+        and problem["require"] == "Phoenix.Controller"
+        for problem in elixir_result["problems"]
+    )
+
+
+def test_elixir_local_module_is_not_reported_as_external(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/mix.exs",
+        """
+defmodule Api.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :api,
+      version: "0.1.0",
+      deps: deps()
+    ]
+  end
+
+  defp deps do
+    []
+  end
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/lib/api/user.ex",
+        """
+defmodule Api.User do
+  def name do
+    "DevActive"
+  end
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/lib/api.ex",
+        """
+defmodule Api do
+  alias Api.User
+
+  User.name()
+end
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_elixir_projects_are_audited_independently(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "Api/mix.exs",
+        """
+defmodule Api.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :api,
+      version: "0.1.0",
+      deps: deps()
+    ]
+  end
+
+  defp deps do
+    [
+      {:phoenix, "~> 1.7"}
+    ]
+  end
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Api/lib/api_web.ex",
+        """
+defmodule ApiWeb do
+  use Phoenix.Controller
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Worker/mix.exs",
+        """
+defmodule Worker.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :worker,
+      version: "0.1.0",
+      deps: deps()
+    ]
+  end
+
+  defp deps do
+    [
+      {:jason, "~> 1.4"}
+    ]
+  end
+end
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "Worker/lib/worker.ex",
+        """
+defmodule Worker do
+  use Jason
+end
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["ecosystems"] == ["elixir"]
+
+    elixir_result = next(
+        item
+        for item in result["results"]
+        if item["ecosystem"] == "elixir"
+    )
+
+    assert len(elixir_result["projects"]) == 2
+
+    project_roots = {
+        project["project_root"]
+        for project in elixir_result["projects"]
+    }
+
+    assert str(tmp_path / "Api") in project_roots
+    assert str(tmp_path / "Worker") in project_roots
+
+def test_dart_declared_dependency_passes(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "mobile/pubspec.yaml",
+        """
+name: mobile
+
+dependencies:
+  http: ^1.0.0
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/lib/main.dart",
+        """
+import 'package:http/http.dart' as http;
+
+void main() {
+  http.get(Uri.parse("https://example.com"));
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_dart_undeclared_dependency_is_detected(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "mobile/pubspec.yaml",
+        """
+name: mobile
+
+dependencies: {}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/lib/main.dart",
+        """
+import 'package:http/http.dart' as http;
+
+void main() {
+  http.get(Uri.parse("https://example.com"));
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "ISSUES_FOUND"
+
+    assert any(
+        problem["type"] == "undeclared_dependency"
+        and problem["package"] == "http"
+        for problem in result["problems"]
+    )
+
+
+def test_dart_local_import_is_not_reported_as_external(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "mobile/pubspec.yaml",
+        """
+name: mobile
+
+dependencies: {}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/lib/user.dart",
+        """
+class User {
+  final String name;
+
+  User(this.name);
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/lib/main.dart",
+        """
+import './user.dart';
+
+void main() {
+  final user = User("DevActive");
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["problems"] == []
+
+
+def test_dart_projects_are_audited_independently(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "mobile/pubspec.yaml",
+        """
+name: mobile
+
+dependencies:
+  http: ^1.0.0
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/lib/main.dart",
+        """
+import 'package:http/http.dart' as http;
+
+void main() {
+  http.get(Uri.parse("https://example.com"));
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "admin/pubspec.yaml",
+        """
+name: admin
+
+dependencies:
+  provider: ^6.0.0
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "admin/lib/main.dart",
+        """
+import 'package:provider/provider.dart';
+
+void main() {}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert len(result["projects"]) == 2
+
+    project_roots = {
+        project["project_root"]
+        for project in result["projects"]
+    }
+
+    assert str(
+        tmp_path / "mobile"
+    ) in project_roots
+
+    assert str(
+        tmp_path / "admin"
+    ) in project_roots
+def test_swift_declared_dependency_passes(tmp_path):
+    write_file(
+        tmp_path,
+        "mobile/Package.swift",
+        """
+// swift-tools-version: 5.9
+
+import PackageDescription
+
+let package = Package(
+    name: "Mobile",
+    dependencies: [
+        .package(
+            url: "https://github.com/Alamofire/Alamofire.git",
+            from: "5.0.0"
+        )
+    ],
+    targets: [
+        .target(
+            name: "Mobile",
+            dependencies: [
+                .product(
+                    name: "Alamofire",
+                    package: "Alamofire"
+                )
+            ]
+        )
+    ]
+)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/Sources/Mobile/API.swift",
+        """
+import Foundation
+import Alamofire
+
+struct API {
+    let session = Session.default
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_swift_undeclared_dependency_is_detected(tmp_path):
+    write_file(
+        tmp_path,
+        "mobile/Package.swift",
+        """
+// swift-tools-version: 5.9
+
+import PackageDescription
+
+let package = Package(
+    name: "Mobile",
+    dependencies: []
+)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/Sources/Mobile/API.swift",
+        """
+import Foundation
+import Alamofire
+
+struct API {}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "ISSUES_FOUND"
+
+    assert any(
+        problem["type"] == "undeclared_dependency"
+        and problem["import"] == "Alamofire"
+        for problem in result["problems"]
+    )
+
+
+def test_swift_local_module_is_not_reported_as_external(tmp_path):
+    write_file(
+        tmp_path,
+        "mobile/Package.swift",
+        """
+// swift-tools-version: 5.9
+
+import PackageDescription
+
+let package = Package(
+    name: "Mobile",
+    dependencies: []
+)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/Sources/Mobile/User.swift",
+        """
+struct User {
+    let name: String
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/Sources/Mobile/Main.swift",
+        """
+import Foundation
+
+struct Main {
+    let user: User
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["problems"] == []
+
+
+def test_swift_projects_are_audited_independently(tmp_path):
+    write_file(
+        tmp_path,
+        "mobile/Package.swift",
+        """
+// swift-tools-version: 5.9
+
+import PackageDescription
+
+let package = Package(
+    name: "Mobile",
+    dependencies: [
+        .package(
+            url: "https://github.com/Alamofire/Alamofire.git",
+            from: "5.0.0"
+        )
+    ]
+)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "mobile/Sources/Mobile/API.swift",
+        """
+import Alamofire
+
+struct API {}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "admin/Package.swift",
+        """
+// swift-tools-version: 5.9
+
+import PackageDescription
+
+let package = Package(
+    name: "Admin",
+    dependencies: [
+        .package(
+            url: "https://github.com/apple/swift-nio.git",
+            from: "2.0.0"
+        )
+    ]
+)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "admin/Sources/Admin/Server.swift",
+        """
+import NIO
+
+struct Server {}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert len(result["projects"]) == 2
+
+    project_roots = {
+        project["project_root"]
+        for project in result["projects"]
+    }
+
+    assert str(tmp_path / "mobile") in project_roots
+    assert str(tmp_path / "admin") in project_roots
+def test_cpp_declared_dependency_passes(tmp_path):
+    write_file(
+        tmp_path,
+        "native/CMakeLists.txt",
+        """
+cmake_minimum_required(VERSION 3.20)
+
+project(native)
+
+find_package(CURL REQUIRED)
+
+add_executable(native main.cpp)
+
+target_link_libraries(native PRIVATE CURL::libcurl)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "native/main.cpp",
+        """
+#include <iostream>
+#include <curl/curl.h>
+
+int main() {
+    CURL* curl = curl_easy_init();
+    return curl ? 0 : 1;
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert result["problems"] == []
+
+
+def test_cpp_undeclared_dependency_is_detected(tmp_path):
+    write_file(
+        tmp_path,
+        "native/CMakeLists.txt",
+        """
+cmake_minimum_required(VERSION 3.20)
+
+project(native)
+
+add_executable(native main.cpp)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "native/main.cpp",
+        """
+#include <iostream>
+#include <curl/curl.h>
+
+int main() {
+    return 0;
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "ISSUES_FOUND"
+
+    assert any(
+        problem["type"] == "undeclared_dependency"
+        and problem["include"] == "curl/curl.h"
+        for problem in result["problems"]
+    )
+
+
+def test_cpp_local_header_is_not_reported_as_external(tmp_path):
+    write_file(
+        tmp_path,
+        "native/CMakeLists.txt",
+        """
+cmake_minimum_required(VERSION 3.20)
+
+project(native)
+
+add_executable(native main.cpp)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "native/include/config.hpp",
+        """
+#pragma once
+
+constexpr int PORT = 8080;
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "native/main.cpp",
+        """
+#include <iostream>
+#include "include/config.hpp"
+
+int main() {
+    return PORT;
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["problems"] == []
+
+
+def test_cpp_projects_are_audited_independently(tmp_path):
+    write_file(
+        tmp_path,
+        "api/CMakeLists.txt",
+        """
+cmake_minimum_required(VERSION 3.20)
+
+project(api)
+
+find_package(CURL REQUIRED)
+
+add_executable(api main.cpp)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "api/main.cpp",
+        """
+#include <curl/curl.h>
+
+int main() {
+    return 0;
+}
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "worker/CMakeLists.txt",
+        """
+cmake_minimum_required(VERSION 3.20)
+
+project(worker)
+
+find_package(OpenSSL REQUIRED)
+
+add_executable(worker main.cpp)
+""".strip(),
+    )
+
+    write_file(
+        tmp_path,
+        "worker/main.cpp",
+        """
+#include <openssl/ssl.h>
+
+int main() {
+    return 0;
+}
+""".strip(),
+    )
+
+    result = DependencyAuditor(tmp_path).audit()
+
+    assert result["status"] == "PASS"
+    assert result["success"] is True
+    assert len(result["projects"]) == 2
+
+    project_roots = {
+        project["project_root"]
+        for project in result["projects"]
+    }
+
+    assert str(tmp_path / "api") in project_roots
+    assert str(tmp_path / "worker") in project_roots
+

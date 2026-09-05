@@ -12,6 +12,11 @@ from .jvm import JVMDependencyAuditor
 from .manifests import Manifest
 from .go import GoDependencyAuditor
 from .python import PythonDependencyAuditor
+from .ruby import RubyDependencyAuditor
+from .elixir import ElixirDependencyAuditor
+from .dart import DartDependencyAuditor
+from .swift import SwiftDependencyAuditor
+from .cpp import CPPDependencyAuditor
 
 
 class DependencyAuditor:
@@ -38,6 +43,11 @@ class DependencyAuditor:
         "jvm": JVMDependencyAuditor,
         "dotnet": DotNetDependencyAuditor,
         "php": PHPDependencyAuditor,
+        "ruby": RubyDependencyAuditor,
+        "elixir": ElixirDependencyAuditor,
+        "dart": DartDependencyAuditor,
+        "swift": SwiftDependencyAuditor,
+        "cpp": CPPDependencyAuditor,
     }
 
     def __init__(
@@ -175,6 +185,15 @@ class DependencyAuditor:
                     [],
                 )
             )
+        projects: list[dict[str, Any]] = []
+
+        for result in results:
+            projects.extend(
+                result.get(
+                    "projects",
+                    [],
+                )
+            )
 
         has_errors = any(
             result.get("status") == "ERROR"
@@ -230,6 +249,7 @@ class DependencyAuditor:
                 }
                 for manifest in manifests
             ],
+            "projects": projects,
             "results": results,
             "problems": problems,
         }

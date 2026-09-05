@@ -8,6 +8,11 @@ from .rust import RustDependencyAuditor
 from .jvm import JVMDependencyAuditor
 from .dotnet import DotNetDependencyAuditor
 from .php import PHPDependencyAuditor
+from .ruby import RubyDependencyAuditor
+from .elixir import ElixirDependencyAuditor
+from .dart import DartDependencyAuditor
+from .swift import SwiftDependencyAuditor
+from .cpp import CPPDependencyAuditor
 
 __all__ = [
     "DependencyAuditor",
@@ -20,4 +25,9 @@ __all__ = [
     "JVMDependencyAuditor",
     "DotNetDependencyAuditor",
     "PHPDependencyAuditor",
+    "RubyDependencyAuditor",
+    "ElixirDependencyAuditor",
+    "DartDependencyAuditor",
+    "SwiftDependencyAuditor"
+    "CPPDependencyAuditor",
 ]
