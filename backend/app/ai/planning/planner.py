@@ -155,6 +155,76 @@ class EngineeringPlanner:
                 }
             )
 
+        findings.extend(
+            self._collect_migration_findings(
+                context
+            )
+        )
+
+        return findings
+
+    def _collect_migration_findings(
+        self,
+        context: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+
+        findings: list[dict[str, Any]] = []
+
+        files = context.get(
+            "files",
+            [],
+        )
+
+        if not isinstance(files, list):
+            return findings
+
+        migration_files: list[str] = []
+
+        for item in files:
+            if isinstance(item, str):
+                path = item
+
+            elif isinstance(item, dict):
+                path = (
+                    item.get("path")
+                    or item.get("file")
+                    or item.get("file_path")
+                    or ""
+                )
+
+            else:
+                continue
+
+            if not isinstance(path, str):
+                continue
+
+            lowered = path.lower()
+
+            if not lowered.endswith(".py"):
+                continue
+
+            if (
+                "alembic" in lowered
+                or "migration" in lowered
+                or "versions" in lowered
+            ):
+                migration_files.append(path)
+
+        if migration_files:
+            findings.append(
+                {
+                    "type": "migration_issue",
+                    "severity": "medium",
+                    "file": migration_files[0],
+                    "message": (
+                        "Migration files were detected and "
+                        "should be investigated for migration "
+                        "structure and consistency."
+                    ),
+                    "migration_files": migration_files,
+                }
+            )
+
         return findings
 
     def _build_steps(
@@ -227,6 +297,14 @@ class EngineeringPlanner:
             "code_hotspot",
         }:
             return "review_structure"
+
+        if finding_type in {
+            "migration_issue",
+            "migration_problem",
+            "duplicate_migration",
+            "migration_configuration",
+        }:
+            return "inspect_migration"
 
         return "inspect_source"
 
