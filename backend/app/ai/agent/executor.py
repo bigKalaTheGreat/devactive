@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app.ai.agent.router import Intent
+from app.ai.investigation import InvestigationEngine
 from app.ai.planning import EngineeringPlanner
 from app.ai.service import ai_service
 from app.ai.tools.calculator import calculator_tool
@@ -431,14 +432,22 @@ USER QUESTION:
         message: str,
     ) -> str:
         """
-        Analyze the project using Project Intelligence and
-        generate an engineering plan.
+        Analyze the project using:
 
-        This phase is read-only.
+            Project Intelligence
+                ↓
+            Engineering Planner
+                ↓
+            Investigation Engine
+                ↓
+            Evidence-based AI analysis
+
+        This phase is completely read-only.
 
         It does not:
+
             - modify files
-            - execute commands
+            - execute shell commands
             - install dependencies
             - create branches
             - commit changes
@@ -457,19 +466,16 @@ USER QUESTION:
             f"{project_root}"
         )
 
-        # =========================================================
-        # PROJECT INTELLIGENCE
-        # =========================================================
+        # ---------------------------------------------------------
+        # STEP 1 — PROJECT INTELLIGENCE
+        # ---------------------------------------------------------
 
         try:
-
             result = await tool_executor.execute(
                 "project_intelligence",
                 root=str(project_root),
             )
-
         except Exception as exc:
-
             print(
                 "[ProjectIntelligence] Tool execution failed: "
                 f"{exc}"
@@ -481,7 +487,6 @@ USER QUESTION:
             )
 
         if not result.success:
-
             print(
                 "[ProjectIntelligence] Analysis failed: "
                 f"{result.error}"
@@ -495,7 +500,6 @@ USER QUESTION:
         project_intelligence = result.data
 
         if not project_intelligence:
-
             return (
                 "DevActive could not find enough information "
                 "to analyze the project."
@@ -505,16 +509,15 @@ USER QUESTION:
             "[ProjectIntelligence] Project intelligence collected."
         )
 
-        # =========================================================
-        # ENGINEERING PLAN
-        # =========================================================
+        # ---------------------------------------------------------
+        # STEP 2 — ENGINEERING PLAN
+        # ---------------------------------------------------------
 
         print(
             "[EngineeringPlanner] Building engineering plan..."
         )
 
         try:
-
             planner = EngineeringPlanner(
                 project_root
             )
@@ -525,7 +528,6 @@ USER QUESTION:
             )
 
         except Exception as exc:
-
             print(
                 "[EngineeringPlanner] Planning failed: "
                 f"{exc}"
@@ -540,7 +542,6 @@ USER QUESTION:
             "success",
             False,
         ):
-
             return (
                 "DevActive could not create an engineering plan."
             )
@@ -569,12 +570,51 @@ USER QUESTION:
             f"{len(findings)}"
         )
 
-        # =========================================================
-        # PREPARE AI CONTEXT
-        # =========================================================
+        # ---------------------------------------------------------
+        # STEP 3 — INVESTIGATION
+        # ---------------------------------------------------------
+
+        print(
+            "[InvestigationEngine] Starting evidence-based "
+            "investigation..."
+        )
 
         try:
+            investigation_engine = InvestigationEngine(
+                project_root
+            )
 
+            investigation_results = (
+                await investigation_engine.investigate_all(
+                    findings
+                )
+            )
+
+        except Exception as exc:
+            print(
+                "[InvestigationEngine] Investigation failed: "
+                f"{exc}"
+            )
+
+            return (
+                "DevActive could not investigate the "
+                f"engineering findings: {exc}"
+            )
+
+        print(
+            "[InvestigationEngine] Investigation completed."
+        )
+
+        print(
+            "[InvestigationEngine] Results: "
+            f"{len(investigation_results)}"
+        )
+
+        # ---------------------------------------------------------
+        # STEP 4 — SERIALIZE CONTEXT
+        # ---------------------------------------------------------
+
+        try:
             intelligence_context = json.dumps(
                 project_intelligence,
                 indent=2,
@@ -587,8 +627,16 @@ USER QUESTION:
                 default=str,
             )
 
-        except Exception as exc:
+            investigation_context = json.dumps(
+                [
+                    result.to_dict()
+                    for result in investigation_results
+                ],
+                indent=2,
+                default=str,
+            )
 
+        except Exception as exc:
             print(
                 "[ProjectIntelligence] Context serialization failed: "
                 f"{exc}"
@@ -599,9 +647,9 @@ USER QUESTION:
                 f"analysis context: {exc}"
             )
 
-        # =========================================================
-        # AI REASONING
-        # =========================================================
+        # ---------------------------------------------------------
+        # STEP 5 — EVIDENCE-BASED AI ANALYSIS
+        # ---------------------------------------------------------
 
         analysis_prompt = f"""
     You are DevActive, an AI software engineering agent.
@@ -629,13 +677,24 @@ USER QUESTION:
     {planning_context}
 
     ============================================================
+    INVESTIGATION RESULTS
+    ============================================================
+
+    {investigation_context}
+
+    ============================================================
     YOUR TASK
     ============================================================
 
-    Use the supplied project intelligence and engineering plan
-    to produce a useful engineering analysis.
+    Produce an evidence-based engineering analysis of the
+    software project.
 
-    The project intelligence may contain:
+    You have been given three levels of information:
+
+    1. PROJECT INTELLIGENCE
+
+    This describes what DevActive detected about the project,
+    including:
 
     - programming languages
     - ecosystems
@@ -653,12 +712,73 @@ USER QUESTION:
     - classes
     - detected issues
 
-    The engineering plan contains prioritized findings and
-    recommended inspection/review steps.
+    2. ENGINEERING PLAN
 
-    Analyze the actual supplied evidence.
+    This contains prioritized findings and recommended
+    engineering investigation steps.
 
-    Look for:
+    3. INVESTIGATION RESULTS
+
+    These contain evidence collected by DevActive by inspecting
+    actual project files.
+
+    Use the investigation evidence to determine whether a
+    finding is actually supported by the source.
+
+    ============================================================
+    EVIDENCE RULES
+    ============================================================
+
+    These rules are extremely important.
+
+    DO NOT invent files.
+
+    DO NOT invent code.
+
+    DO NOT invent dependencies.
+
+    DO NOT invent errors.
+
+    DO NOT claim a problem is confirmed unless the supplied
+    evidence supports that conclusion.
+
+    A hotspot is NOT automatically a bug.
+
+    A large file is NOT automatically a bug.
+
+    A TODO is NOT automatically a bug.
+
+    A backup directory is NOT automatically dangerous.
+
+    Two similarly named files are NOT automatically duplicates.
+
+    If evidence only indicates that something deserves further
+    inspection, classify it as a potential issue rather than a
+    confirmed bug.
+
+    When investigation evidence is insufficient, explicitly say:
+
+    "Insufficient evidence to confirm."
+
+    Distinguish between:
+
+    - CONFIRMED_BUG
+    - POTENTIAL_BUG
+    - ARCHITECTURAL_RISK
+    - MAINTAINABILITY_HOTSPOT
+    - NO_CONFIRMED_PROBLEM
+    - INSUFFICIENT_EVIDENCE
+
+    Use the investigation confidence values as supporting
+    information, but do not blindly trust them.
+
+    The actual evidence has priority.
+
+    ============================================================
+    ENGINEERING ANALYSIS
+    ============================================================
+
+    Look for evidence of:
 
     1. Syntax errors
     2. Import errors
@@ -688,80 +808,118 @@ USER QUESTION:
     26. Maintainability problems
     27. Overly large or complex source files
 
-    Rules:
+    Only report a specific problem when the supplied evidence
+    supports it.
 
-    - Do not invent files.
-    - Do not invent code.
-    - Only identify problems supported by the supplied evidence.
-    - Identify exact files whenever possible.
-    - Distinguish confirmed bugs from potential issues.
-    - Do not make changes.
-    - Do not pretend tests were executed.
-    - Do not claim that a command was executed.
-    - Do not assume a specific programming language.
-    - Do not assume a specific framework.
-    - Do not claim a dependency is missing unless the dependency
-    analysis supports that conclusion.
-    - Do not automatically treat every hotspot as a bug.
-    - Explain why each important finding matters.
-    - Prioritize high-impact findings.
-    - Use the engineering plan to organize your recommendations.
-    - If the evidence is insufficient to confirm a problem, say so.
+    ============================================================
+    IMPORTANT SAFETY RULE
+    ============================================================
 
-    Return the analysis in this structure:
+    This is an analysis-only operation.
+
+    Do NOT:
+
+    - modify files
+    - execute commands
+    - install dependencies
+    - create branches
+    - commit changes
+    - push changes
+    - create pull requests
+    - claim that tests were executed
+
+    ============================================================
+    RETURN FORMAT
+    ============================================================
 
     PROJECT SUMMARY
 
-    Briefly describe what DevActive detected.
+    Briefly describe the project based on the supplied evidence.
 
-    CRITICAL FINDINGS
+    CONFIRMED FINDINGS
 
-    List confirmed critical or high-severity problems.
+    List only problems that the investigation evidence actually
+    supports.
+
+    For every confirmed finding include:
+
+    - severity
+    - classification
+    - file
+    - evidence
+    - why it matters
 
     POTENTIAL ISSUES
 
-    List issues that require further inspection.
+    List findings that deserve further investigation but cannot
+    currently be confirmed.
+
+    For every potential issue include:
+
+    - severity
+    - classification
+    - file
+    - evidence
+    - what additional investigation is required
+
+    NO CONFIRMED PROBLEMS
+
+    If a finding was investigated but the evidence does not
+    support calling it a bug, explicitly mention that.
 
     ARCHITECTURAL OBSERVATIONS
 
-    Discuss significant architectural signals and hotspots.
+    Discuss:
+
+    - architectural signals
+    - code hotspots
+    - large files
+    - coupling indicators
+    - maintainability concerns
+
+    Do not automatically describe these as bugs.
 
     DEPENDENCY OBSERVATIONS
 
-    Discuss relevant dependency findings.
+    Discuss dependency findings supported by the dependency
+    analysis.
 
     RECOMMENDED ENGINEERING PLAN
 
-    Present the highest-priority steps from the supplied plan
-    and explain why they should be performed.
+    Present the highest-priority engineering actions.
+
+    Separate:
+
+    - confirmed fixes
+    - further investigation
+    - maintainability improvements
 
     SAFETY STATUS
 
     Clearly state:
 
     - No files were modified.
-    - No commands were executed as part of this analysis.
+    - No shell commands were executed as part of this analysis.
     - No tests were executed as part of this analysis.
+    - No dependencies were installed.
     - No Git changes were made.
-
-    USER REQUEST:
-
-    {message}
+    - No branches were created.
+    - No commits were created.
+    - No changes were pushed.
+    - No pull request was created.
     """
 
         print(
-            "[ProjectIntelligence] Sending intelligence and "
-            "engineering plan to AI..."
+            "[ProjectIntelligence] Sending project intelligence, "
+            "engineering plan, and investigation evidence to AI..."
         )
 
         try:
-
             answer = await ai_service.provider.generate(
                 analysis_prompt
             )
 
         except Exception as exc:
-
             print(
                 "[ProjectIntelligence] AI analysis failed: "
                 f"{exc}"
@@ -771,6 +929,10 @@ USER QUESTION:
                 "DevActive project analysis failed: "
                 f"{exc}"
             )
+
+        print(
+            "[ProjectIntelligence] Evidence-based analysis completed."
+        )
 
         return answer
         # =========================================================
