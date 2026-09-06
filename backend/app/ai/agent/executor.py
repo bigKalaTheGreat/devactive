@@ -8,11 +8,13 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from app.tools.executor import tool_executor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.ai.agent.router import Intent
+from app.ai.planning import EngineeringPlanner
 from app.ai.service import ai_service
 from app.ai.tools.calculator import calculator_tool
 from app.ai.tools.project import project_tool
@@ -429,121 +431,327 @@ USER QUESTION:
         message: str,
     ) -> str:
         """
-        Analyze the actual project source code.
+        Analyze the project using Project Intelligence and
+        generate an engineering plan.
+
+        This phase is read-only.
+
+        It does not:
+            - modify files
+            - execute commands
+            - install dependencies
+            - create branches
+            - commit changes
+            - push changes
+            - create pull requests
         """
 
+        project_root = project_tool.root
+
         print(
-            "[ProjectTool] Collecting project files..."
+            "[ProjectIntelligence] Starting project analysis..."
         )
 
         print(
-            f"[ProjectTool] Project root: "
-            f"{project_tool.root}"
+            "[ProjectIntelligence] Project root: "
+            f"{project_root}"
         )
+
+        # =========================================================
+        # PROJECT INTELLIGENCE
+        # =========================================================
 
         try:
 
-            project_context = (
-                project_tool.collect_project_context(
-                    max_files=30,
-                    max_chars_per_file=10000,
-                    request=message,
-                )
+            result = await tool_executor.execute(
+                "project_intelligence",
+                root=str(project_root),
             )
 
         except Exception as exc:
 
             print(
-                "[ProjectTool] Project collection failed: "
+                "[ProjectIntelligence] Tool execution failed: "
                 f"{exc}"
             )
 
             return (
-                "DevActive could not collect the "
-                f"project files: {exc}"
+                "DevActive could not analyze the project: "
+                f"{exc}"
             )
 
-        if not project_context.strip():
+        if not result.success:
+
+            print(
+                "[ProjectIntelligence] Analysis failed: "
+                f"{result.error}"
+            )
+
             return (
-                "DevActive could not find any "
-                "analyzable project files."
+                "DevActive project intelligence analysis failed: "
+                f"{result.error}"
+            )
+
+        project_intelligence = result.data
+
+        if not project_intelligence:
+
+            return (
+                "DevActive could not find enough information "
+                "to analyze the project."
             )
 
         print(
-            "[ProjectTool] Project context collected."
+            "[ProjectIntelligence] Project intelligence collected."
+        )
+
+        # =========================================================
+        # ENGINEERING PLAN
+        # =========================================================
+
+        print(
+            "[EngineeringPlanner] Building engineering plan..."
+        )
+
+        try:
+
+            planner = EngineeringPlanner(
+                project_root
+            )
+
+            planning_result = planner.plan(
+                project_context=project_intelligence,
+                objective=message,
+            )
+
+        except Exception as exc:
+
+            print(
+                "[EngineeringPlanner] Planning failed: "
+                f"{exc}"
+            )
+
+            return (
+                "DevActive could not build an engineering plan: "
+                f"{exc}"
+            )
+
+        if not planning_result.get(
+            "success",
+            False,
+        ):
+
+            return (
+                "DevActive could not create an engineering plan."
+            )
+
+        plan = planning_result.get(
+            "plan",
+            {},
+        )
+
+        findings = planning_result.get(
+            "findings",
+            [],
         )
 
         print(
-            "[ProjectTool] Context size: "
-            f"{len(project_context)} characters"
+            "[EngineeringPlanner] Plan created."
         )
+
+        print(
+            "[EngineeringPlanner] Steps: "
+            f"{plan.get('step_count', 0)}"
+        )
+
+        print(
+            "[EngineeringPlanner] Findings: "
+            f"{len(findings)}"
+        )
+
+        # =========================================================
+        # PREPARE AI CONTEXT
+        # =========================================================
+
+        try:
+
+            intelligence_context = json.dumps(
+                project_intelligence,
+                indent=2,
+                default=str,
+            )
+
+            planning_context = json.dumps(
+                planning_result,
+                indent=2,
+                default=str,
+            )
+
+        except Exception as exc:
+
+            print(
+                "[ProjectIntelligence] Context serialization failed: "
+                f"{exc}"
+            )
+
+            return (
+                "DevActive could not prepare the project "
+                f"analysis context: {exc}"
+            )
+
+        # =========================================================
+        # AI REASONING
+        # =========================================================
 
         analysis_prompt = f"""
-You are DevActive, an AI software engineering agent.
+    You are DevActive, an AI software engineering agent.
 
-The user wants DevActive to analyze their project.
+    The user wants DevActive to analyze their software project.
 
-USER REQUEST:
+    USER REQUEST:
 
-{message}
+    {message}
 
-PROJECT ROOT:
+    PROJECT ROOT:
 
-{project_tool.root}
+    {project_root}
 
-PROJECT CONTEXT:
+    ============================================================
+    PROJECT INTELLIGENCE
+    ============================================================
 
-{project_context}
+    {intelligence_context}
 
-Analyze the actual supplied project.
+    ============================================================
+    ENGINEERING PLAN
+    ============================================================
 
-Look for:
+    {planning_context}
 
-1. Syntax errors
-2. Import errors
-3. Undefined names
-4. Incorrect function calls
-5. Incorrect class usage
-6. Logic errors
-7. Async/await problems
-8. Database problems
-9. API problems
-10. Configuration problems
-11. Security problems
-12. File/path problems
-13. Dependency problems
-14. Frontend/backend integration problems
-15. API endpoint mismatches
-16. HTTP method mismatches
-17. Request/response mismatches
-18. Authentication mismatches
-19. CORS problems
-20. Type mismatches
-21. Build problems
-22. Runtime failures
+    ============================================================
+    YOUR TASK
+    ============================================================
 
-Rules:
+    Use the supplied project intelligence and engineering plan
+    to produce a useful engineering analysis.
 
-- Do not invent files.
-- Do not invent code.
-- Only identify problems supported by supplied code.
-- Identify exact files.
-- Distinguish confirmed bugs from potential issues.
-- Do not make changes.
-- Do not pretend tests were executed.
-- Do not assume a specific programming language.
-- Do not assume a specific framework.
+    The project intelligence may contain:
 
-Return a useful engineering analysis.
+    - programming languages
+    - ecosystems
+    - frameworks
+    - libraries
+    - development tools
+    - dependencies
+    - source-file metrics
+    - entry points
+    - architectural signals
+    - code hotspots
+    - source-file structure
+    - imports
+    - functions
+    - classes
+    - detected issues
 
-USER REQUEST:
+    The engineering plan contains prioritized findings and
+    recommended inspection/review steps.
 
-{message}
-"""
+    Analyze the actual supplied evidence.
+
+    Look for:
+
+    1. Syntax errors
+    2. Import errors
+    3. Undefined names
+    4. Incorrect function calls
+    5. Incorrect class usage
+    6. Logic errors
+    7. Async/await problems
+    8. Database problems
+    9. API problems
+    10. Configuration problems
+    11. Security problems
+    12. File/path problems
+    13. Dependency problems
+    14. Frontend/backend integration problems
+    15. API endpoint mismatches
+    16. HTTP method mismatches
+    17. Request/response mismatches
+    18. Authentication mismatches
+    19. CORS problems
+    20. Type mismatches
+    21. Build problems
+    22. Runtime failures
+    23. Architectural problems
+    24. High-risk code hotspots
+    25. Dependency inconsistencies
+    26. Maintainability problems
+    27. Overly large or complex source files
+
+    Rules:
+
+    - Do not invent files.
+    - Do not invent code.
+    - Only identify problems supported by the supplied evidence.
+    - Identify exact files whenever possible.
+    - Distinguish confirmed bugs from potential issues.
+    - Do not make changes.
+    - Do not pretend tests were executed.
+    - Do not claim that a command was executed.
+    - Do not assume a specific programming language.
+    - Do not assume a specific framework.
+    - Do not claim a dependency is missing unless the dependency
+    analysis supports that conclusion.
+    - Do not automatically treat every hotspot as a bug.
+    - Explain why each important finding matters.
+    - Prioritize high-impact findings.
+    - Use the engineering plan to organize your recommendations.
+    - If the evidence is insufficient to confirm a problem, say so.
+
+    Return the analysis in this structure:
+
+    PROJECT SUMMARY
+
+    Briefly describe what DevActive detected.
+
+    CRITICAL FINDINGS
+
+    List confirmed critical or high-severity problems.
+
+    POTENTIAL ISSUES
+
+    List issues that require further inspection.
+
+    ARCHITECTURAL OBSERVATIONS
+
+    Discuss significant architectural signals and hotspots.
+
+    DEPENDENCY OBSERVATIONS
+
+    Discuss relevant dependency findings.
+
+    RECOMMENDED ENGINEERING PLAN
+
+    Present the highest-priority steps from the supplied plan
+    and explain why they should be performed.
+
+    SAFETY STATUS
+
+    Clearly state:
+
+    - No files were modified.
+    - No commands were executed as part of this analysis.
+    - No tests were executed as part of this analysis.
+    - No Git changes were made.
+
+    USER REQUEST:
+
+    {message}
+    """
 
         print(
-            "[ProjectTool] Sending project context "
-            "to AI for analysis..."
+            "[ProjectIntelligence] Sending intelligence and "
+            "engineering plan to AI..."
         )
 
         try:
@@ -555,7 +763,7 @@ USER REQUEST:
         except Exception as exc:
 
             print(
-                "[ProjectTool] Project analysis failed: "
+                "[ProjectIntelligence] AI analysis failed: "
                 f"{exc}"
             )
 
