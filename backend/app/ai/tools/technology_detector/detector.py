@@ -1,89 +1,108 @@
 from __future__ import annotations
+from .projects import ProjectGrouper, TechnologyProject
 
-import json
 from pathlib import Path
 from typing import Any
 
-from app.ai.tools.dependency_audit.manifests import ManifestDiscovery
+from app.ai.tools.dependency_audit.auditor import DependencyAuditor
+from app.ai.tools.dependency_audit.detector import EcosystemDetector
+
 
 from .rules import RULES, TechnologyRule
 
 
 class TechnologyDetector:
     """
-    Detects technologies used by a project.
+    Detects technologies present in a project.
 
     This is an internal intelligence layer for DevActive.
 
     It does not:
         - modify files
         - install dependencies
-        - execute project commands
-        - make fixes
+        - execute commands
+        - fix code
 
-    It identifies technologies from observable project evidence.
+    It identifies technologies from project structure,
+    dependency-audit results, manifests, and source files.
     """
 
-    IGNORED_DIRECTORIES = (
-        ManifestDiscovery.IGNORED_DIRECTORIES
-        | {
-            ".git",
-            ".gradle",
-            ".idea",
-            ".vscode",
-            ".build",
-            ".swiftpm",
-            "DerivedData",
-            "vendor",
-            "deps",
-            "_build",
-            ".dart_tool",
-            "cmake-build-debug",
-            "cmake-build-release",
-        }
-    )
-
-    PACKAGE_MANAGERS = {
-        "package-lock.json": "npm",
-        "yarn.lock": "yarn",
-        "pnpm-lock.yaml": "pnpm",
-        "Pipfile.lock": "pipenv",
-        "poetry.lock": "poetry",
-        "go.sum": "go modules",
-        "Cargo.lock": "cargo",
-        "composer.lock": "composer",
-        "Gemfile.lock": "bundler",
-        "mix.lock": "hex",
-        "pubspec.lock": "pub",
-        "Package.resolved": "swift package manager",
+    IGNORED_DIRECTORIES = {
+        ".git",
+        ".venv",
+        ".venv-1",
+        "venv",
+        "env",
+        "__pycache__",
+        "node_modules",
+        ".next",
+        "dist",
+        "build",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".idea",
+        ".vscode",
+        "coverage",
+        "target",
+        "bin",
+        "obj",
+        ".gradle",
+        ".cargo",
+        ".tox",
+        ".eggs",
+        ".build",
+        ".swiftpm",
+        "DerivedData",
+        "vendor",
+        "deps",
+        "_build",
+        ".dart_tool",
+        "cmake-build-debug",
+        "cmake-build-release",
     }
 
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()
 
-        self.manifest_discovery = ManifestDiscovery(
+        self.ecosystem_detector = EcosystemDetector(
+            self.root
+        )
+
+        self.project_grouper = ProjectGrouper(
+            self.root
+        )
+        self.dependency_auditor = DependencyAuditor(
             self.root
         )
 
     def detect(self) -> dict[str, Any]:
-        manifests = self.manifest_discovery.discover()
+        """
+        Detect technologies across the repository.
 
-        projects = []
+        Manifests are discovered first and then grouped
+        into logical projects.
+        """
+        dependency_audit = self.dependency_auditor.audit()
+        manifests = self.ecosystem_detector.manifests()
 
-        for manifest in manifests:
-            if not self._is_primary_manifest(manifest.name):
-                continue
+        technology_projects = self.project_grouper.group(
+            manifests
+        )
 
-            projects.append(
-                self._detect_project(
-                    manifest.path,
-                    manifest.ecosystem,
-                )
+        projects: list[dict[str, Any]] = []
+
+        for technology_project in technology_projects:
+            project = self._detect_project(
+                technology_project,
+                dependency_audit,
             )
+
+            projects.append(project)
 
         if not projects:
             projects.append(
-                self._detect_root_project()
+                self._detect_manifestless_project()
             )
 
         return {
@@ -93,17 +112,17 @@ class TechnologyDetector:
             ),
             "projects": projects,
         }
-
     def _detect_project(
         self,
-        manifest_path: Path,
-        ecosystem: str,
+        technology_project: TechnologyProject,
+        dependency_audit: dict[str, Any],
     ) -> dict[str, Any]:
-        project_root = manifest_path.parent
-
-        dependencies = self._read_dependencies(
-            manifest_path,
-            ecosystem,
+        project_root = technology_project.root
+        ecosystem = technology_project.ecosystem
+        primary_manifest = technology_project.primary_manifest
+        audit_project = self._find_audit_project(
+            technology_project,
+            dependency_audit,
         )
 
         languages: set[str] = set()
@@ -115,43 +134,68 @@ class TechnologyDetector:
             if ecosystem not in rule.ecosystems:
                 continue
 
-            if not self._rule_matches(
+            if not self._matches_rule(
                 rule,
                 project_root,
-                dependencies,
+                audit_project,
             ):
                 continue
 
-            if rule.category == "language":
-                languages.add(rule.name)
-
-            elif rule.category == "framework":
-                frameworks.add(rule.name)
-
-            elif rule.category == "library":
-                libraries.add(rule.name)
-
-            elif rule.category == "tool":
-                tools.add(rule.name)
-
-        package_manager = self._detect_package_manager(
-            project_root
-        )
-
-        if package_manager:
-            tools.add(package_manager)
+            self._add_rule_result(
+                rule,
+                languages,
+                frameworks,
+                libraries,
+                tools,
+            )
 
         return {
             "path": str(project_root),
             "ecosystem": ecosystem,
-            "manifest": manifest_path.name,
+            "manifest": primary_manifest.name,
+            "manifests": sorted(
+                manifest.name
+                for manifest in technology_project.manifests
+            ),
             "languages": sorted(languages),
             "frameworks": sorted(frameworks),
             "libraries": sorted(libraries),
             "tools": sorted(tools),
         }
+    def _find_audit_project(
+        self,
+        technology_project: TechnologyProject,
+        dependency_audit: dict[str, Any],
+    ) -> dict[str, Any] | None:
 
-    def _detect_root_project(self) -> dict[str, Any]:
+        project_root = technology_project.root.resolve()
+        ecosystem = technology_project.ecosystem
+
+        for audit_project in dependency_audit.get("projects", []):
+            audit_root = Path(
+                audit_project.get("project_root", "")
+            ).resolve()
+
+            if audit_root == project_root:
+                return audit_project
+
+        for result in dependency_audit.get("results", []):
+            if result.get("ecosystem") == ecosystem:
+                return result
+
+        return None
+
+    def _detect_manifestless_project(
+        self,
+    ) -> dict[str, Any]:
+        """
+        Detect technologies when no dependency manifest
+        exists.
+
+        This is particularly useful for simple source-only
+        projects.
+        """
+
         languages: set[str] = set()
 
         for rule in RULES:
@@ -177,58 +221,114 @@ class TechnologyDetector:
             "tools": [],
         }
 
-    def _rule_matches(
+    def _matches_rule(
         self,
         rule: TechnologyRule,
         project_root: Path,
-        dependencies: set[str],
+        audit_project: dict[str, Any] | None,
     ) -> bool:
-        if rule.dependency_names:
-            normalized_dependencies = {
+        if self._matches_dependency_rule(
+            rule,
+            audit_project,
+        ):
+            return True
+
+        if self._matches_filename_rule(
+            rule,
+            project_root,
+        ):
+            return True
+
+        if self._matches_extension_rule(
+            rule,
+            project_root,
+        ):
+            return True
+
+        return False
+
+    def _matches_dependency_rule(
+        self,
+        rule: TechnologyRule,
+        audit_project: dict[str, Any] | None,
+    ) -> bool:
+        if not rule.dependency_names:
+            return False
+
+        if not audit_project:
+            return False
+
+        dependencies = set(
+            audit_project.get(
+                "external_modules",
+                [],
+            )
+        )
+
+        dependencies.update(
+            audit_project.get(
+                "declared_dependencies",
+                [],
+            )
+        )
+
+        normalized_dependencies = {
+            self._normalize_dependency(
+                dependency
+            )
+            for dependency in dependencies
+        }
+
+        for dependency_name in rule.dependency_names:
+            normalized_name = (
                 self._normalize_dependency(
-                    dependency
+                    dependency_name
                 )
-                for dependency in dependencies
-            }
+            )
 
-            for dependency_name in rule.dependency_names:
-                normalized_name = (
-                    self._normalize_dependency(
-                        dependency_name
-                    )
-                )
+            if normalized_name in normalized_dependencies:
+                return True
 
-                if normalized_name in normalized_dependencies:
-                    return True
-
-                if any(
-                    dependency.startswith(
-                        normalized_name + ":"
-                    )
-                    for dependency in normalized_dependencies
+            for dependency in normalized_dependencies:
+                if dependency.startswith(
+                    normalized_name + ":"
                 ):
                     return True
 
-        if rule.file_names:
-            for filename in rule.file_names:
-                if (project_root / filename).is_file():
-                    return True
+        return False
 
-        if rule.file_extensions:
-            if self._has_source_file(
-                project_root,
-                rule.file_extensions,
-            ):
+    def _matches_filename_rule(
+        self,
+        rule: TechnologyRule,
+        project_root: Path,
+    ) -> bool:
+        for filename in rule.file_names:
+            if (project_root / filename).is_file():
                 return True
 
         return False
+
+    def _matches_extension_rule(
+        self,
+        rule: TechnologyRule,
+        project_root: Path,
+    ) -> bool:
+        if not rule.file_extensions:
+            return False
+
+        return self._has_source_file(
+            project_root,
+            rule.file_extensions,
+        )
 
     def _has_source_file(
         self,
         root: Path,
         extensions: tuple[str, ...],
     ) -> bool:
-        for current_root, directories, files in self._walk(root):
+        for current_root, directories, files in self._walk(
+            root
+        ):
             for filename in files:
                 if filename.lower().endswith(
                     extensions
@@ -255,112 +355,31 @@ class TechnologyDetector:
                 files,
             )
 
-    def _read_dependencies(
+    def _add_rule_result(
         self,
-        manifest_path: Path,
-        ecosystem: str,
-    ) -> set[str]:
-        if ecosystem == "node":
-            return self._read_node_dependencies(
-                manifest_path
-            )
+        rule: TechnologyRule,
+        languages: set[str],
+        frameworks: set[str],
+        libraries: set[str],
+        tools: set[str],
+    ) -> None:
+        if rule.category == "language":
+            languages.add(rule.name)
 
-        if ecosystem == "python":
-            return self._read_python_dependencies(
-                manifest_path
-            )
+        elif rule.category == "framework":
+            frameworks.add(rule.name)
 
-        return set()
+        elif rule.category == "library":
+            libraries.add(rule.name)
 
-    def _read_node_dependencies(
-        self,
-        manifest_path: Path,
-    ) -> set[str]:
-        if manifest_path.name != "package.json":
-            package_json = (
-                manifest_path.parent
-                / "package.json"
-            )
-
-            if not package_json.is_file():
-                return set()
-
-            manifest_path = package_json
-
-        try:
-            data = json.loads(
-                manifest_path.read_text(
-                    encoding="utf-8-sig"
-                )
-            )
-        except (
-            OSError,
-            json.JSONDecodeError,
-        ):
-            return set()
-
-        dependencies = set()
-
-        for section in (
-            "dependencies",
-            "devDependencies",
-            "peerDependencies",
-            "optionalDependencies",
-        ):
-            values = data.get(section, {})
-
-            if isinstance(values, dict):
-                dependencies.update(
-                    values.keys()
-                )
-
-        return dependencies
-
-    def _read_python_dependencies(
-        self,
-        manifest_path: Path,
-    ) -> set[str]:
-        dependencies: set[str] = set()
-
-        try:
-            text = manifest_path.read_text(
-                encoding="utf-8-sig",
-                errors="ignore",
-            )
-        except OSError:
-            return dependencies
-
-        import re
-
-        matches = re.findall(
-            r"(?im)^\s*([A-Za-z0-9_.-]+)"
-            r"(?:\s*[<>=!~].*)?$",
-            text,
-        )
-
-        dependencies.update(matches)
-
-        return dependencies
-
-    def _detect_package_manager(
-        self,
-        project_root: Path,
-    ) -> str | None:
-        for filename, manager in (
-            self.PACKAGE_MANAGERS.items()
-        ):
-            if (
-                project_root / filename
-            ).is_file():
-                return manager
-
-        return None
+        elif rule.category == "tool":
+            tools.add(rule.name)
 
     def _is_primary_manifest(
         self,
-        filename: str,
+        manifest: Manifest,
     ) -> bool:
-        return filename not in {
+        supporting_manifests = {
             "package-lock.json",
             "yarn.lock",
             "pnpm-lock.yaml",
@@ -375,6 +394,8 @@ class TechnologyDetector:
             "requirements-test.txt",
         }
 
+        return manifest.name not in supporting_manifests
+
     def _merge_projects(
         self,
         projects: list[dict[str, Any]],
@@ -388,12 +409,15 @@ class TechnologyDetector:
             languages.update(
                 project.get("languages", [])
             )
+
             frameworks.update(
                 project.get("frameworks", [])
             )
+
             libraries.update(
                 project.get("libraries", [])
             )
+
             tools.update(
                 project.get("tools", [])
             )
