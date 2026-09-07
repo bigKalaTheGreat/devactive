@@ -175,6 +175,11 @@ class EngineeringPlanner:
                 context
             )
         )
+        findings.extend(
+            self._collect_syntax_findings(
+                context
+            )
+        )
 
         return findings
 
@@ -550,6 +555,72 @@ class EngineeringPlanner:
             return "inspect_migration"
 
         return "inspect_source"
+    def _collect_syntax_findings(
+        self,
+        context: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """
+        Create syntax-validation candidates for supported
+        production source files.
+
+        The planner does not perform validation. It only
+        identifies files that the investigation engine should
+        validate later.
+        """
+
+        files = context.get("files")
+
+        if not isinstance(files, list):
+            return []
+
+        supported_languages = {
+            "python",
+            "javascript",
+            "typescript",
+            "go",
+            "rust",
+            "java",
+            "kotlin",
+        }
+
+        findings: list[dict[str, Any]] = []
+
+        for source_file in files:
+            if not isinstance(source_file, dict):
+                continue
+
+            file_path = source_file.get("file")
+
+            if not file_path:
+                file_path = source_file.get("path")
+
+            language = source_file.get("language")
+
+            if not file_path or not language:
+                continue
+
+            normalized_language = str(language).strip().lower()
+
+            if normalized_language not in supported_languages:
+                continue
+
+            if source_file.get("is_test", False):
+                continue
+
+            findings.append(
+                {
+                    "type": "syntax_issue",
+                    "severity": "high",
+                    "file": str(file_path),
+                    "language": normalized_language,
+                    "message": (
+                        "Validate source syntax using the "
+                        f"{normalized_language} validator."
+                    ),
+                }
+            )
+
+        return findings
 
     def _determine_priority(
         self,

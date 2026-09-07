@@ -622,3 +622,249 @@ def test_planner_normalizes_ecosystem_dependency_identifiers(
         assert len(dependency_findings) == 1
         assert dependency_findings[0]["dependency"] == expected
         assert dependency_findings[0]["ecosystem"] == ecosystem
+def test_planner_collects_syntax_findings(
+    tmp_path: Path,
+):
+    planner = EngineeringPlanner(tmp_path)
+
+    context = {
+        "files": [
+            {
+                "file": "app/main.py",
+                "language": "python",
+                "is_test": False,
+            },
+            {
+                "file": "frontend/src/App.tsx",
+                "language": "typescript",
+                "is_test": False,
+            },
+            {
+                "file": "service/main.go",
+                "language": "go",
+                "is_test": False,
+            },
+            {
+                "file": "src/lib.rs",
+                "language": "rust",
+                "is_test": False,
+            },
+            {
+                "file": "src/App.java",
+                "language": "java",
+                "is_test": False,
+            },
+            {
+                "file": "src/Main.kt",
+                "language": "kotlin",
+                "is_test": False,
+            },
+            {
+                "file": "src/app.js",
+                "language": "javascript",
+                "is_test": False,
+            },
+        ],
+        "entry_points": [],
+    }
+
+    result = planner.plan(
+        context,
+        objective="Analyze project",
+    )
+
+    syntax_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["type"] == "syntax_issue"
+    ]
+
+    assert len(syntax_findings) == 7
+
+    languages = {
+        finding["language"]
+        for finding in syntax_findings
+    }
+
+    assert languages == {
+        "python",
+        "javascript",
+        "typescript",
+        "go",
+        "rust",
+        "java",
+        "kotlin",
+    }
+def test_planner_excludes_test_files_from_syntax_findings(
+    tmp_path: Path,
+):
+    planner = EngineeringPlanner(tmp_path)
+
+    context = {
+        "files": [
+            {
+                "file": "app/main.py",
+                "language": "python",
+                "is_test": False,
+            },
+            {
+                "file": "tests/test_main.py",
+                "language": "python",
+                "is_test": True,
+            },
+            {
+                "file": "service/main.go",
+                "language": "go",
+                "is_test": False,
+            },
+            {
+                "file": "service/main_test.go",
+                "language": "go",
+                "is_test": True,
+            },
+        ],
+        "entry_points": [],
+    }
+
+    result = planner.plan(
+        context,
+        objective="Analyze project",
+    )
+
+    syntax_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["type"] == "syntax_issue"
+    ]
+
+    assert len(syntax_findings) == 2
+
+    files = {
+        finding["file"]
+        for finding in syntax_findings
+    }
+
+    assert files == {
+        "app/main.py",
+        "service/main.go",
+    }
+def test_planner_ignores_unsupported_syntax_languages(
+    tmp_path: Path,
+):
+    planner = EngineeringPlanner(tmp_path)
+
+    context = {
+        "files": [
+            {
+                "file": "src/main.py",
+                "language": "python",
+                "is_test": False,
+            },
+            {
+                "file": "src/Program.cs",
+                "language": "csharp",
+                "is_test": False,
+            },
+            {
+                "file": "src/index.php",
+                "language": "php",
+                "is_test": False,
+            },
+            {
+                "file": "src/main.rb",
+                "language": "ruby",
+                "is_test": False,
+            },
+        ],
+        "entry_points": [],
+    }
+
+    result = planner.plan(
+        context,
+        objective="Analyze project",
+    )
+
+    syntax_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["type"] == "syntax_issue"
+    ]
+
+    assert len(syntax_findings) == 1
+
+    assert syntax_findings[0]["file"] == (
+        "src/main.py"
+    )
+def test_planner_ignores_files_without_language(
+    tmp_path: Path,
+):
+    planner = EngineeringPlanner(tmp_path)
+
+    context = {
+        "files": [
+            {
+                "file": "app/main.py",
+            },
+            {
+                "file": "frontend/App.tsx",
+                "language": None,
+            },
+            {
+                "file": "service/main.go",
+                "language": "go",
+                "is_test": False,
+            },
+        ],
+        "entry_points": [],
+    }
+
+    result = planner.plan(
+        context,
+        objective="Analyze project",
+    )
+
+    syntax_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["type"] == "syntax_issue"
+    ]
+
+    assert len(syntax_findings) == 1
+
+    assert syntax_findings[0]["file"] == (
+        "service/main.go"
+    )
+def test_planner_collects_syntax_finding_from_path_field(
+    tmp_path: Path,
+):
+    planner = EngineeringPlanner(tmp_path)
+
+    context = {
+        "files": [
+            {
+                "path": "app/main.py",
+                "language": "python",
+                "is_test": False,
+            },
+        ],
+        "entry_points": [],
+    }
+
+    result = planner.plan(
+        context,
+        objective="Analyze project",
+    )
+
+    syntax_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["type"] == "syntax_issue"
+    ]
+
+    assert len(syntax_findings) == 1
+
+    finding = syntax_findings[0]
+
+    assert finding["file"] == "app/main.py"
+    assert finding["language"] == "python"
+    assert finding["severity"] == "high"

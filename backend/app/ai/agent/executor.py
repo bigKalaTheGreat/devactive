@@ -3730,6 +3730,12 @@ print(
         Commit, push, and create a GitHub pull request.
 
         DevActive NEVER merges the pull request.
+
+        Safety guarantees:
+        - Only DevActive-intended files may be committed.
+        - Unexpected staged files stop publishing.
+        - Missing intended files stop publishing.
+        - DevActive never automatically merges a pull request.
         """
 
         print(
@@ -3868,6 +3874,10 @@ print(
                 f"changes:\n{add_result['output']}"
             )
 
+        # ---------------------------------------------------------
+        # STAGED FILE SAFETY CHECK
+        # ---------------------------------------------------------
+
         staged_result = self._run_command(
             [
                 "git",
@@ -3885,12 +3895,75 @@ print(
                 "staged changes."
             )
 
-        if not staged_result["output"].strip():
+        staged_files = {
+            line.strip().replace(
+                "\\",
+                "/",
+            )
+            for line in staged_result["output"].splitlines()
+            if line.strip()
+        }
+
+        intended_files = {
+            str(path).strip().replace(
+                "\\",
+                "/",
+            )
+            for path in applied_files
+            if str(path).strip()
+        }
+
+        if not staged_files:
 
             return (
                 "Publishing stopped because DevActive "
                 "did not produce any staged changes."
             )
+
+        # DevActive must never commit files that it did
+        # not explicitly intend to publish.
+        if staged_files != intended_files:
+
+            unexpected_files = sorted(
+                staged_files - intended_files
+            )
+
+            missing_files = sorted(
+                intended_files - staged_files
+            )
+
+            details = []
+
+            if unexpected_files:
+
+                details.append(
+                    "Unexpected staged files: "
+                    + ", ".join(
+                        unexpected_files
+                    )
+                )
+
+            if missing_files:
+
+                details.append(
+                    "Expected files were not staged: "
+                    + ", ".join(
+                        missing_files
+                    )
+                )
+
+            return (
+                "Publishing stopped because the staged "
+                "files do not exactly match the files "
+                "DevActive intended to publish.\n\n"
+                + "\n".join(details)
+                + "\n\n"
+                "No commit, push, or pull request was created."
+            )
+
+        # ---------------------------------------------------------
+        # COMMIT
+        # ---------------------------------------------------------
 
         issue_references = (
             self._extract_issue_references(
@@ -3931,6 +4004,10 @@ print(
             "[GitPublish] Commit successful."
         )
 
+        # ---------------------------------------------------------
+        # PUSH
+        # ---------------------------------------------------------
+
         print(
             "[GitPublish] Pushing changes..."
         )
@@ -3959,6 +4036,10 @@ print(
         print(
             "[GitPublish] Push successful."
         )
+
+        # ---------------------------------------------------------
+        # PULL REQUEST
+        # ---------------------------------------------------------
 
         pr_title = (
             self._build_pr_title(

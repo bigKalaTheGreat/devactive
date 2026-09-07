@@ -852,3 +852,214 @@ def upgrade():
     assert graph["missing_parents"] == {
         "def456": "missing123"
     }
+@pytest.mark.asyncio
+async def test_investigate_valid_python_syntax(
+    tmp_path: Path,
+):
+    source = tmp_path / "example.py"
+
+    source.write_text(
+        "def hello():\n"
+        "    return 'hello'\n",
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    finding = {
+        "type": "syntax_issue",
+        "file": "example.py",
+        "language": "python",
+        "severity": "high",
+        "message": "Validate Python syntax.",
+    }
+
+    result = await engine.investigate(finding)
+
+    assert result.classification == (
+        "NO_CONFIRMED_PROBLEM"
+    )
+
+    assert result.confidence == 0.98
+
+    assert len(result.evidence) == 1
+
+    assert result.evidence[0].tool == (
+        "syntax_validator"
+    )
+
+    assert result.evidence[0].success is True
+
+    assert result.evidence[0].data["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_investigate_invalid_python_syntax(
+    tmp_path: Path,
+):
+    source = tmp_path / "broken.py"
+
+    source.write_text(
+        "def hello(\n"
+        "    return 'hello'\n",
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    finding = {
+        "type": "syntax_issue",
+        "file": "broken.py",
+        "language": "python",
+        "severity": "high",
+        "message": "Validate Python syntax.",
+    }
+
+    result = await engine.investigate(finding)
+
+    assert result.classification == (
+        "CONFIRMED_BUG"
+    )
+
+    assert result.confidence == 0.98
+
+    assert len(result.evidence) == 1
+
+    assert result.evidence[0].tool == (
+        "syntax_validator"
+    )
+
+    # IMPORTANT:
+    # The validator executed successfully.
+    # The code itself was invalid.
+    assert result.evidence[0].success is True
+
+    assert result.evidence[0].data["valid"] is False
+
+
+@pytest.mark.asyncio
+async def test_investigate_syntax_missing_file(
+    tmp_path: Path,
+):
+    engine = InvestigationEngine(tmp_path)
+
+    finding = {
+        "type": "syntax_issue",
+        "file": "missing.py",
+        "language": "python",
+        "severity": "high",
+        "message": "Validate Python syntax.",
+    }
+
+    result = await engine.investigate(finding)
+
+    assert result.classification == (
+        "INSUFFICIENT_EVIDENCE"
+    )
+
+    assert result.evidence
+
+    assert result.evidence[0].tool == (
+        "syntax_validator"
+    )
+
+    assert result.evidence[0].success is False
+
+
+@pytest.mark.asyncio
+async def test_investigate_unsupported_syntax_language(
+    tmp_path: Path,
+):
+    source = tmp_path / "example.xyz"
+
+    source.write_text(
+        "some content\n",
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    finding = {
+        "type": "syntax_issue",
+        "file": "example.xyz",
+        "language": "xyz",
+        "severity": "high",
+        "message": "Validate syntax.",
+    }
+
+    result = await engine.investigate(finding)
+
+    assert result.classification == (
+        "INSUFFICIENT_EVIDENCE"
+    )
+
+    assert result.evidence
+
+    assert result.evidence[0].tool == (
+        "syntax_validator"
+    )
+
+    assert result.evidence[0].success is False
+@pytest.mark.asyncio
+async def test_planned_syntax_finding_can_be_investigated(
+    tmp_path: Path,
+):
+    source = tmp_path / "example.py"
+
+    source.write_text(
+        "def hello():\n"
+        "    return 'hello'\n",
+        encoding="utf-8",
+    )
+
+    # First create the same syntax candidate
+    # that EngineeringPlanner produces.
+    from app.ai.planning.planner import EngineeringPlanner
+
+    planner = EngineeringPlanner(tmp_path)
+
+    context = {
+        "files": [
+            {
+                "file": "example.py",
+                "language": "python",
+                "is_test": False,
+            },
+        ],
+        "entry_points": [],
+    }
+
+    plan_result = planner.plan(
+        context,
+        objective="Analyze project",
+    )
+
+    syntax_findings = [
+        finding
+        for finding in plan_result["findings"]
+        if finding["type"] == "syntax_issue"
+    ]
+
+    assert len(syntax_findings) == 1
+
+    # Now pass the planner's actual finding
+    # into the investigation engine.
+    engine = InvestigationEngine(tmp_path)
+
+    investigation_result = await engine.investigate(
+        syntax_findings[0]
+    )
+
+    assert investigation_result.classification == (
+        "NO_CONFIRMED_PROBLEM"
+    )
+
+    assert investigation_result.confidence == 0.98
+
+    assert len(investigation_result.evidence) == 1
+
+    evidence = investigation_result.evidence[0]
+
+    assert evidence.tool == "syntax_validator"
+    assert evidence.success is True
+    assert evidence.data["valid"] is True
