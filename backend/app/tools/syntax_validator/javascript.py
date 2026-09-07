@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import shutil
-import subprocess
+from app.tools.syntax_validator.runner import (
+    ExternalToolRunner,
+)
 from pathlib import Path
 from typing import Any
 
@@ -34,28 +35,21 @@ class JavaScriptSyntaxValidator(
         source: str,
     ) -> dict[str, Any]:
 
-        node = shutil.which("node")
+        node = ExternalToolRunner.find("node")
 
         if node is None:
             raise RuntimeError(
                 "JavaScript syntax validation requires Node.js."
             )
 
-        try:
-            result = subprocess.run(
-                [
-                    node,
-                    "--check",
-                    str(path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                "JavaScript syntax validation timed out."
-            ) from exc
+        result = ExternalToolRunner.run(
+            node,
+            [
+                "--check",
+                str(path),
+            ],
+            timeout=10,
+        )
 
         if result.returncode == 0:
             return {

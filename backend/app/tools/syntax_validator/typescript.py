@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
 from app.tools.syntax_validator.base import (
     SyntaxLanguageValidator,
+)
+from app.tools.syntax_validator.runner import (
+    ExternalToolRunner,
 )
 
 
@@ -39,7 +40,7 @@ class TypeScriptSyntaxValidator(
         validate_with_compiler().
         """
 
-        compiler = shutil.which("tsc")
+        compiler = ExternalToolRunner.find("tsc")
 
         if compiler is None:
             raise RuntimeError(
@@ -106,7 +107,7 @@ class TypeScriptSyntaxValidator(
 
             current = parent
 
-        return shutil.which("tsc")
+        return ExternalToolRunner.find("tsc")
 
     def validate_with_compiler(
         self,
@@ -122,21 +123,14 @@ class TypeScriptSyntaxValidator(
         rather than claiming every compiler error is a syntax error.
         """
 
-        try:
-            result = subprocess.run(
-                [
-                    str(compiler),
-                    "--noEmit",
-                    str(path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                "TypeScript validation timed out."
-            ) from exc
+        result = ExternalToolRunner.run(
+            compiler,
+            [
+                "--noEmit",
+                str(path),
+            ],
+            timeout=20,
+        )
 
         if result.returncode == 0:
             return {

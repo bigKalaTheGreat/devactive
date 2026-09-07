@@ -2,6 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from app.tools.syntax_validator.java import (
+    JavaSyntaxValidator,
+)
+from app.tools.syntax_validator.kotlin import (
+    KotlinSyntaxValidator,
+)
 
 from app.tools.base import BaseTool, ToolResult
 from app.tools.syntax_validator.base import (
@@ -16,6 +22,12 @@ from app.tools.syntax_validator.javascript import (
 from app.tools.syntax_validator.typescript import (
     TypeScriptSyntaxValidator,
 )
+from app.tools.syntax_validator.go import (
+    GoSyntaxValidator,
+)
+from app.tools.syntax_validator.rust import (
+    RustSyntaxValidator,
+)
 
 
 class SyntaxValidatorTool(BaseTool):
@@ -28,6 +40,10 @@ class SyntaxValidatorTool(BaseTool):
             PythonSyntaxValidator(),
             JavaScriptSyntaxValidator(),
             TypeScriptSyntaxValidator(),
+            GoSyntaxValidator(),
+            RustSyntaxValidator(),
+            JavaSyntaxValidator(),
+            KotlinSyntaxValidator(),
         ]
 
         self._extension_map: dict[
