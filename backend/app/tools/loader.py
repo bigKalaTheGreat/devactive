@@ -4,6 +4,7 @@ from app.tools.project_intelligence import ProjectIntelligenceTool
 from app.tools.project_read import ProjectReadTool
 from app.tools.project_search import ProjectSearchTool
 from app.tools.project_compare import ProjectCompareTool
+from app.tools.syntax_validator import SyntaxValidatorTool
 
 
 def load_tools() -> None:
@@ -30,4 +31,7 @@ def load_tools() -> None:
 
     tool_registry.register(
         ProjectCompareTool()
+    )
+    tool_registry.register(
+        SyntaxValidatorTool()
     )

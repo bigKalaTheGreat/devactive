@@ -12,6 +12,9 @@ from .strategies import (
     DuplicateFileStrategy,
     InvestigationStrategy,
 )
+from app.ai.investigation.strategies.syntax import (
+    SyntaxStrategy,
+)
 
 
 class InvestigationEngine:
@@ -43,6 +46,10 @@ class InvestigationEngine:
                 self.tool_executor,
             ),
             MigrationStrategy(
+                self.root,
+                self.tool_executor,
+            ),
+            SyntaxStrategy(
                 self.root,
                 self.tool_executor,
             ),
