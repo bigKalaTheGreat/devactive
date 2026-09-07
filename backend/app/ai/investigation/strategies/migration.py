@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,16 @@ class MigrationStrategy(InvestigationStrategy):
     - does not modify Git state
     """
 
+    REVISION_PATTERN = re.compile(
+        r'^\s*revision\s*=\s*["\']([^"\']+)["\']',
+        re.MULTILINE,
+    )
+
+    DOWN_REVISION_PATTERN = re.compile(
+        r'^\s*down_revision\s*=\s*["\']([^"\']+)["\']',
+        re.MULTILINE,
+    )
+
     def __init__(
         self,
         root: Path,
@@ -37,6 +48,7 @@ class MigrationStrategy(InvestigationStrategy):
             "migration_problem",
             "duplicate_migration",
             "migration_configuration",
+            "migration_graph",
         )
 
     async def investigate(
@@ -44,7 +56,9 @@ class MigrationStrategy(InvestigationStrategy):
         finding: dict[str, Any],
     ) -> InvestigationResult:
 
-        finding_type = str(finding.get("type", ""))
+        finding_type = str(
+            finding.get("type", "")
+        )
 
         if finding_type == "duplicate_migration":
             return await self._investigate_duplicate_migration(
@@ -53,6 +67,10 @@ class MigrationStrategy(InvestigationStrategy):
 
         if finding_type == "migration_configuration":
             return await self._investigate_configuration(
+                finding
+            )
+        if finding_type == "migration_graph":
+            return await self._investigate_migration_graph(
                 finding
             )
 
@@ -125,6 +143,46 @@ class MigrationStrategy(InvestigationStrategy):
 
         migration_files = self._find_migration_files()
 
+        revision_map: dict[str, list[str]] = {}
+        unreadable_files: list[str] = []
+        files_without_revision: list[str] = []
+
+        for path in migration_files:
+            relative_path = str(
+                path.relative_to(self.root)
+            )
+
+            try:
+                content = path.read_text(
+                    encoding="utf-8"
+                )
+            except (OSError, UnicodeDecodeError):
+                unreadable_files.append(
+                    relative_path
+                )
+                continue
+
+            revision = self._extract_revision(content)
+
+            if revision is None:
+                files_without_revision.append(
+                    relative_path
+                )
+                continue
+
+            revision_map.setdefault(
+                revision,
+                [],
+            ).append(
+                relative_path
+            )
+
+        duplicate_revisions = {
+            revision: paths
+            for revision, paths in revision_map.items()
+            if len(paths) > 1
+        }
+
         evidence.append(
             InvestigationEvidence(
                 tool="filesystem",
@@ -133,68 +191,36 @@ class MigrationStrategy(InvestigationStrategy):
                     "migration_files": [
                         str(path.relative_to(self.root))
                         for path in migration_files
-                    ]
+                    ],
+                    "revision_map": revision_map,
+                    "duplicate_revisions": duplicate_revisions,
+                    "files_without_revision": files_without_revision,
+                    "unreadable_files": unreadable_files,
                 },
                 error=None,
             )
         )
 
-        target = str(
-            finding.get("target", "")
-        ).strip()
-
-        if target:
-            matching_files = [
-                path
-                for path in migration_files
-                if path.name == target
-            ]
-        else:
-            matching_files = migration_files
-
-        if len(matching_files) < 2:
-            return InvestigationResult(
-                finding=finding,
-                classification="INSUFFICIENT_EVIDENCE",
-                confidence=0.40,
-                evidence=evidence,
-            )
-
-        contents: dict[str, list[str]] = {}
-
-        for path in matching_files:
-            try:
-                content = path.read_text(
-                    encoding="utf-8"
-                )
-            except (OSError, UnicodeDecodeError):
-                continue
-
-            contents.setdefault(
-                content,
-                [],
-            ).append(
-                str(path.relative_to(self.root))
-            )
-
-        duplicate_groups = [
-            paths
-            for paths in contents.values()
-            if len(paths) > 1
-        ]
-
-        if duplicate_groups:
+        if duplicate_revisions:
             return InvestigationResult(
                 finding=finding,
                 classification="CONFIRMED_BUG",
-                confidence=0.95,
+                confidence=0.98,
+                evidence=evidence,
+            )
+
+        if unreadable_files:
+            return InvestigationResult(
+                finding=finding,
+                classification="INSUFFICIENT_EVIDENCE",
+                confidence=0.35,
                 evidence=evidence,
             )
 
         return InvestigationResult(
             finding=finding,
             classification="NO_CONFIRMED_PROBLEM",
-            confidence=0.90,
+            confidence=0.92,
             evidence=evidence,
         )
 
@@ -205,7 +231,7 @@ class MigrationStrategy(InvestigationStrategy):
 
         evidence: list[InvestigationEvidence] = []
 
-        config_files = []
+        config_files: list[Path] = []
 
         for path in self.root.rglob("*"):
             if not path.is_file():
@@ -246,6 +272,34 @@ class MigrationStrategy(InvestigationStrategy):
             evidence=evidence,
         )
 
+    def _extract_revision(
+        self,
+        content: str,
+    ) -> str | None:
+
+        match = self.REVISION_PATTERN.search(
+            content
+        )
+
+        if not match:
+            return None
+
+        return match.group(1).strip()
+
+    def _extract_down_revision(
+        self,
+        content: str,
+    ) -> str | None:
+
+        match = self.DOWN_REVISION_PATTERN.search(
+            content
+        )
+
+        if not match:
+            return None
+
+        return match.group(1).strip()
+
     def _find_migration_directories(self) -> list[Path]:
         directories: list[Path] = []
 
@@ -269,8 +323,6 @@ class MigrationStrategy(InvestigationStrategy):
                 for part in path.parts
             ):
                 continue
-
-            lowered = str(path).lower()
 
             if (
                 path.name.lower() == "versions"
@@ -315,3 +367,134 @@ class MigrationStrategy(InvestigationStrategy):
                 migration_files.append(path)
 
         return migration_files
+    def _analyze_migration_graph(
+        self,
+        migration_files: list[Path],
+    ) -> dict[str, Any]:
+        revisions: dict[str, str] = {}
+        parents: dict[str, str | None] = {}
+        malformed_files: list[str] = []
+
+        for path in migration_files:
+            relative_path = str(
+                path.relative_to(self.root)
+            )
+
+            try:
+                content = path.read_text(
+                    encoding="utf-8"
+                )
+            except (OSError, UnicodeDecodeError):
+                malformed_files.append(relative_path)
+                continue
+
+            revision = self._extract_revision(content)
+
+            if revision is None:
+                malformed_files.append(relative_path)
+                continue
+
+            down_revision = self._extract_down_revision(
+                content
+            )
+
+            revisions[revision] = relative_path
+            parents[revision] = down_revision
+
+        referenced_revisions = {
+            parent
+            for parent in parents.values()
+            if parent is not None
+        }
+
+        missing_parents = {
+            revision: parent
+            for revision, parent in parents.items()
+            if parent is not None
+            and parent not in revisions
+        }
+
+        heads = [
+            revision
+            for revision in revisions
+            if revision not in referenced_revisions
+        ]
+
+        return {
+            "revisions": revisions,
+            "parents": parents,
+            "heads": heads,
+            "head_count": len(heads),
+            "missing_parents": missing_parents,
+            "malformed_files": malformed_files,
+        }
+    async def _investigate_migration_graph(
+        self,
+        finding: dict[str, Any],
+    ) -> InvestigationResult:
+
+        evidence: list[InvestigationEvidence] = []
+
+        migration_files = self._find_migration_files()
+
+        graph = self._analyze_migration_graph(
+            migration_files
+        )
+
+        evidence.append(
+            InvestigationEvidence(
+                tool="filesystem",
+                success=True,
+                data={
+                    "migration_files": [
+                        str(
+                            path.relative_to(self.root)
+                        )
+                        for path in migration_files
+                    ],
+                    "graph": graph,
+                },
+                error=None,
+            )
+        )
+
+        missing_parents = graph["missing_parents"]
+
+        if missing_parents:
+            return InvestigationResult(
+                finding=finding,
+                classification="CONFIRMED_BUG",
+                confidence=0.98,
+                evidence=evidence,
+            )
+
+        if graph["malformed_files"]:
+            return InvestigationResult(
+                finding=finding,
+                classification="INSUFFICIENT_EVIDENCE",
+                confidence=0.45,
+                evidence=evidence,
+            )
+
+        if graph["head_count"] > 1:
+            return InvestigationResult(
+                finding=finding,
+                classification="ARCHITECTURAL_RISK",
+                confidence=0.85,
+                evidence=evidence,
+            )
+
+        if graph["head_count"] == 1:
+            return InvestigationResult(
+                finding=finding,
+                classification="NO_CONFIRMED_PROBLEM",
+                confidence=0.92,
+                evidence=evidence,
+            )
+
+        return InvestigationResult(
+            finding=finding,
+            classification="INSUFFICIENT_EVIDENCE",
+            confidence=0.40,
+            evidence=evidence,
+        )

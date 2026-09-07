@@ -81,6 +81,9 @@ class EngineeringPlanner:
             "issues",
             [],
         ):
+            if not isinstance(issue, dict):
+                continue
+
             findings.append(
                 {
                     "type": issue.get(
@@ -103,6 +106,9 @@ class EngineeringPlanner:
             "architectural_signals",
             [],
         ):
+            if not isinstance(signal, dict):
+                continue
+
             findings.append(
                 {
                     "type": signal.get(
@@ -128,6 +134,9 @@ class EngineeringPlanner:
             "hotspots",
             [],
         ):
+            if not isinstance(hotspot, dict):
+                continue
+
             findings.append(
                 {
                     "type": "code_hotspot",
@@ -156,12 +165,243 @@ class EngineeringPlanner:
             )
 
         findings.extend(
+            self._collect_dependency_findings(
+                context
+            )
+        )
+
+        findings.extend(
             self._collect_migration_findings(
                 context
             )
         )
 
         return findings
+
+    def _collect_dependency_findings(
+        self,
+        context: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+
+        dependency_summary = context.get(
+            "dependency_summary"
+        )
+
+        if not isinstance(
+            dependency_summary,
+            dict,
+        ):
+            return []
+
+        findings: list[dict[str, Any]] = []
+
+        projects = dependency_summary.get(
+            "projects"
+        )
+
+        results = dependency_summary.get(
+            "results"
+        )
+
+        top_level_problems = dependency_summary.get(
+            "problems"
+        )
+
+        # Prefer project-level results when available.
+        # This preserves isolation in mixed projects.
+        if isinstance(projects, list):
+            for project in projects:
+                if not isinstance(project, dict):
+                    continue
+
+                findings.extend(
+                    self._dependency_findings_from_project(
+                        project
+                    )
+                )
+
+        # Some dependency-summary versions expose the
+        # auditor's results directly instead of projects.
+        if not findings and isinstance(results, list):
+            for result in results:
+                if not isinstance(result, dict):
+                    continue
+
+                findings.extend(
+                    self._dependency_findings_from_project(
+                        result
+                    )
+                )
+
+        # Final fallback for summaries that expose only
+        # the auditor's aggregated problems.
+        if not findings and isinstance(
+            top_level_problems,
+            list,
+        ):
+            ecosystem = dependency_summary.get(
+                "ecosystem"
+            )
+
+            for problem in top_level_problems:
+                if not isinstance(problem, dict):
+                    continue
+
+                findings.append(
+                    self._normalize_dependency_problem(
+                        problem,
+                        ecosystem=ecosystem,
+                    )
+                )
+
+        return findings
+
+    def _dependency_findings_from_project(
+        self,
+        project: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+
+        problems = project.get(
+            "problems",
+            []
+        )
+
+        if not isinstance(
+            problems,
+            list,
+        ):
+            return []
+
+        ecosystem = (
+            project.get("ecosystem")
+            or project.get("language")
+            or project.get("type")
+        )
+
+        findings: list[dict[str, Any]] = []
+
+        for problem in problems:
+            if not isinstance(problem, dict):
+                continue
+
+            findings.append(
+                self._normalize_dependency_problem(
+                    problem,
+                    ecosystem=ecosystem,
+                )
+            )
+
+        return findings
+
+    def _normalize_dependency_problem(
+        self,
+        problem: dict[str, Any],
+        ecosystem: Any = None,
+    ) -> dict[str, Any]:
+
+        dependency = self._dependency_identifier(
+            problem
+        )
+
+        file = (
+            problem.get("file")
+            or problem.get("path")
+            or problem.get("file_path")
+            or ""
+        )
+
+        message = problem.get(
+            "message"
+        )
+
+        if not isinstance(
+            message,
+            str,
+        ) or not message.strip():
+
+            if dependency:
+                message = (
+                    "Dependency issue detected: "
+                    f"{dependency}."
+                )
+            else:
+                message = (
+                    "Dependency issue detected."
+                )
+
+        finding: dict[str, Any] = {
+            "type": "dependency_issue",
+            "severity": "high",
+            "file": file,
+            "message": message,
+            "dependency": dependency,
+            "problem": problem,
+        }
+
+        if ecosystem:
+            finding["ecosystem"] = ecosystem
+
+        return finding
+
+    def _dependency_identifier(
+        self,
+        problem: dict[str, Any],
+    ) -> str:
+
+        # Different ecosystems use different names:
+        #
+        # Go      -> module
+        # Node    -> package
+        # Rust    -> crate/dependency
+        # .NET    -> namespace/package
+        # PHP     -> namespace
+        # Ruby    -> require
+        # Elixir  -> require
+        # Dart    -> package
+        # Swift   -> import
+        # C/C++   -> include
+        #
+        # The Planner intentionally normalizes these into
+        # one generic "dependency" field.
+
+        keys = (
+            "module",
+            "package",
+            "crate",
+            "dependency",
+            "namespace",
+            "require",
+            "import",
+            "include",
+        )
+
+        for key in keys:
+            value = problem.get(key)
+
+            if isinstance(
+                value,
+                str,
+            ) and value.strip():
+                return value.strip()
+
+        distributions = problem.get(
+            "distributions"
+        )
+
+        if isinstance(
+            distributions,
+            list,
+        ):
+            values = [
+                str(value).strip()
+                for value in distributions
+                if str(value).strip()
+            ]
+
+            if values:
+                return ", ".join(values)
+
+        return ""
 
     def _collect_migration_findings(
         self,
@@ -297,6 +537,9 @@ class EngineeringPlanner:
             "code_hotspot",
         }:
             return "review_structure"
+
+        if finding_type == "dependency_issue":
+            return "inspect_dependency"
 
         if finding_type in {
             "migration_issue",

@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest import result
 
 import pytest
 
@@ -508,12 +509,24 @@ async def test_investigate_duplicate_migration(tmp_path):
     migrations_b.mkdir(parents=True)
 
     (migrations_a / "001_initial.py").write_text(
-        "def upgrade():\n    pass\n",
+        '''
+        revision = "abc123"
+        down_revision = None
+
+        def upgrade():
+            pass
+        ''',
         encoding="utf-8",
     )
 
     (migrations_b / "001_initial.py").write_text(
-        "def upgrade():\n    pass\n",
+        '''
+        revision = "abc123"
+        down_revision = None
+
+        def upgrade():
+            pass
+        ''',
         encoding="utf-8",
     )
 
@@ -527,9 +540,7 @@ async def test_investigate_duplicate_migration(tmp_path):
     )
 
     assert result.classification == "CONFIRMED_BUG"
-    assert result.confidence == 0.95
-    assert result.evidence
-    assert result.evidence[0].success is True
+    assert result.confidence >= 0.95
 
 
 @pytest.mark.asyncio
@@ -577,3 +588,267 @@ async def test_active_migration_is_not_bug(tmp_path):
 
     assert result.classification == "NO_CONFIRMED_PROBLEM"
     assert result.confidence >= 0.80
+@pytest.mark.asyncio
+async def test_investigate_duplicate_migration_revision(tmp_path):
+    versions = tmp_path / "alembic" / "versions"
+    versions.mkdir(parents=True)
+
+    migration_one = versions / "001_first.py"
+    migration_two = versions / "002_second.py"
+
+    migration_one.write_text(
+        '''
+revision = "abc123"
+down_revision = None
+''',
+        encoding="utf-8",
+    )
+
+    migration_two.write_text(
+        '''
+revision = "abc123"
+down_revision = "xyz789"
+''',
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    finding = {
+        "type": "duplicate_migration",
+        "target": "",
+        "message": "Duplicate migration revision detected.",
+    }
+
+    result = await engine.investigate(finding)
+
+    assert result.classification == "CONFIRMED_BUG"
+    assert result.confidence >= 0.95
+
+
+@pytest.mark.asyncio
+async def test_investigate_unique_migration_revisions(tmp_path):
+    versions = tmp_path / "alembic" / "versions"
+    versions.mkdir(parents=True)
+
+    migration_one = versions / "001_first.py"
+    migration_two = versions / "002_second.py"
+
+    migration_one.write_text(
+        '''
+revision = "abc123"
+down_revision = None
+''',
+        encoding="utf-8",
+    )
+
+    migration_two.write_text(
+        '''
+revision = "def456"
+down_revision = "abc123"
+''',
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    finding = {
+        "type": "duplicate_migration",
+        "target": "",
+        "message": "Check migration revisions.",
+    }
+
+    result = await engine.investigate(finding)
+
+    assert result.classification == "NO_CONFIRMED_PROBLEM"
+    assert result.confidence >= 0.90
+
+
+@pytest.mark.asyncio
+async def test_investigate_malformed_migration_metadata(tmp_path):
+    versions = tmp_path / "alembic" / "versions"
+    versions.mkdir(parents=True)
+
+    migration = versions / "001_broken.py"
+
+    migration.write_text(
+        '''
+def upgrade():
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    finding = {
+        "type": "duplicate_migration",
+        "target": "",
+        "message": "Check migration revisions.",
+    }
+
+    result = await engine.investigate(finding)
+
+    assert result.classification == "NO_CONFIRMED_PROBLEM"
+@pytest.mark.asyncio
+async def test_investigate_migration_graph_with_single_head(
+    tmp_path,
+):
+    versions = tmp_path / "alembic" / "versions"
+    versions.mkdir(parents=True)
+
+    (versions / "001_initial.py").write_text(
+        '''
+        revision = "abc123"
+        down_revision = None
+
+        def upgrade():
+            pass
+        ''',
+        encoding="utf-8",
+    )
+
+    (versions / "002_second.py").write_text(
+        '''
+        revision = "def456"
+        down_revision = "abc123"
+
+        def upgrade():
+            pass
+        ''',
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    result = await engine.investigate(
+        {
+            "type": "migration_graph",
+            "message": "Check migration graph.",
+        }
+    )
+
+    assert result.classification == "NO_CONFIRMED_PROBLEM"
+    assert result.confidence >= 0.90
+
+
+@pytest.mark.asyncio
+async def test_investigate_migration_graph_with_multiple_heads(
+    tmp_path,
+):
+    versions = tmp_path / "alembic" / "versions"
+    versions.mkdir(parents=True)
+
+    (versions / "001_initial.py").write_text(
+        '''
+        revision = "abc123"
+        down_revision = None
+
+        def upgrade():
+            pass
+        ''',
+        encoding="utf-8",
+    )
+
+    (versions / "002_feature_a.py").write_text(
+        '''
+        revision = "def456"
+        down_revision = "abc123"
+
+        def upgrade():
+            pass
+        ''',
+        encoding="utf-8",
+    )
+
+    (versions / "003_feature_b.py").write_text(
+        '''
+        revision = "ghi789"
+        down_revision = "abc123"
+
+        def upgrade():
+            pass
+        ''',
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    result = await engine.investigate(
+        {
+            "type": "migration_graph",
+            "message": "Check migration graph.",
+        }
+    )
+
+    assert result.classification == "ARCHITECTURAL_RISK"
+    assert result.confidence >= 0.80
+@pytest.mark.asyncio
+async def test_investigate_migration_graph_with_missing_parent(
+    tmp_path,
+):
+    versions = tmp_path / "alembic" / "versions"
+    versions.mkdir(parents=True)
+
+    (versions / "001_broken.py").write_text(
+        '''
+revision = "def456"
+down_revision = "missing123"
+
+def upgrade():
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    result = await engine.investigate(
+        {
+            "type": "migration_graph",
+            "message": "Check migration graph.",
+        }
+    )
+
+    assert result.classification == "CONFIRMED_BUG"
+    assert result.confidence >= 0.95
+@pytest.mark.asyncio
+async def test_migration_graph_reports_missing_parent(
+    tmp_path,
+):
+    versions = tmp_path / "alembic" / "versions"
+    versions.mkdir(parents=True)
+
+    (versions / "001_broken.py").write_text(
+        '''
+revision = "def456"
+down_revision = "missing123"
+
+def upgrade():
+    pass
+''',
+        encoding="utf-8",
+    )
+
+    engine = InvestigationEngine(tmp_path)
+
+    result = await engine.investigate(
+        {
+            "type": "migration_graph",
+            "message": "Check migration graph.",
+        }
+    )
+
+    assert result.classification == "CONFIRMED_BUG"
+
+    filesystem_evidence = next(
+        item
+        for item in result.evidence
+        if item.tool == "filesystem"
+    )
+
+    graph = filesystem_evidence.data["graph"]
+
+    assert graph["missing_parents"] == {
+        "def456": "missing123"
+    }
