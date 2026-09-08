@@ -12,8 +12,13 @@ from app.tools.executor import tool_executor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from app.ai.agent.intent_parser import (
+    ParsedIntent,
+    SemanticIntentParser,
+)
 
 from app.ai.agent.router import Intent
+from app.ai.agent.intent_parser import ParsedIntent
 from app.ai.investigation import InvestigationEngine
 from app.ai.planning import EngineeringPlanner
 from app.ai.service import ai_service
@@ -135,6 +140,20 @@ class AgentExecutor:
         print(
             f"[AgentExecutor] Message: {message}"
         )
+        parsed_intent = None
+
+        if intent in {
+            Intent.PROJECT_SEARCH,
+            Intent.PROJECT_ANALYSIS,
+        }:
+            parsed_intent = self._parse_semantic_intent(
+                message
+            )
+
+            print(
+                "[AgentExecutor] Parsed intent: "
+                f"{parsed_intent}"
+            )
 
         if intent == Intent.TOOL_REQUIRED:
             return self._execute_tool(message)
@@ -145,7 +164,8 @@ class AgentExecutor:
             )
 
         if intent == Intent.PROJECT_SEARCH:
-            return self._search_project(message)
+            return await self._search_project(message,
+        parsed_intent=parsed_intent,)
 
         if intent == Intent.PROJECT_READ:
             return self._read_project_file(message)
@@ -160,6 +180,22 @@ class AgentExecutor:
             return await self._fix_project(message)
 
         return None
+    def _parse_semantic_intent(
+        self,
+        message: str,
+    ) -> ParsedIntent:
+        """
+        Parse a project request into structured intent
+        information.
+
+        The router remains responsible for selecting the
+        capability. The semantic parser provides additional
+        information such as target and query.
+        """
+
+        return SemanticIntentParser.parse(
+            message
+        )
 
     # =========================================================
     # CALCULATOR
@@ -308,21 +344,91 @@ USER QUESTION:
             return web_context
 
         return answer
+    # =========================================================
+    # PROJECT ROOT DISCOVERY
+    # =========================================================
+
+    @staticmethod
+    def _discover_project_root() -> Path:
+        """
+        Discover the project root from the current working
+        directory.
+
+        Git repository root has highest priority. If the
+        current directory is not inside a Git repository,
+        walk upward looking for common project markers.
+        """
+
+        current = Path.cwd().resolve()
+
+        # -----------------------------------------------------
+        # Git repository
+        # -----------------------------------------------------
+
+        for candidate in (
+            current,
+            *current.parents,
+        ):
+            if (candidate / ".git").exists():
+                return candidate
+
+        # -----------------------------------------------------
+        # Common project markers
+        # -----------------------------------------------------
+
+        project_markers = {
+            "pyproject.toml",
+            "package.json",
+            "go.mod",
+            "Cargo.toml",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "composer.json",
+            "Gemfile",
+            "mix.exs",
+            "pubspec.yaml",
+            "Package.swift",
+            "CMakeLists.txt",
+        }
+
+        for candidate in (
+            current,
+            *current.parents,
+        ):
+            if any(
+                (candidate / marker).exists()
+                for marker in project_markers
+            ):
+                return candidate
+
+        # -----------------------------------------------------
+        # Fallback
+        # -----------------------------------------------------
+
+        return current
 
     # =========================================================
     # PROJECT SEARCH
     # =========================================================
 
-    def _search_project(
+    async def _search_project(
         self,
         message: str,
+        parsed_intent: ParsedIntent | None = None,
     ) -> str:
         """
-        Search the detected project.
+        Search the current project for files or content.
+
+        Filename searches are handled deterministically by
+        ProjectSearchTool so DevActive does not rely on the
+        AI model to determine filesystem facts.
         """
 
-        query = self._extract_project_query(
-            message
+        query = (
+            parsed_intent.query
+            if parsed_intent is not None
+            else self._extract_project_query(message)
         )
 
         if not query:
@@ -332,19 +438,24 @@ USER QUESTION:
             )
 
         print(
-            f"[ProjectTool] Searching for: {query}"
+            f"[ProjectSearchTool] Searching for: {query}"
         )
 
         try:
+            project_root = self._discover_project_root()
 
-            matches = project_tool.search(
-                query
+            result = await tool_executor.execute(
+                "project_search",
+                query=query,
+                root=str(project_root),
+                search_content=True,
+                max_results=200,
             )
 
         except Exception as exc:
 
             print(
-                "[ProjectTool] Project search failed: "
+                "[ProjectSearchTool] Search failed: "
                 f"{exc}"
             )
 
@@ -353,30 +464,42 @@ USER QUESTION:
                 f"{exc}"
             )
 
-        if not matches:
+        if not result.success:
             return (
-                f"No project files contain: {query}"
+                "DevActive could not search the project: "
+                f"{result.error or 'unknown error'}"
+            )
+
+        data = result.data or {}
+
+        results = data.get(
+            "results",
+            [],
+        )
+
+        if not results:
+            return (
+                f"No project files found matching: "
+                f"{query}"
             )
 
         lines = [
-            f"Found {len(matches)} matching file(s):",
+            f"Found {len(results)} matching file(s):",
             "",
         ]
 
-        for path in matches[:30]:
-            lines.append(
-                f"- {path}"
+        for item in results:
+            path = item.get(
+                "path",
+                "",
             )
 
-        if len(matches) > 30:
-            lines.append("")
-            lines.append(
-                f"...and {len(matches) - 30} more."
-            )
+            if path:
+                lines.append(
+                    f"- {path}"
+                )
 
-        return "\n".join(
-            lines
-        )
+        return "\n".join(lines)
 
     # =========================================================
     # PROJECT FILE READING
@@ -4682,6 +4805,64 @@ print(
         )
 
         lowered = text.lower()
+        # Handle natural-language file queries such as:
+        # "how many executor.py is available in this project"
+        # "how many executor.py files are there"
+        # "find all executor.py files"
+        natural_prefixes = (
+            "how many ",
+            "find all ",
+            "locate all ",
+            "where is ",
+            "where are ",
+            "which files ",
+            "what files ",
+        )
+
+        for prefix in natural_prefixes:
+
+            if lowered.startswith(prefix):
+
+                remainder = (
+                    text[len(prefix):].strip()
+                )
+
+                if not remainder:
+                    return None
+
+                noise_phrases = (
+                    " is available in this project",
+                    " are available in this project",
+                    " is available in the project",
+                    " are available in the project",
+                    " exist in this project",
+                    " exists in this project",
+                    " exist in the project",
+                    " exists in the project",
+                    " file exist in this project",
+                    " files exist in this project",
+                    " file exists in this project",
+                    " files exists in this project",
+                    " files are there",
+                    " files are available",
+                    " files in this project",
+                    " files in the project",
+                )
+
+                remainder_lower = remainder.lower()
+
+                for noise in noise_phrases:
+
+                    if remainder_lower.endswith(noise):
+
+                        remainder = remainder[
+                            :len(remainder) - len(noise)
+                        ].strip()
+
+                        break
+
+                if remainder:
+                    return remainder
 
         for prefix in prefixes:
 

@@ -1,4 +1,5 @@
 from enum import Enum
+from app.ai.agent.intent_parser import SemanticIntentParser
 
 
 class Intent(str, Enum):
@@ -24,6 +25,8 @@ class AgentRouter:
     It determines what the user wants DevActive to do rather than
     assuming a particular programming language or framework.
     """
+    def __init__(self):
+        self.semantic_parser = SemanticIntentParser()
 
     LIVE_KEYWORDS = {
         "today",
@@ -204,6 +207,16 @@ class AgentRouter:
         "check this project",
         "check the code",
         "check my code",
+        "give me a full analysis of this project",
+        "give me a full analysis of the project",
+        "give me a full analysis of my project",
+        "give me a full analysis of this codebase",
+        "give me a full analysis of the codebase",
+        "full analysis of this project",
+        "full analysis of the project",
+        "full analysis of my project",
+        "full analysis of this codebase",
+        "full analysis of the codebase",
         "check this code",
         "check the codebase",
         "check my codebase",
@@ -283,6 +296,106 @@ class AgentRouter:
         "folders",
         "folder",
     }
+    PROJECT_FILE_QUERY_ACTIONS = {
+        "find",
+        "locate",
+        "search",
+        "count",
+        "how many",
+    }
+
+    PROJECT_FILE_QUERY_PHRASES = {
+        "how many files",
+        "how many file",
+        "how many files named",
+        "how many file named",
+        "find all files",
+        "find all file",
+        "locate all files",
+        "locate all file",
+        "where is the file",
+        "where are the files",
+        "which files",
+        "what files",
+    }
+    # =========================================================
+    # PROJECT FILE QUERY DETECTION
+    # =========================================================
+
+    def _is_project_file_query_request(
+        self,
+        text: str,
+    ) -> bool:
+        """
+        Detect natural-language requests that ask DevActive
+        to find, locate, count, or identify files in the
+        current project.
+
+        Explicit file references take priority over broad
+        project-analysis words such as "check" or "inspect".
+        """
+
+        if self._contains(
+            text,
+            self.PROJECT_FILE_QUERY_PHRASES,
+        ):
+            return True
+
+        has_action = self._contains(
+            text,
+            self.PROJECT_FILE_QUERY_ACTIONS,
+        )
+
+        has_project_reference = self._contains(
+            text,
+            self.PROJECT_REFERENCES,
+        )
+
+        has_file_reference = (
+            ".py" in text
+            or ".js" in text
+            or ".ts" in text
+            or ".tsx" in text
+            or ".jsx" in text
+            or ".go" in text
+            or ".rs" in text
+            or ".java" in text
+            or ".kt" in text
+            or ".swift" in text
+            or ".php" in text
+            or ".rb" in text
+            or ".cs" in text
+            or ".cpp" in text
+            or ".c" in text
+            or ".h" in text
+            or ".hpp" in text
+            or ".json" in text
+            or ".yaml" in text
+            or ".yml" in text
+            or ".toml" in text
+            or ".xml" in text
+            or ".md" in text
+            or ".txt" in text
+        )
+
+        has_file_word = (
+            "file" in text
+            or "files" in text
+        )
+
+        # Explicitly asking for files should be treated
+        # as a project search even when the sentence also
+        # contains broad words such as "check" or "inspect".
+        if has_file_reference and has_file_word:
+            return True
+
+        return (
+            has_action
+            and (
+                has_project_reference
+                or has_file_reference
+            )
+        )
 
     # =========================================================
     # PROJECT READ
@@ -425,59 +538,104 @@ class AgentRouter:
         if not text:
             return Intent.GENERAL
 
-        # Most specific operations first.
+        # =========================================================
+        # MOST SPECIFIC OPERATIONS FIRST
+        # =========================================================
 
+        # Explicit tool execution requests.
         if self._contains(
             text,
             self.TOOL_KEYWORDS,
         ):
             return Intent.TOOL_REQUIRED
 
+        # Dependency audits must happen before generic project
+        # searches because words like "package", "module", and
+        # "dependency" can also appear in normal project queries.
         if self._is_dependency_audit_request(
             text
         ):
             return Intent.DEPENDENCY_AUDIT
 
+        # Requests that explicitly ask DevActive to modify/fix
+        # the project.
         if self._is_project_fix_request(
             text
         ):
             return Intent.PROJECT_FIX
+
+        # =========================================================
+        # SEMANTIC PROJECT INTENT
+        # =========================================================
+
+        parsed_intent = self.semantic_parser.parse(
+            message
+        )
+
+        if parsed_intent.confidence >= 0.90:
+            if parsed_intent.intent == "project_search":
+                return Intent.PROJECT_SEARCH
+
+            if parsed_intent.intent == "project_analysis":
+                return Intent.PROJECT_ANALYSIS
+
+        # =========================================================
+        # LEGACY PROJECT DETECTION FALLBACK
+        # =========================================================
+
+        if self._is_project_file_query_request(
+            text
+        ):
+            return Intent.PROJECT_SEARCH
 
         if self._is_project_analysis_request(
             text
         ):
             return Intent.PROJECT_ANALYSIS
 
-        if self._is_project_list_request(
-            text
-        ):
-            return Intent.PROJECT_SEARCH
-
+        # Requests to read/open a specific project file.
         if self._contains(
             text,
             self.PROJECT_READ_KEYWORDS,
         ):
             return Intent.PROJECT_READ
 
+        # Explicit project-search phrases.
         if self._contains(
             text,
             self.PROJECT_SEARCH_KEYWORDS,
         ):
             return Intent.PROJECT_SEARCH
 
+        # Live/current information.
         if self._contains(
             text,
             self.LIVE_KEYWORDS,
         ):
             return Intent.LIVE_INFORMATION
 
+        # Programming/coding questions.
         if self._contains(
             text,
             self.CODING_KEYWORDS,
         ):
             return Intent.CODING
 
+        # Everything else goes to the general AI handler.
         return Intent.GENERAL
+    def parse(
+        self,
+        message: str,
+    ):
+        """
+        Parse a user request into a structured semantic intent.
+
+        This preserves information such as the requested target,
+        search query, and confidence instead of reducing the
+        request immediately to an Intent enum.
+        """
+
+        return self.semantic_parser.parse(message)
 
     # =========================================================
     # PROJECT FIX DETECTION
