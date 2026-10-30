@@ -1,15 +1,11 @@
-import os
-
-from dotenv import load_dotenv
-
 from app.ai.orchestrator import orchestrator, Decision
 from app.ai.providers.base import AIProvider
 from app.ai.providers.gemini import GeminiProvider
+from app.ai.providers.local import LocalProvider
+from app.ai.providers.baseten import BasetenProvider
+from app.core.config import settings
 from app.rag.service import rag_service
 from app.tools.executor import tool_executor
-
-
-load_dotenv()
 
 
 class AIService:
@@ -24,31 +20,59 @@ class AIService:
     - live information
     - model reasoning
 
-    Gemini is currently the response-generation provider.
-
-    The rest of the architecture remains provider-independent so
-    a local model can eventually become the reasoning engine.
+    Phase 0: Ollama is the primary local reasoning provider.
+    Gemini and Baseten remain available as explicit external
+    assistance. No silent fallback is performed — failures are
+    reported clearly so operators can configure the correct provider.
     """
 
-    def __init__(self):
-        self.provider: AIProvider = self._create_provider()
+    def __init__(self, provider_name: str | None = None):
+        self.provider: AIProvider = self._create_provider(
+            provider_name=provider_name
+        )
 
-    def _create_provider(self) -> AIProvider:
+    def _create_provider(
+        self, provider_name: str | None = None
+    ) -> AIProvider:
         """
         Create the currently configured response provider.
-        """
 
-        provider = os.getenv(
-            "AI_PROVIDER",
-            "gemini",
-        ).lower()
+        Priority:
+            1. Explicit provider_name argument
+            2. settings.ai_provider (reads AI_PROVIDER env var via pydantic)
+        Supported values: local | gemini | baseten
+        Default: local (Phase 0 — independent reasoning)
+        """
+        raw = provider_name if provider_name is not None else settings.ai_provider
+        provider = str(raw).strip().lower()
+
+        if provider in ("local", "ollama"):
+            return LocalProvider()
 
         if provider == "gemini":
             return GeminiProvider()
 
+        if provider == "baseten":
+            return BasetenProvider()
+
         raise ValueError(
-            f"Unsupported AI provider: {provider}"
+            f"Unsupported AI provider: '{raw}'. "
+            f"Supported values are: local, gemini, baseten. "
+            f"Set AI_PROVIDER in .env or environment."
         )
+
+    def reload_provider(
+        self, provider_name: str | None = None
+    ) -> AIProvider:
+        """
+        Recreate the provider from current configuration.
+
+        Useful when settings change at runtime (e.g., tests that
+        monkeypatch settings). Does not duplicate initialization
+        logic — delegates to _create_provider.
+        """
+        self.provider = self._create_provider(provider_name=provider_name)
+        return self.provider
 
     async def generate_response(
         self,
@@ -206,12 +230,13 @@ You are DevActive.
 
 DevActive is an independent reasoning system designed to
 combine knowledge, memory, tools, external information,
-and eventually its own reasoning model.
+and local reasoning.
 
-Gemini is currently only the active response-generation
-provider.
+Ollama is DevActive's primary local reasoning engine.
+Gemini and Baseten are available only as external assistance
+when explicitly configured.
 
-Do not describe Gemini as DevActive's permanent intelligence.
+Do not describe any external provider as DevActive's permanent intelligence.
 
 ============================================================
 CAPABILITY DECISION
@@ -374,4 +399,35 @@ Return ONLY the concise summary.
         return await self.provider.generate(prompt)
 
 
-ai_service = AIService()
+# ------------------------------------------------------------------
+# Singleton used by AgentExecutor, API routes, CLI, and summarizer.
+# Initialization is deferred-safe: if the configured provider requires
+# a missing API key (e.g., GEMINI_API_KEY) the import still succeeds
+# and tests can monkeypatch ai_service.provider. Runtime calls will
+# raise a clear error with setup instructions.
+# ------------------------------------------------------------------
+try:
+    ai_service = AIService()
+except Exception as _init_exc:  # pragma: no cover — only when env is misconfigured
+    class _FailedProvider:
+        def __init__(self, error: Exception):
+            self._error = error
+
+        async def generate(self, prompt: str) -> str:
+            raise RuntimeError(
+                f"AI provider initialization failed: {self._error}. "
+                f"Set AI_PROVIDER=local for Ollama (default) or configure "
+                f"the required API key. See backend/.env.example"
+            ) from self._error
+
+    # Create a minimal AIService shell with the failed provider so
+    # imports succeed and AgentExecutor can still be imported.
+    ai_service = AIService.__new__(AIService)  # type: ignore[attr-defined]
+    ai_service.provider = _FailedProvider(_init_exc)  # type: ignore[attr-defined]
+    # Preserve _create_provider/reload_provider for tests
+    ai_service._create_provider = AIService._create_provider.__get__(  # type: ignore[attr-defined]
+        ai_service, AIService
+    )
+    ai_service.reload_provider = AIService.reload_provider.__get__(  # type: ignore[attr-defined]
+        ai_service, AIService
+    )

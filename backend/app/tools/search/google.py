@@ -1,12 +1,7 @@
-import os
-
 import httpx
-from dotenv import load_dotenv
 
+from app.core.config import settings
 from app.tools.search.base import SearchProvider, SearchResult
-
-
-load_dotenv()
 
 
 class GoogleSearchProvider(SearchProvider):
@@ -22,13 +17,9 @@ class GoogleSearchProvider(SearchProvider):
 
     SERPER_ENDPOINT = "https://google.serper.dev/search"
 
-    def __init__(self):
-        self.api_key = os.getenv("SERPER_API_KEY")
-
-        if not self.api_key:
-            raise ValueError(
-                "SERPER_API_KEY is not configured."
-            )
+    def __init__(self, api_key: str | None = None):
+        # Prefer explicit arg, fall back to settings (which reads backend/.env)
+        self.api_key = api_key or settings.serper_api_key
 
     @property
     def name(self) -> str:
@@ -46,6 +37,12 @@ class GoogleSearchProvider(SearchProvider):
         WebSearchTool, which converts them into a standard
         ToolResult.
         """
+
+        if not self.api_key or not str(self.api_key).strip():
+            raise RuntimeError(
+                "SERPER_API_KEY is not configured. Set SERPER_API_KEY in backend/.env "
+                "and restart the backend. See backend/.env.example."
+            )
 
         if not query or not query.strip():
             return []

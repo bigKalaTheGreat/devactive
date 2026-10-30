@@ -128,9 +128,18 @@ class AgentExecutor:
         self,
         intent: Intent,
         message: str,
+        *,
+        user_id: int | None = None,
+        db=None,
     ) -> str | None:
         """
         Execute the appropriate DevActive capability.
+
+        Phase 1 — Knowledge integration:
+        If user_id and db (AsyncSession) are provided for PROJECT_FIX /
+        PROJECT_ANALYSIS, the executor will record an engineering experience
+        with evidence and lifecycle status. This is opt-in and never
+        disrupts existing call sites (tests pass without db).
         """
 
         print(
@@ -171,13 +180,13 @@ class AgentExecutor:
             return self._read_project_file(message)
 
         if intent == Intent.PROJECT_ANALYSIS:
-            return await self._analyze_project(message)
+            return await self._analyze_project(message, user_id=user_id, db=db)
 
         if intent == Intent.DEPENDENCY_AUDIT:
             return self._audit_dependencies(message)
 
         if intent == Intent.PROJECT_FIX:
-            return await self._fix_project(message)
+            return await self._fix_project(message, user_id=user_id, db=db)
 
         return None
     def _parse_semantic_intent(
@@ -553,6 +562,9 @@ USER QUESTION:
     async def _analyze_project(
         self,
         message: str,
+        *,
+        user_id: int | None = None,
+        db=None,
     ) -> str:
         """
         Analyze the project using:
@@ -576,6 +588,9 @@ USER QUESTION:
             - commit changes
             - push changes
             - create pull requests
+
+        Phase 1 — Engineering experience is recorded when db and user_id
+        are provided. The record is read-only and never auto-verified.
         """
 
         project_root = project_tool.root
@@ -1057,6 +1072,45 @@ USER QUESTION:
             "[ProjectIntelligence] Evidence-based analysis completed."
         )
 
+        # Phase 1 — record analysis experience (non-blocking)
+        if db is not None and user_id is not None:
+            try:
+                from app.knowledge.service import experience_service as _exp_svc
+
+                await _exp_svc.create(
+                    db,
+                    user_id=user_id,
+                    data={
+                        "project_name": str(project_tool.root.name),
+                        "project_root": str(project_tool.root),
+                        "task_type": "investigation",
+                        "title": f"Analysis: {message[:200]}",
+                        "description": message,
+                        "investigation_summary": investigation_context[:4000]
+                        if "investigation_context" in locals()
+                        else None,
+                        "proposed_solution": answer[:2000],
+                        "implementation_details": answer[:4000],
+                        "technologies": project_intelligence.get("technologies", {}).get(
+                            "languages", []
+                        )
+                        if isinstance(project_intelligence, dict)
+                        else None,
+                        "evidence": {
+                            "project_intelligence": project_intelligence,
+                            "planning_result": planning_result
+                            if "planning_result" in locals()
+                            else None,
+                            "investigation_count": len(investigation_results)
+                            if "investigation_results" in locals()
+                            else 0,
+                        },
+                    },
+                )
+                print("[Knowledge] Analysis experience recorded.")
+            except Exception as _k_exc:
+                print(f"[Knowledge] Failed to record analysis experience: {_k_exc}")
+
         return answer
         # =========================================================
     # DEPENDENCY AUDIT
@@ -1232,6 +1286,9 @@ USER QUESTION:
     async def _fix_project(
         self,
         message: str,
+        *,
+        user_id: int | None = None,
+        db=None,
     ) -> str:
         """
         Analyze and automatically fix the project.
@@ -1267,6 +1324,10 @@ USER QUESTION:
             create PR
                 ↓
             return PR URL
+
+        Phase 1 — When user_id and db are supplied, an engineering
+        experience is recorded with evidence and outcome (validated/failed).
+        Never auto-verified; requires evidence.
         """
 
         # -----------------------------------------------------
@@ -1719,6 +1780,37 @@ Return ONLY JSON.
                 ]
             )
 
+            # Phase 1 — record failed fix experience
+            if db is not None and user_id is not None:
+                try:
+                    from app.knowledge.service import experience_service as _exp_svc
+
+                    _exp = await _exp_svc.create(
+                        db,
+                        user_id=user_id,
+                        data={
+                            "project_name": str(project_tool.root.name),
+                            "project_root": str(project_tool.root),
+                            "task_type": "fix",
+                            "title": f"Fix: {message[:200]}",
+                            "description": message,
+                            "investigation_summary": validation_summary,
+                            "root_cause": validation_details[:2000],
+                            "proposed_solution": fix_plan.get("summary", "")[:2000],
+                            "files_affected": applied_files,
+                            "validation_results": validation_report,
+                            "evidence": {
+                                "validation_summary": validation_summary,
+                                "validation_details": validation_details,
+                                "rollback": rollback_success,
+                            },
+                        },
+                    )
+                    await _exp_svc.transition_status(db, _exp, "failed")
+                    print("[Knowledge] Fix experience recorded as failed.")
+                except Exception as _k_exc:
+                    print(f"[Knowledge] Failed to record fix experience (failed path): {_k_exc}")
+
             return "\n".join(
                 result_lines
             )
@@ -1838,6 +1930,39 @@ Return ONLY JSON.
                 publish_result,
             ]
         )
+
+        # Phase 1 — record successful fix experience (validated, not auto-verified)
+        if db is not None and user_id is not None:
+            try:
+                from app.knowledge.service import experience_service as _exp_svc
+
+                _exp = await _exp_svc.create(
+                    db,
+                    user_id=user_id,
+                    data={
+                        "project_name": str(project_tool.root.name),
+                        "project_root": str(project_tool.root),
+                        "task_type": "fix",
+                        "title": f"Fix: {message[:200]}",
+                        "description": message,
+                        "investigation_summary": validation_summary,
+                        "proposed_solution": summary[:2000],
+                        "implementation_details": f"Files: {applied_files}",
+                        "files_affected": applied_files,
+                        "commands_executed": ["git status", "validation"],
+                        "validation_results": validation_report,
+                        "evidence": {
+                            "validation_summary": validation_summary,
+                            "validation_details": validation_details,
+                            "diff_summary": diff_summary,
+                            "publish_result": publish_result,
+                        },
+                    },
+                )
+                await _exp_svc.transition_status(db, _exp, "validated")
+                print("[Knowledge] Fix experience recorded as validated.")
+            except Exception as _k_exc:
+                print(f"[Knowledge] Failed to record fix experience (success path): {_k_exc}")
 
         return "\n".join(
             result_lines

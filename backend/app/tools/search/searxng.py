@@ -1,12 +1,7 @@
-import os
-
 import httpx
-from dotenv import load_dotenv
 
+from app.core.config import settings
 from app.tools.search.base import SearchProvider, SearchResult
-
-
-load_dotenv()
 
 
 class SearXNGSearchProvider(SearchProvider):
@@ -19,11 +14,8 @@ class SearXNGSearchProvider(SearchProvider):
 
     DEFAULT_URL = "https://search.sapti.me"
 
-    def __init__(self):
-        self.base_url = os.getenv(
-            "SEARXNG_URL",
-            self.DEFAULT_URL,
-        ).rstrip("/")
+    def __init__(self, base_url: str | None = None):
+        self.base_url = (base_url or settings.searxng_url or self.DEFAULT_URL).rstrip("/")
 
     @property
     def name(self) -> str:

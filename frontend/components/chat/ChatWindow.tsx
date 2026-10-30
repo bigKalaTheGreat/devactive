@@ -1,173 +1,56 @@
 "use client";
 
-import { useEffect, useState } from "react";
-
 import MessageInput from "./MessageInput";
-import MessageList, { Message } from "./MessageList";
+import MessageList from "./MessageList";
+import { useConversation } from "../../lib/conversation/context";
 
-import {
-  getConversations,
-  createConversation,
-} from "../../lib/api/conversations";
+type Props = {
+  onMenuClick?: () => void;
+};
 
-import {
-  getMessages,
-  sendMessage,
-} from "../../lib/api/messages";
-
-import { getToken } from "../../lib/auth/storage";
-
-export default function ChatWindow() {
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [conversationId, setConversationId] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [sending, setSending] = useState(false);
-
-  useEffect(() => {
-    async function loadConversation() {
-      try {
-        const token = getToken();
-
-        if (!token) {
-          console.error("No access token found.");
-          return;
-        }
-
-        const conversations = await getConversations(token);
-
-        let conversation;
-
-        if (conversations.length > 0) {
-          conversation = conversations[0];
-        } else {
-          conversation = await createConversation(token);
-        }
-
-        setConversationId(conversation.id);
-
-        const existingMessages = await getMessages(
-          conversation.id,
-          token,
-        );
-
-        setMessages(
-          existingMessages.map((message) => ({
-            id: message.id,
-            role: message.role,
-            content: message.content,
-          })),
-        );
-      } catch (error) {
-        console.error(
-          "Failed to load conversation:",
-          error,
-        );
-      } finally {
-        setLoading(false);
-      }
-    }
-
-    loadConversation();
-  }, []);
-
-  async function handleSend(message: string) {
-    const token = getToken();
-
-    if (!token) {
-      console.error("No access token found.");
-      return;
-    }
-
-    if (!conversationId) {
-      console.error("No conversation selected.");
-      return;
-    }
-
-    const temporaryUserMessage: Message = {
-      id: Date.now(),
-      role: "user",
-      content: message,
-    };
-
-    setMessages((currentMessages) => [
-      ...currentMessages,
-      temporaryUserMessage,
-    ]);
-
-    setSending(true);
-
-    try {
-      const response = await sendMessage(
-        conversationId,
-        message,
-        token,
-      );
-
-      setMessages((currentMessages) => [
-        ...currentMessages.filter(
-          (msg) => msg.id !== temporaryUserMessage.id,
-        ),
-        {
-          id: response.user_message.id,
-          role: response.user_message.role,
-          content: response.user_message.content,
-        },
-        {
-          id: response.assistant_message.id,
-          role: response.assistant_message.role,
-          content: response.assistant_message.content,
-        },
-      ]);
-    } catch (error) {
-      console.error(
-        "Failed to send message:",
-        error,
-      );
-
-      setMessages((currentMessages) =>
-        currentMessages.filter(
-          (msg) => msg.id !== temporaryUserMessage.id,
-        ),
-      );
-    } finally {
-      setSending(false);
-    }
-  }
+export default function ChatWindow({ onMenuClick }: Props) {
+  const { messages, loading, sending, error, clearError, sendCurrentMessage, activeConversationId } = useConversation();
 
   if (loading) {
     return (
       <main className="flex min-w-0 flex-1 items-center justify-center bg-white">
-        <p className="text-sm text-gray-500">
-          Loading conversation...
-        </p>
+        <div className="flex flex-col items-center gap-3">
+          <div className="h-6 w-6 animate-spin rounded-full border-2 border-gray-200 border-t-black"></div>
+          <p className="text-sm text-gray-500">Loading conversation...</p>
+        </div>
       </main>
     );
   }
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-white">
-      <header className="flex h-16 shrink-0 items-center justify-between border-b border-gray-200 px-6">
-        <div>
-          <h1 className="text-lg font-semibold text-gray-900">
-            AI Assistant
-          </h1>
-
-          <p className="text-xs text-gray-500">
-            Your personal AI workspace
-          </p>
+      <header className="flex h-16 shrink-0 items-center justify-between border-b border-gray-200 px-4 sm:px-6">
+        <div className="flex items-center gap-3">
+          <button onClick={onMenuClick} className="rounded-lg p-2 text-gray-600 hover:bg-gray-100 md:hidden" aria-label="Open menu">
+            ☰
+          </button>
+          <div>
+            <h1 className="text-base font-semibold text-gray-900 sm:text-lg">AI Assistant</h1>
+            <p className="text-xs text-gray-500">Your personal AI workspace {activeConversationId ? `#${activeConversationId}` : ""}</p>
+          </div>
         </div>
-
-        <button
-          type="button"
-          className="rounded-lg p-2 text-gray-500 transition hover:bg-gray-100 hover:text-gray-900"
-        >
+        <button type="button" className="rounded-lg p-2 text-gray-500 transition hover:bg-gray-100 hover:text-gray-900">
           ⚙
         </button>
       </header>
 
-      <MessageList messages={messages} />
+      {error && (
+        <div className="mx-4 mt-4 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 sm:mx-6">
+          <span className="break-words">{error}</span>
+          <button onClick={clearError} className="ml-4 shrink-0 text-xs font-medium text-red-600 underline">
+            Dismiss
+          </button>
+        </div>
+      )}
 
-      <MessageInput onSend={handleSend} />
+      <MessageList messages={messages} sending={sending} />
+
+      <MessageInput onSend={sendCurrentMessage} disabled={sending} />
     </main>
   );
 }

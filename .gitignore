@@ -30,3 +30,14 @@ pnpm-debug.log*
 # OS
 .DS_Store
 Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+# Python virtual environments
+venv/
+.venv/
+
+# Rust/build artifacts
+*.rmeta
+target/
