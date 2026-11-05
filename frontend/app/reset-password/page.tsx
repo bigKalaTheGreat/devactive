@@ -1,0 +1,167 @@
+"use client";
+
+import Link from "next/link";
+import { FormEvent, useEffect, useState } from "react";
+
+import {
+  clearFragment,
+  readFragmentToken,
+  resetPassword,
+} from "../../lib/auth/auth";
+import { removeToken } from "../../lib/auth/storage";
+import {
+  AuthCard,
+  FormError,
+  PasswordInput,
+  SubmitButton,
+} from "../../components/auth/AuthCard";
+
+export default function ResetPasswordPage() {
+  const [tokenState, setTokenState] = useState<{
+    token: string | null;
+    ready: boolean;
+  }>({ token: null, ready: false });
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    // One-shot read of the external URL fragment on mount. The fragment
+    // is stripped immediately so the token leaves the visible
+    // URL/history (no render cascade beyond the mount sync).
+    const value = readFragmentToken();
+
+    clearFragment();
+
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setTokenState({ token: value, ready: true });
+  }, []);
+
+  const token = tokenState.token;
+  const tokenReady = tokenState.ready;
+  const missingToken =
+    tokenReady && !token && !success
+      ? "This page needs a reset link. Request a new one below."
+      : "";
+
+  async function handleSubmit(
+    event: FormEvent<HTMLFormElement>,
+  ) {
+    event.preventDefault();
+
+    if (loading || !token) {
+      return;
+    }
+
+    setError("");
+
+    if (newPassword.length < 8) {
+      setError("Password must be at least 8 characters.");
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      setError("Passwords do not match.");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      await resetPassword(token, newPassword);
+
+      // Any stored session belonged to the old password: drop it so the
+      // app cannot keep treating an invalidated JWT as authenticated.
+      try {
+        removeToken();
+      } catch {
+        // Storage may be unavailable; login will overwrite it anyway.
+      }
+
+      setSuccess(true);
+      setNewPassword("");
+      setConfirmPassword("");
+    } catch (error) {
+      setError(
+        error instanceof Error
+          ? error.message
+          : "Password reset failed",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <AuthCard
+      title="Choose a new password"
+      subtitle="Pick a new password for your account."
+    >
+      {!tokenReady && (
+        <p role="status" className="text-sm text-gray-500">
+          Loading reset link...
+        </p>
+      )}
+
+      {tokenReady && success && (
+        <div className="space-y-4">
+          <div
+            role="status"
+            className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700"
+          >
+            Your password has been reset. Please sign in again.
+          </div>
+
+          <Link
+            href="/login"
+            className="block w-full rounded-lg bg-black px-4 py-3 text-center text-sm font-medium text-white transition hover:bg-gray-800"
+          >
+            Sign in
+          </Link>
+        </div>
+      )}
+
+      {tokenReady && !success && (
+        <form onSubmit={handleSubmit} className="space-y-5">
+          <PasswordInput
+            id="new-password"
+            label="New password"
+            value={newPassword}
+            onChange={setNewPassword}
+            autoComplete="new-password"
+          />
+
+          <PasswordInput
+            id="confirm-password"
+            label="Confirm new password"
+            value={confirmPassword}
+            onChange={setConfirmPassword}
+            autoComplete="new-password"
+          />
+
+          <FormError message={error || missingToken} />
+
+          <SubmitButton
+            loading={loading}
+            loadingLabel="Resetting..."
+            disabled={!token}
+          >
+            Reset password
+          </SubmitButton>
+        </form>
+      )}
+
+      <p className="mt-6 text-center text-sm text-gray-500">
+        <Link
+          href="/forgot-password"
+          className="font-medium text-gray-900 underline"
+        >
+          Request a new reset link
+        </Link>
+      </p>
+    </AuthCard>
+  );
+}

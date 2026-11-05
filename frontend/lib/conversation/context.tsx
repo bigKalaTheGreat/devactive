@@ -2,7 +2,8 @@
 
 import React, { createContext, useContext, useEffect, useCallback, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { getToken } from "../auth/storage";
+import { ApiError } from "../api/client";
+import { getToken, removeToken } from "../auth/storage";
 import { getConversations, createConversation, Conversation } from "../api/conversations";
 import { getMessages, sendMessage, ApiMessage } from "../api/messages";
 
@@ -45,7 +46,31 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       return null;
     }
     return token;
-  }, [router]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleAuthFailure = useCallback((err: unknown) => {
+    // A password reset invalidates stored JWTs and unverified accounts
+    // are gated: stop treating the session as authenticated.
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      try {
+        removeToken();
+      } catch {}
+      router.push(err.status === 403 ? "/login?reason=unverified" : "/login?reason=expired");
+      return true;
+    }
+    const msg = err instanceof Error ? err.message : "";
+    if (msg.includes("401") || msg.includes("Unauthorized") || msg.includes("Invalid token") || msg.includes("403")) {
+      try {
+        removeToken();
+      } catch {}
+      router.push("/login?reason=expired");
+      return true;
+    }
+    return false;
+    // `router` from useRouter is stable; listing it churns callbacks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const loadMessagesForConversation = useCallback(async (conversationId: number, token: string) => {
     try {
@@ -54,11 +79,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to load messages";
       setError(msg);
-      if (msg.includes("401") || msg.includes("Unauthorized") || msg.includes("Invalid token")) {
-        router.push("/login");
-      }
+      handleAuthFailure(err);
     }
-  }, [router]);
+  }, [handleAuthFailure]);
 
   const refreshConversations = useCallback(async () => {
     const token = getAuthToken();
@@ -72,11 +95,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to load conversations";
       setError(msg);
-      if (msg.includes("401") || msg.includes("Unauthorized") || msg.includes("Invalid token")) {
-        router.push("/login");
-      }
+      handleAuthFailure(err);
     }
-  }, [getAuthToken, router]);
+  }, [getAuthToken, handleAuthFailure]);
 
   const selectConversation = useCallback(async (id: number) => {
     const token = getAuthToken();
@@ -235,15 +256,13 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Failed to initialize chat";
         setError(msg);
-        if (msg.includes("401") || msg.includes("Unauthorized") || msg.includes("Invalid token")) {
-          router.push("/login");
-        }
+        handleAuthFailure(err);
       } finally {
         setLoading(false);
       }
     }
     init();
-  }, [router]);
+  }, [router, handleAuthFailure]);
 
   const clearError = useCallback(() => setError(null), []);
 

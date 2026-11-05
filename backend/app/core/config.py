@@ -59,6 +59,25 @@ class Settings(BaseSettings):
     serper_api_key: str | None = None
     searxng_url: str = "https://search.sapti.me"
 
+    # ------------------------------------------------------------------
+    # Email — Transactional Email (Stage 1)
+    # ------------------------------------------------------------------
+    # Resend is the selected provider. A mock provider exists for
+    # automated tests and local development only and is refused in
+    # production. Credentials must be set in backend/.env; never commit
+    # secrets and never log API keys, passwords, or email tokens.
+    # Token lifetimes and rate limits are fixed by approved decisions.
+    email_provider: str = "mock"
+    resend_api_key: str | None = None
+    resend_from_email: str | None = None
+    resend_base_url: str = "https://api.resend.com"
+    resend_timeout_seconds: float = 10.0
+    frontend_base_url: str = "http://localhost:3000"
+    email_verification_token_expires_minutes: int = 30
+    password_reset_token_expires_minutes: int = 30
+    email_resend_cooldown_seconds: int = 60
+    email_max_attempts_per_hour: int = 5
+
     model_config = SettingsConfigDict(
         env_file=str(Path(__file__).resolve().parents[2] / ".env"),
         env_file_encoding="utf-8",

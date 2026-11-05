@@ -59,5 +59,31 @@ async def get_current_user(
             detail="User not found",
         )
 
+    token_version = payload.get("auth_version")
+
+    if token_version is None:
+        # Legacy JWT issued before auth_version claims: reject
+        # explicitly rather than silently treating it as valid.
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired. Please log in again.",
+        )
+
+    if token_version != (user.auth_version or 1):
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired. Please log in again.",
+        )
+
+    # New accounts must verify their email before accessing protected
+    # functionality. Existing accounts were backfilled as verified by
+    # migration; getattr keeps the interface compatible with User rows
+    # that predate the verification columns.
+    if not getattr(user, "email_verified", True):
+        raise HTTPException(
+            status_code=403,
+            detail="Email verification required.",
+        )
+
     # Convert the database User into NormalUser or VIPUser.
     return get_user_type(user)

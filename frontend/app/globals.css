@@ -25,3 +25,41 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+@layer base {
+  /* Shared editable-field contrast: app surfaces are light, so text
+     fields stay white with near-black text even in dark color scheme. */
+  input[type="text"],
+  input[type="email"],
+  input[type="password"],
+  input[type="search"],
+  textarea {
+    background-color: #ffffff;
+    color: #111827;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: #6b7280;
+    opacity: 1;
+  }
+
+  input:disabled,
+  textarea:disabled {
+    background-color: #f3f4f6;
+    color: #6b7280;
+    cursor: not-allowed;
+  }
+
+  input::selection,
+  textarea::selection {
+    background-color: #d1d5db;
+    color: #111827;
+  }
+
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #111827;
+    outline-offset: 0;
+  }
+}

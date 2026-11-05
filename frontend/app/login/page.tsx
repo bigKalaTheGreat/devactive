@@ -1,10 +1,36 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import Link from "next/link";
+import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { login } from "../../lib/auth/auth";
-import { saveToken } from "../../lib/auth/storage";
+import { getMe, login } from "../../lib/auth/auth";
+import { ApiError } from "../../lib/api/client";
+import { removeToken, saveToken } from "../../lib/auth/storage";
+import {
+  AuthCard,
+  FormError,
+  PasswordInput,
+  SubmitButton,
+  inputClassName,
+  labelClassName,
+} from "../../components/auth/AuthCard";
+
+function readReason(): string {
+  try {
+    const value = new URLSearchParams(window.location.search).get(
+      "reason",
+    );
+
+    if (value === "unverified" || value === "expired") {
+      return value;
+    }
+  } catch {
+    // Search params unavailable; continue without the notice.
+  }
+
+  return "";
+}
 
 export default function LoginPage() {
   const router = useRouter();
@@ -12,13 +38,24 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
 
+  const [reason, setReason] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    // One-shot read of the external URL on mount (no render cascade).
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setReason(readReason());
+  }, []);
 
   async function handleSubmit(
     event: FormEvent<HTMLFormElement>,
   ) {
     event.preventDefault();
+
+    if (loading) {
+      return;
+    }
 
     setError("");
     setLoading(true);
@@ -28,8 +65,34 @@ export default function LoginPage() {
 
       saveToken(response.access_token);
 
+      // Do not treat an unverified account as fully authenticated:
+      // verified access is confirmed before entering the workspace.
+      try {
+        await getMe(response.access_token);
+      } catch (probeError) {
+        if (
+          probeError instanceof ApiError &&
+          probeError.status === 403
+        ) {
+          removeToken();
+          router.push(
+            `/verify?email=${encodeURIComponent(email.trim())}`,
+          );
+          return;
+        }
+
+        throw probeError;
+      }
+
       router.push("/");
     } catch (error) {
+      if (
+        error instanceof ApiError &&
+        (error.status === 401 || error.status === 403)
+      ) {
+        removeToken();
+      }
+
       setError(
         error instanceof Error
           ? error.message
@@ -41,79 +104,86 @@ export default function LoginPage() {
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-gray-50 px-6">
-      <div className="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-8 shadow-sm">
-        <div className="mb-8">
-          <h1 className="text-2xl font-semibold text-gray-900">
-            Welcome back
-          </h1>
+    <AuthCard
+      title="Welcome back"
+      subtitle="Sign in to Devactive"
+    >
+      {reason === "unverified" && (
+        <div
+          role="status"
+          className="mb-5 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800"
+        >
+          Your email is not verified yet. Verify it to access your
+          workspace, or{" "}
+          <Link href="/verify" className="font-medium underline">
+            request a new link
+          </Link>
+          .
+        </div>
+      )}
 
-          <p className="mt-2 text-sm text-gray-500">
-            Sign in to your AI workspace.
-          </p>
+      {reason === "expired" && (
+        <div
+          role="status"
+          className="mb-5 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800"
+        >
+          Your session expired. Please sign in again.
+        </div>
+      )}
+
+      <form onSubmit={handleSubmit} className="space-y-5">
+        <div>
+          <label htmlFor="email" className={labelClassName}>
+            Email
+          </label>
+
+          <input
+            id="email"
+            type="email"
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            required
+            autoComplete="email"
+            className={inputClassName}
+            placeholder="you@example.com"
+          />
         </div>
 
-        <form
-          onSubmit={handleSubmit}
-          className="space-y-5"
-        >
-          <div>
-            <label
-              htmlFor="email"
-              className="mb-2 block text-sm font-medium text-gray-700"
-            >
-              Email
-            </label>
+        <PasswordInput
+          id="password"
+          label="Password"
+          value={password}
+          onChange={setPassword}
+          autoComplete="current-password"
+        />
 
-            <input
-              id="email"
-              type="email"
-              value={email}
-              onChange={(event) =>
-                setEmail(event.target.value)
-              }
-              required
-              className="w-full rounded-lg border border-gray-300 px-3 py-2.5 text-sm outline-none focus:border-black"
-              placeholder="you@example.com"
-            />
-          </div>
+        <FormError message={error} />
 
-          <div>
-            <label
-              htmlFor="password"
-              className="mb-2 block text-sm font-medium text-gray-700"
-            >
-              Password
-            </label>
+        <SubmitButton loading={loading} loadingLabel="Signing in...">
+          Sign in
+        </SubmitButton>
+      </form>
 
-            <input
-              id="password"
-              type="password"
-              value={password}
-              onChange={(event) =>
-                setPassword(event.target.value)
-              }
-              required
-              className="w-full rounded-lg border border-gray-300 px-3 py-2.5 text-sm outline-none focus:border-black"
-              placeholder="••••••••"
-            />
-          </div>
-
-          {error && (
-            <div className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
-              {error}
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full rounded-lg bg-black px-4 py-3 text-sm font-medium text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+      <div className="mt-6 space-y-2 text-center text-sm text-gray-500">
+        <p>
+          <Link
+            href="/forgot-password"
+            className="font-medium text-gray-900 underline"
           >
-            {loading ? "Signing in..." : "Sign in"}
-          </button>
-        </form>
+            Forgot your password?
+          </Link>
+        </p>
+
+        <p>
+          New here?{" "}
+          <Link
+            href="/register"
+            className="font-medium text-gray-900 underline"
+          >
+            Create an account
+          </Link>
+        </p>
       </div>
-    </main>
+    </AuthCard>
   );
 }

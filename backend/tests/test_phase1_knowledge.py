@@ -12,6 +12,7 @@ Covers:
 
 import asyncio
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -34,7 +35,7 @@ from app.database.models import User
 async def create_test_user(db: AsyncSession) -> User:
     email = f"phase1_{uuid.uuid4().hex[:8]}@test.com"
     username = f"phase1_{uuid.uuid4().hex[:6]}"
-    user = User(email=email, username=username, password_hash=hash_password("TestPass123!"))
+    user = User(email=email, username=username, password_hash=hash_password("TestPass123!"), email_verified=True, email_verified_at=datetime.now(timezone.utc))
     db.add(user)
     await db.commit()
     await db.refresh(user)

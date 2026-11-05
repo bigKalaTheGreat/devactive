@@ -1,0 +1,140 @@
+"use client";
+
+import { ReactNode, useState } from "react";
+
+export function AuthCard({
+  title,
+  subtitle,
+  children,
+}: {
+  title: string;
+  subtitle: string;
+  children: ReactNode;
+}) {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-gray-50 px-6">
+      <div className="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-8 shadow-sm">
+        <div className="mb-8">
+          <h1 className="text-2xl font-semibold text-gray-900">
+            {title}
+          </h1>
+
+          <p className="mt-2 text-sm text-gray-500">
+            {subtitle}
+          </p>
+        </div>
+
+        {children}
+      </div>
+    </main>
+  );
+}
+
+export function FormError({ message }: { message: string }) {
+  if (!message) {
+    return null;
+  }
+
+  return (
+    <div
+      role="alert"
+      className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600"
+    >
+      {message}
+    </div>
+  );
+}
+
+export function FormNotice({ message }: { message: string }) {
+  if (!message) {
+    return null;
+  }
+
+  return (
+    <div
+      role="status"
+      className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700"
+    >
+      {message}
+    </div>
+  );
+}
+
+export function SubmitButton({
+  loading,
+  loadingLabel,
+  children,
+  disabled = false,
+}: {
+  loading: boolean;
+  loadingLabel: string;
+  children: ReactNode;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="submit"
+      disabled={loading || disabled}
+      className="w-full rounded-lg bg-black px-4 py-3 text-sm font-medium text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+    >
+      {loading ? loadingLabel : children}
+    </button>
+  );
+}
+
+export const inputClassName =
+  "w-full rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900 outline-none placeholder:text-gray-500 focus:border-black focus:ring-2 focus:ring-gray-200 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-500 selection:bg-gray-300 selection:text-gray-900";
+
+export const labelClassName =
+  "mb-2 block text-sm font-medium text-gray-700";
+
+export function PasswordInput({
+  id,
+  label,
+  value,
+  onChange,
+  placeholder = "••••••••",
+  autoComplete,
+  required = true,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  autoComplete?: string;
+  required?: boolean;
+}) {
+  const [visible, setVisible] = useState(false);
+
+  return (
+    <div>
+      <label htmlFor={id} className={labelClassName}>
+        {label}
+      </label>
+
+      <div className="relative">
+        <input
+          id={id}
+          type={visible ? "text" : "password"}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          required={required}
+          autoComplete={autoComplete}
+          className={`${inputClassName} pr-16`}
+          placeholder={placeholder}
+        />
+
+        <button
+          type="button"
+          onClick={() => setVisible((current) => !current)}
+          aria-label={visible ? "Hide password" : "Show password"}
+          aria-pressed={visible}
+          className="absolute right-2 top-1/2 -translate-y-1/2 rounded px-2 py-1 text-xs font-medium text-gray-500 hover:text-gray-900"
+        >
+          {visible ? "Hide" : "Show"}
+        </button>
+      </div>
+    </div>
+  );
+}

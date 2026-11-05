@@ -42,7 +42,7 @@ export default function MessageInput({ onSend, disabled }: MessageInputProps) {
 
   return (
     <div className="border-t border-gray-200 bg-white p-3 sm:p-4">
-      <form onSubmit={handleSubmit} className="mx-auto flex max-w-4xl items-end gap-2 sm:gap-3 rounded-xl border border-gray-300 bg-white px-3 py-2.5 shadow-sm sm:px-4 sm:py-3">
+      <form onSubmit={handleSubmit} className="mx-auto flex max-w-4xl items-end gap-2 sm:gap-3 rounded-xl border border-gray-300 bg-white px-3 py-2.5 shadow-sm sm:px-4 sm:py-3 focus-within:border-gray-500 focus-within:ring-2 focus-within:ring-gray-200">
         <textarea
           ref={textareaRef}
           value={message}
@@ -51,7 +51,7 @@ export default function MessageInput({ onSend, disabled }: MessageInputProps) {
           placeholder={disabled ? "Generating response..." : "Ask anything... (Shift+Enter for new line)"}
           rows={1}
           disabled={disabled}
-          className="max-h-40 min-h-[24px] flex-1 resize-none bg-transparent text-sm text-gray-900 outline-none placeholder:text-gray-400 disabled:opacity-50"
+          className="max-h-40 min-h-[24px] flex-1 resize-none bg-transparent text-sm text-gray-900 outline-none placeholder:text-gray-500 selection:bg-gray-300 selection:text-gray-900 disabled:bg-gray-100 disabled:opacity-70"
           style={{ overflowY: "auto" }}
         />
         <button
