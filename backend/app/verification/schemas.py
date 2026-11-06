@@ -63,6 +63,8 @@ class CriterionCreate(BaseModel):
     source_ref: str | None = Field(default=None, max_length=512)
     authority: str = Field(default="supporting", max_length=20)
     is_mandatory: bool = True
+    requirement_class: str | None = Field(default=None, max_length=50)
+    weight: float | None = Field(default=None, ge=0)
     status: str = Field(default="proposed", max_length=20)
     checks: list[CheckCreate] = Field(default_factory=list)
 
@@ -128,6 +130,8 @@ class CriterionUpsert(BaseModel):
     source_ref: str | None = Field(default=None, max_length=512)
     authority: str | None = Field(default=None, max_length=20)
     is_mandatory: bool | None = None
+    requirement_class: str | None = Field(default=None, max_length=50)
+    weight: float | None = Field(default=None, ge=0)
     status: str | None = Field(default=None, max_length=20)
     checks: list[CheckUpsert] = Field(default_factory=list)
 
@@ -197,6 +201,8 @@ class CriterionResponse(BaseModel):
     source_ref: str | None
     authority: str
     is_mandatory: bool
+    requirement_class: str | None = None
+    weight: float | None = None
     status: str
     approved_by_user_id: int | None = None
     approved_by_username: str | None = None
@@ -305,6 +311,67 @@ class ChecklistSnapshotResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+# -------------------------------------------------------------------
+# Evaluations (Stage 3C/3D)
+# -------------------------------------------------------------------
+
+
+class EvaluationCreate(BaseModel):
+    """Request an evaluation of a run under a registered policy.
+
+    ``policy_version`` is optional; when omitted the documented
+    default registered policy is used. Only registered immutable
+    policy versions are accepted — thresholds, weights, and rules
+    are never client-editable.
+    """
+
+    policy_version: str | None = Field(default=None, max_length=50)
+
+
+class CriterionEvaluationResponse(BaseModel):
+    id: int
+    evaluation_id: int
+    task_id: int
+    criterion_id: int
+    snapshot_definition: dict
+    requirement_class_used: str
+    outcome: str
+    mandatory: bool
+    weight_used: float | None
+    independent_review: bool
+    supporting_check_ids: list[int] | None
+    contradictory_check_ids: list[int] | None
+    evidence_refs: list[dict] | None
+    reason: str | None
+
+    model_config = {"from_attributes": True}
+
+
+class EvaluationResponse(BaseModel):
+    id: int
+    task_id: int
+    run_id: int
+    snapshot_id: int
+    policy_version: str
+    policy_snapshot: dict
+    decision: str | None
+    decision_reason: str | None
+    score: float | None
+    coverage: float | None
+    coverage_counts: dict | None
+    excluded_criteria: list[dict] | None
+    mandatory_summary: dict | None
+    evaluated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class EvaluationDetailResponse(EvaluationResponse):
+    criterion_evaluations: list[CriterionEvaluationResponse] = (
+        Field(default_factory=list)
+    )
 
 
 class RunDetailResponse(RunResponse):

@@ -23,12 +23,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.verification.models import (
     AcceptanceCriterion,
     CheckResult,
+    CriterionEvaluation,
+    Evaluation,
     RunChecklistSnapshot,
     VerificationCheck,
     VerificationRun,
     VerificationTask,
 )
-from app.verification.policy import VERIFICATION_POLICY_VERSION
+from app.verification.policy import (
+    EVALUATION_POLICY_VERSION,
+    VERIFICATION_POLICY_VERSION,
+    validate_requirement_class,
+)
 from app.verification.runner import VALID_STATUSES as VALID_RESULT_STATUSES
 
 
@@ -433,6 +439,8 @@ class VerificationService:
                     "source_ref": criterion.source_ref,
                     "authority": criterion.authority,
                     "is_mandatory": criterion.is_mandatory,
+                    "requirement_class": criterion.requirement_class,
+                    "weight": criterion.weight,
                     "status": criterion.status,
                     "approved_by_user_id": (
                         criterion.approved_by_user_id
@@ -538,6 +546,13 @@ class VerificationService:
                 "Agent-proposed criteria cannot be approved. "
                 "Re-source them to an authoritative source first."
             )
+        if criterion.requirement_class is None:
+            raise ValueError(
+                "Approval requires a requirement_class. Assign one "
+                "of the policy taxonomy values while the criterion "
+                "is proposed, then approve."
+            )
+        validate_requirement_class(criterion.requirement_class)
         if not basis or not basis.strip():
             raise ValueError(
                 "Approval requires a basis or rationale."
@@ -626,6 +641,111 @@ class VerificationService:
         await db.refresh(new_criterion)
         return new_criterion
 
+    async def evaluate_run(
+        self,
+        db: AsyncSession,
+        *,
+        task: VerificationTask,
+        run_id: int,
+        policy_version: str = EVALUATION_POLICY_VERSION,
+    ) -> dict[str, Any]:
+        """Evaluate one run's eligible criteria (Stage 3C).
+
+        Thin wrapper over
+        :func:`app.verification.evaluation.evaluate_run`: persists
+        one Evaluation row (decision, score, coverage) plus one
+        CriterionEvaluation row per eligible snapshot criterion in a
+        single transaction. Any integrity violation rolls back and
+        persists nothing.
+        """
+        from app.verification.evaluation import (
+            evaluate_run as _evaluate_run,
+        )
+
+        return await _evaluate_run(
+            db,
+            task=task,
+            run_id=run_id,
+            policy_version=policy_version,
+        )
+
+    # ----------------------------------------------------------
+    # Evaluations (Stage 3C/3D) — scoped reads; creation flows
+    # through evaluate_run above and stays atomic there.
+    # ----------------------------------------------------------
+
+    async def list_evaluations(
+        self,
+        db: AsyncSession,
+        *,
+        task_id: int,
+        run_id: int,
+    ) -> list[Evaluation]:
+        """Evaluations of one owner-scoped run, newest last."""
+        result = await db.execute(
+            select(Evaluation)
+            .where(
+                Evaluation.task_id == task_id,
+                Evaluation.run_id == run_id,
+            )
+            .order_by(Evaluation.id.asc())
+        )
+        return list(result.scalars().all())
+
+    async def get_evaluation(
+        self,
+        db: AsyncSession,
+        *,
+        task_id: int,
+        run_id: int,
+        evaluation_id: int,
+    ) -> Evaluation | None:
+        """One evaluation, only when it belongs to the scoped run."""
+        result = await db.execute(
+            select(Evaluation).where(
+                Evaluation.id == evaluation_id,
+                Evaluation.task_id == task_id,
+                Evaluation.run_id == run_id,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_evaluation_by_run_policy(
+        self,
+        db: AsyncSession,
+        *,
+        task_id: int,
+        run_id: int,
+        policy_version: str,
+    ) -> Evaluation | None:
+        """Existing evaluation for a (run, policy) pair, if any."""
+        result = await db.execute(
+            select(Evaluation).where(
+                Evaluation.task_id == task_id,
+                Evaluation.run_id == run_id,
+                Evaluation.policy_version == policy_version,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_criterion_evaluations(
+        self,
+        db: AsyncSession,
+        *,
+        task_id: int,
+        evaluation_id: int,
+    ) -> list[CriterionEvaluation]:
+        """Criterion rows of one owner-scoped evaluation."""
+        result = await db.execute(
+            select(CriterionEvaluation)
+            .where(
+                CriterionEvaluation.task_id == task_id,
+                CriterionEvaluation.evaluation_id == evaluation_id,
+            )
+            .order_by(CriterionEvaluation.id.asc())
+        )
+        return list(result.scalars().all())
+
     # ----------------------------------------------------------
     # Internals
     # ----------------------------------------------------------
@@ -654,6 +774,12 @@ class VerificationService:
                 "'approved'. Approve them explicitly with a "
                 "non-agent source first."
             )
+        requirement_class = item.get("requirement_class")
+        if requirement_class is not None:
+            validate_requirement_class(requirement_class)
+        criterion_weight = item.get("weight")
+        if criterion_weight is not None and criterion_weight < 0:
+            raise ValueError("Criterion weight must be >= 0.")
         criterion = AcceptanceCriterion(
             task_id=task_id,
             description=item["description"],
@@ -661,6 +787,8 @@ class VerificationService:
             source_ref=item.get("source_ref"),
             authority=authority,
             is_mandatory=item.get("is_mandatory", True),
+            requirement_class=requirement_class,
+            weight=criterion_weight,
             status=status,
         )
         db.add(criterion)
@@ -721,6 +849,16 @@ class VerificationService:
             criterion.source_ref = item["source_ref"]
         if "is_mandatory" in item:
             criterion.is_mandatory = item["is_mandatory"]
+        if "requirement_class" in item:
+            new_class = item["requirement_class"]
+            if new_class is not None:
+                validate_requirement_class(new_class)
+            criterion.requirement_class = new_class
+        if "weight" in item:
+            new_weight = item["weight"]
+            if new_weight is not None and new_weight < 0:
+                raise ValueError("Criterion weight must be >= 0.")
+            criterion.weight = new_weight
         criterion.status = new_status
 
         for check_item in item.get("checks") or []:

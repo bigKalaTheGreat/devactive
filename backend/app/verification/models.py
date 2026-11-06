@@ -119,6 +119,21 @@ class AcceptanceCriterion(Base):
         Boolean, nullable=False, default=True
     )
 
+    # Requirement classification (Stage 3B). One of the policy-owned
+    # REQUIREMENT_TAXONOMY values; NULL means unclassified. Set while
+    # the criterion is proposed, immutable after approval, and
+    # mandatory before approval. Legacy approved rows keep NULL and
+    # are excluded from authoritative evaluation — never backfilled.
+    requirement_class: Mapped[str | None] = mapped_column(
+        String(50), nullable=True
+    )
+
+    # Criterion-level weight for future scoring (Stage 3C). NULL means
+    # the evaluation-policy default; zero is allowed; negative values
+    # are rejected. Frozen after approval. Independent of check-level
+    # weights, which never influence criterion standing.
+    weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+
     # proposed | approved | superseded. approved and superseded rows
     # are immutable; superseded rows are additionally excluded from
     # future runs in favor of their replacement.
@@ -261,6 +276,8 @@ __all__ = [
     "VerificationRun",
     "CheckResult",
     "RunChecklistSnapshot",
+    "Evaluation",
+    "CriterionEvaluation",
 ]
 
 
@@ -413,3 +430,194 @@ class RunChecklistSnapshot(Base):
         default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
+
+
+class Evaluation(Base):
+    """One evaluation of a verification run (Stages 3B/3C).
+
+    Evaluates each eligible snapshot criterion against that run's
+    CheckResults using an immutable, versioned evaluation policy,
+    then aggregates an overall decision, weighted score, and
+    coverage. Rows are immutable history — one evaluation per (run,
+    policy version); reruns and policy changes create new rows,
+    never rewrites.
+    """
+
+    __tablename__ = "evaluations"
+    __table_args__ = (
+        Index("ix_evaluations_task_id", "task_id"),
+        Index("ix_evaluations_run_id", "run_id"),
+        Index(
+            "uq_evaluations_run_policy",
+            "run_id",
+            "policy_version",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_tasks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    snapshot_id: Mapped[int] = mapped_column(
+        ForeignKey("run_checklist_snapshots.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Evaluation policy version (e.g. "eval-1"), distinct from the
+    # Stage 2.5B runner snapshot context version.
+    policy_version: Mapped[str] = mapped_column(
+        String(50), nullable=False
+    )
+
+    # Full immutable copy of the evaluation policy used, so history
+    # stays reproducible after the registry evolves.
+    policy_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+    # Overall decision (Stage 3C): one of VERIFIED,
+    # PARTIALLY VERIFIED, UNVERIFIED, FAILED. Decided by the
+    # versioned policy's mandatory gates, coverage, and threshold —
+    # never by the implementation agent or by request input.
+    decision: Mapped[str | None] = mapped_column(
+        String(30), nullable=True
+    )
+
+    # Machine-readable reason for the overall decision (Stage 3C),
+    # e.g. threshold_satisfied, below_threshold, incomplete_coverage,
+    # no_eligible_criteria, score_unavailable_zero_total_weight,
+    # mandatory_criterion_failed, mandatory_criterion_unresolved.
+    decision_reason: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+
+    # Weighted score (Stage 3C): sum(weight * outcome_score) /
+    # sum(weight) over decided eligible criteria (pass=1, fail=0).
+    # NULL when there are no decided criteria or the decided weight
+    # total is zero. Never computed from unresolved or excluded rows.
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    # Coverage (Stage 3C): decided eligible criteria / total
+    # eligible criteria. NULL when nothing is eligible. Excluded
+    # rows never enter the denominator.
+    coverage: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+
+    # Coverage counters (Stage 3C): total_eligible, decided, passed,
+    # failed, blocked, needs_human_review, incomplete, excluded.
+    coverage_counts: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    # Snapshot criteria excluded from authoritative evaluation, as a
+    # list of {"criterion_id": int, "reason": str}. Excluded criteria
+    # are never scored or passed.
+    excluded_criteria: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    # Per-outcome counts over mandatory snapshot criteria, for Stage
+    # 3C mandatory-gate aggregation. Read from the snapshot, never
+    # from live rows.
+    mandatory_summary: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    evaluated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class CriterionEvaluation(Base):
+    """The outcome of one snapshot criterion within one evaluation.
+
+    ``criterion_id`` is a plain integer pointing at the snapshot
+    definition, deliberately not a foreign key to the mutable live
+    criterion: history must stay interpretable even after the live
+    checklist changes. ``snapshot_definition`` carries the exact
+    frozen criterion dict used.
+    """
+
+    __tablename__ = "criterion_evaluations"
+    __table_args__ = (
+        Index(
+            "ix_criterion_evaluations_evaluation_id",
+            "evaluation_id",
+        ),
+        Index("ix_criterion_evaluations_task_id", "task_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    evaluation_id: Mapped[int] = mapped_column(
+        ForeignKey("evaluations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_tasks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Snapshot criterion id — plain integer, not a live-row FK.
+    criterion_id: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    snapshot_definition: Mapped[dict] = mapped_column(
+        JSONB, nullable=False
+    )
+
+    requirement_class_used: Mapped[str] = mapped_column(
+        String(50), nullable=False
+    )
+
+    # pass | fail | blocked | needs_human_review | incomplete.
+    # Criterion-level only; distinct from overall decisions.
+    outcome: Mapped[str] = mapped_column(String(30), nullable=False)
+
+    mandatory: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+
+    # Criterion weight at evaluation time, preserved for Stage 3C
+    # fidelity. Never used to calculate scores in Stage 3B.
+    weight_used: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+
+    # True when the approving actor differs from the task owner.
+    # Self-approval is recorded accurately, never upgraded to
+    # independent review.
+    independent_review: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+
+    supporting_check_ids: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    contradictory_check_ids: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    # CheckResult references backing the outcome, as a list of
+    # {"result_id": int, "check_id": int, "method": str,
+    #  "status": str}.
+    evidence_refs: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)

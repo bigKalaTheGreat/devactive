@@ -5,16 +5,28 @@ response shaping. All business rules live in
 ``app.verification.service``.
 """
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.connection import get_database
 from app.security.dependencies import get_current_user
 from app.users.types import BaseUser
+from app.verification.evaluation import (
+    DuplicateEvaluationError,
+    EvidenceIntegrityError,
+    MissingSnapshotError,
+    UnknownPolicyError,
+)
+from app.verification.policy import EVALUATION_POLICY_VERSION
 from app.verification.schemas import (
     ApproveCriterionRequest,
     ChecklistUpsert,
     CriterionResponse,
+    EvaluationCreate,
+    EvaluationDetailResponse,
+    EvaluationResponse,
     RunCreate,
     RunDetailResponse,
     RunResponse,
@@ -35,6 +47,8 @@ from app.verification.service import (
 )
 
 router = APIRouter(prefix="/verification", tags=["Verification"])
+
+logger = logging.getLogger(__name__)
 
 
 def _require_owner(task, current_user: BaseUser):
@@ -310,6 +324,161 @@ async def get_run(
     return await _run_detail(db, task.id, run.id)
 
 
+@router.post(
+    "/tasks/{task_id}/runs/{run_id}/evaluations",
+    response_model=EvaluationDetailResponse,
+    status_code=201,
+)
+async def create_evaluation(
+    task_id: int,
+    run_id: int,
+    payload: EvaluationCreate,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Evaluate a run against its immutable checklist snapshot.
+
+    Deterministic and LLM-free: uses only the run, its snapshot,
+    that run's check results, and the selected registered policy.
+    One evaluation per (run, policy version); reruns create new
+    rows under a new policy, never rewrites.
+    """
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+    run = await verification_service.get_run(db, task.id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    policy_version = (
+        payload.policy_version or EVALUATION_POLICY_VERSION
+    )
+    # Capture plain ids before evaluation: a rolled-back session
+    # expires ORM state, so handlers below must not touch ORM
+    # attributes after a failure.
+    owner_task_id: int = task.id
+    target_run_id: int = run.id
+    try:
+        report = await verification_service.evaluate_run(
+            db,
+            task=task,
+            run_id=target_run_id,
+            policy_version=policy_version,
+        )
+    except MissingSnapshotError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except UnknownPolicyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except DuplicateEvaluationError as exc:
+        existing = (
+            await verification_service.get_evaluation_by_run_policy(
+                db,
+                task_id=owner_task_id,
+                run_id=target_run_id,
+                policy_version=policy_version,
+            )
+        )
+        detail: str | dict = str(exc)
+        if existing is not None:
+            detail = {
+                "message": (
+                    "An evaluation already exists for this run "
+                    "and policy version."
+                ),
+                "evaluation_id": existing.id,
+            }
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except EvidenceIntegrityError as exc:
+        logger.exception(
+            "Evidence integrity violation evaluating run %s: %s",
+            target_run_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Evaluation failed due to inconsistent verification "
+                "data. No evaluation was recorded."
+            ),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _evaluation_detail(
+        db, task.id, run.id, report["evaluation"].id
+    )
+
+
+@router.get(
+    "/tasks/{task_id}/runs/{run_id}/evaluations",
+    response_model=list[EvaluationResponse],
+)
+async def list_evaluations(
+    task_id: int,
+    run_id: int,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+    run = await verification_service.get_run(db, task.id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return await verification_service.list_evaluations(
+        db, task_id=task.id, run_id=run.id
+    )
+
+
+@router.get(
+    "/tasks/{task_id}/runs/{run_id}/evaluations/{evaluation_id}",
+    response_model=EvaluationDetailResponse,
+)
+async def get_evaluation(
+    task_id: int,
+    run_id: int,
+    evaluation_id: int,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+    return await _evaluation_detail(
+        db, task.id, run_id, evaluation_id
+    )
+
+
+async def _evaluation_detail(
+    db: AsyncSession,
+    task_id: int,
+    run_id: int,
+    evaluation_id: int,
+):
+    evaluation = await verification_service.get_evaluation(
+        db, task_id=task_id, run_id=run_id, evaluation_id=evaluation_id
+    )
+    if evaluation is None:
+        raise HTTPException(
+            status_code=404, detail="Evaluation not found"
+        )
+    rows = await verification_service.get_criterion_evaluations(
+        db, task_id=task_id, evaluation_id=evaluation.id
+    )
+    return {
+        "id": evaluation.id,
+        "task_id": evaluation.task_id,
+        "run_id": evaluation.run_id,
+        "snapshot_id": evaluation.snapshot_id,
+        "policy_version": evaluation.policy_version,
+        "policy_snapshot": evaluation.policy_snapshot,
+        "decision": evaluation.decision,
+        "decision_reason": evaluation.decision_reason,
+        "score": evaluation.score,
+        "coverage": evaluation.coverage,
+        "coverage_counts": evaluation.coverage_counts,
+        "excluded_criteria": evaluation.excluded_criteria,
+        "mandatory_summary": evaluation.mandatory_summary,
+        "evaluated_at": evaluation.evaluated_at,
+        "criterion_evaluations": rows,
+    }
+
+
 def _run_summary(run, results) -> dict:
     counts = {
         "total_checks": len(results),
@@ -426,6 +595,8 @@ def _criterion_detail(task, criterion, checks_by_criterion) -> dict:
         "source_ref": criterion.source_ref,
         "authority": criterion.authority,
         "is_mandatory": criterion.is_mandatory,
+        "requirement_class": criterion.requirement_class,
+        "weight": criterion.weight,
         "status": criterion.status,
         "approved_by_user_id": criterion.approved_by_user_id,
         "approved_by_username": criterion.approved_by_username,

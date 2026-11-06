@@ -362,6 +362,22 @@ async def test_frozen_criterion_rejects_writes():
                 "id"
             ]
 
+            # Classify the criterion while proposed (approval
+            # requires a policy-taxonomy requirement_class).
+            classified = await client.post(
+                f"/verification/tasks/{task_id}/checklist",
+                json={
+                    "criteria": [
+                        {
+                            "id": criterion_id,
+                            "requirement_class": "behavior",
+                        }
+                    ]
+                },
+                headers=auth_headers(token),
+            )
+            assert classified.status_code == 200, classified.text
+
             # Freeze the criterion through the explicit approval
             # endpoint (ordinary upsert can no longer set approved).
             frozen = await client.post(

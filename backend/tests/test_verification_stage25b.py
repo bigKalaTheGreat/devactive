@@ -131,6 +131,9 @@ def criterion_payload(**overrides):
         "description": "Entry point exists",
         "source_type": "user_requirement",
         "authority": "authoritative",
+        # Classified while proposed: approval requires a
+        # policy-taxonomy requirement_class (Stage 3B).
+        "requirement_class": "existence",
         "checks": [
             {
                 "description": "entry present",

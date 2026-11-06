@@ -49,9 +49,9 @@ described as working.
   not automatically prove that its parent acceptance criterion is
   satisfied — test evidence must be relevant to the criterion and
   sufficiently trustworthy to support the conclusion.
-  **[Implemented]** as validation rules; enforcement in scoring is
-  **[Required]** (Stage 3 must not accept agent-generated tests as
-  authoritative evidence).
+  **[Implemented]** as validation rules; agent-sourced rows are
+  excluded from authoritative evaluation and scoring (Stages 3B/3C)
+  and can never establish ground truth alone.
 - Conflicting requirement sources must not be silently resolved by
   the implementation agent. If an explicit user requirement
   conflicts with an existing repository test (or any two sources
@@ -83,6 +83,14 @@ described as working.
 - Requirement author and requirement approver are distinct roles in
   the contract, even where the current single-operator implementation
   allows the same user to hold both (see §12 and §15).
+- Classification before approval: a criterion cannot be approved
+  unless it carries a valid policy-taxonomy `requirement_class`
+  (existence, syntax, behavior, contract, persistence,
+  documentation, judgment), assigned explicitly by the approver while
+  the criterion is proposed — never inferred. Classification and
+  criterion weight freeze with approval. Legacy approved rows keep
+  NULL classification, are never backfilled, and are excluded from
+  authoritative evaluation. **[Implemented]** (Stage 3B).
 
 ## 3. Prevention of silent modification, weakening, or removal
 
@@ -108,8 +116,13 @@ described as working.
 - Evidence must be relevant to the requirement being evaluated.
   Existence excerpts, validator output, and tool results are
   observations; the evaluation must state what each observation
-  establishes. **[Implemented]** as explanation fields; criterion-level
-  satisfaction reasoning is **[Required]** (Stage 3).
+  establishes. **[Implemented]** as explanation fields and as
+  Stage 3B criterion evaluations: every eligible snapshot criterion
+  receives pass, fail, blocked, needs_human_review, or incomplete
+  with supporting/contradictory check references and reasons, using
+  only capable methods for its requirement class. Weighted
+  aggregation, scores, thresholds, and coverage are implemented
+  under the versioned policy (§9). **[Implemented]** (Stage 3C).
 - Evidence collection (running tools, reading files) is separate
   from evidence interpretation (deciding what the observations
   prove). The Stage 2 runner collects and reports per-check outcomes
@@ -146,16 +159,22 @@ described as working.
   methods, missing or unresolvable targets, unregistered tools) or
   `needs_human_review` (judgment required), with explicit reasons.
   **[Implemented]**.
-- These states must never be counted as success by any future
-  scoring. **[Required]** (Stage 3 gate).
+- These states are never counted as success: unresolved outcomes
+  carry no score, reduce coverage, and prevent VERIFIED through the
+  mandatory gates and the minimum-coverage rule. **[Implemented]**
+  (Stage 3C).
 
 ## 7. Mandatory requirement enforcement
 
-- `is_mandatory` is stored per criterion and per check but not yet
-  enforced by any decision engine. **[Implemented]** as data;
-  enforcement is **[Required]**: a failed or unevaluated mandatory
-  requirement must prevent any passing verdict regardless of
-  weighted scores (Stage 3).
+- `is_mandatory` is read from the immutable snapshot (never live
+  rows); each evaluation preserves per-outcome mandatory counts plus
+  an excluded-mandatory count, and the aggregation enforces the
+  mandatory gates before any score comparison.
+  **[Implemented]** as data and mandatory metadata (Stage 3B).
+  Verdict enforcement applies mandatory gates in fixed precedence
+  before any score comparison (Stage 3C): mandatory FAIL → FAILED;
+  mandatory BLOCKED / NEEDS_HUMAN_REVIEW / INCOMPLETE →
+  UNVERIFIED, regardless of weighted scores. **[Implemented]**.
 
 ## 8. Deterministic and explainable evaluation
 
@@ -165,15 +184,35 @@ described as working.
   targets that were never supplied or cannot be resolved block (as
   distinct from a supplied target whose file is absent, which fails
   — §6); unregistered tools block. **[Implemented]**.
+- Criterion evaluation is deterministic under the versioned `eval-1`
+  policy: precedence fail > blocked-required-capable >
+  needs_human_review > pass-capable > incomplete; missing results,
+  duplicates, wrong run/task links, and method mismatches are
+  integrity violations that roll back the whole evaluation and
+  persist nothing. **[Implemented]** (Stage 3B).
 
 ## 9. Scoring and threshold governance
 
-- No scoring exists yet; none may be introduced until §2 approval
-  provenance and §10 snapshots exist (Stage 3 prerequisite).
-  **[Required]**.
-- When scoring lands: thresholds and weights come from centrally
-  controlled, versioned policy only. **Never accept a threshold,
-  weight, or passing bar supplied by the party being evaluated.**
+- The evaluation policy registry is code-owned, immutable, and
+  versioned (`eval-1`): taxonomy, method capabilities, executable
+  set, precedence, and rules. Every evaluation persists the full
+  policy snapshot used. No request-supplied thresholds, weights, or
+  overrides are accepted. **[Implemented]** (Stage 3B).
+- Weighted scoring, coverage, and overall decisions are
+  implemented under `eval-1`: score = Σ(weight × outcome_score) /
+  Σ(weight) over decided eligible criteria (pass = 1, fail = 0);
+  coverage = decided / eligible; mandatory gates and threshold
+  0.95 decide VERIFIED / PARTIALLY VERIFIED / UNVERIFIED / FAILED
+  in fixed precedence. Evaluation `decision`, `decision_reason`,
+  `score`, `coverage`, and `coverage_counts` persist per row.
+  **[Implemented]** (Stage 3C).
+- Evaluation API endpoints (`POST` create, `GET` list/detail under
+  `/verification/tasks/{id}/runs/{run_id}/evaluations`) enforce
+  owner scoping at task, run, and evaluation level, with safe
+  error mapping (404/409/422/500). **[Implemented]** (Stage 3D).
+- When scoring lands: thresholds come from centrally controlled,
+  versioned policy only. **Never accept a threshold, weight, or
+  passing bar supplied by the party being evaluated.**
   **[Required]**.
 - High scores never override mandatory requirements (§7).
   **[Required]**.
@@ -188,6 +227,13 @@ described as working.
   Runs created before snapshots existed report no snapshot rather
   than a reconstructed one. **[Implemented]** historical gap
   handling; snapshot fidelity is enforced by regression tests.
+  Snapshot criterion definitions include `requirement_class` and
+  `weight`; historical snapshots are never rewritten.
+  **[Implemented]** (Stage 3B).
+- Evaluations and criterion evaluations are append-only history:
+  one evaluation per (run, policy version); criterion rows point at
+  snapshot definitions by plain id, never at mutable live rows.
+  **[Implemented]** (Stage 3B).
 
 ## 11. Machine verification and human approval
 
@@ -243,9 +289,17 @@ roots/default root); redaction tests per secret category with
 synthetic fixtures; compiler-output isolation tests; append-only
 history tests; provider-guard tests proving no unmocked external AI
 calls; approval-actor/timestamp/basis tests; supersede-history
-tests; snapshot capture, fidelity, and immutability tests.
-**[Implemented]** in the current suite; extend with mandatory-gate
-tests when scoring lands.
+tests; snapshot capture, fidelity, and immutability tests;
+classification-before-approval and weight-freeze tests; eligibility
+and exclusion-reason tests; capable-evidence outcome tests;
+evidence-integrity violation and rollback tests; duplicate-evaluation
+and unknown-policy tests; weighted-scoring, default/zero-weight, and
+single-contribution tests; coverage and exclusion-denominator tests;
+overall-decision precedence tests (Rules 1-7); zero-weight mandatory
+gate tests; evaluation API tests (create/list/detail, ownership,
+cross-task rejection, 404/409/422/500 mapping, no update/delete,
+concurrent-duplicate safety).
+**[Implemented]** in the current suite.
 
 ## 15. Known limitations (not solved; do not misrepresent)
 
@@ -255,25 +309,22 @@ tests when scoring lands.
   and are exposed as such (§2).
 - Runs created before per-run snapshots existed have no
   reconstructable snapshot and report none (§10).
-- Mandatory criteria stored but unenforced (§7).
+- Mandatory criteria: metadata preserved per evaluation, but no
+  verdict enforcement yet (§7).
 - `file_presence` proves existence, not correctness or behavior (§4).
 - Server-wide project allowlist, not per-user project authorization
   (§12).
 - Best-effort redaction with documented gaps (§13).
 
-## 16. Stage 3 prerequisites and requirements
+## 16. Stage 3 implementation status
 
-Stage 3 (scoring and decisions) remains unauthorized until
-explicitly approved: the approval-provenance (§2) and snapshot
-(§10) foundations it requires are now implemented and tested, but
-no scoring work may begin without a separate Stage 3 authorization.
-When authorized, Stage 3 must: evaluate frozen, authoritative
-requirements; map relevant evidence to individual acceptance
-criteria; reject unsupported PASS decisions; enforce mandatory
-requirements independently of weighted scores; use centrally
-controlled versioned scoring policy and never a requester-supplied
-threshold; preserve inputs, rules, reasons, and evidence references
-per evaluation; create new records per rerun; and remain
-independent of implementation-agent assertions. Scoring, correction
-loops, memos, human review, and the Agent Console remain separate
-stages and are not authorized by this contract.
+Stage 3B (criterion outcomes, mandatory gates, evidence integrity),
+Stage 3C (scoring, thresholds, coverage, overall decisions), and
+Stage 3D (evaluation API endpoints) are implemented and tested:
+classification before approval (§2), `eval-1` policy registry with
+threshold 0.95 and minimum coverage 1.0 (§9), per-criterion
+evaluation with eligibility reporting (§4, §8), mandatory gates and
+aggregation precedence (§7), append-only evaluation history (§10),
+and owner-scoped evaluation endpoints with safe error mapping
+(§12). Correction loops, memos, human review, and the Agent Console
+remain separate stages and are not authorized by this contract.

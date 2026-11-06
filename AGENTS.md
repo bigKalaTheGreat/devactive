@@ -287,7 +287,7 @@ Before deployment:
 - Run deployment smoke tests and verify registration, login, conversation persistence and other critical workflows.
 Do not claim deployment is complete until the services are deployed and their critical workflows have been tested.
 Future Architecture: Engineering Verification Engine and Agent Console
-The Verification Engine is under staged, separately approved implementation: Stage 1 (task, ground-truth and checklist foundation) and Stage 2 (evidence-linked check runner) are implemented. Scoring and decisions, correction loops, work memos, human review, and the Agent Console remain future stages. Do not implement any stage until a separately approved task requires it. All verification work is governed by the Verification Integrity Contract (`backend/docs/verification-integrity-contract.md`).
+The Verification Engine is under staged, separately approved implementation: Stage 1 (task, ground-truth and checklist foundation), Stage 2 (evidence-linked check runner), Stage 2.5 (approval provenance and snapshots), and Stage 3 (3B criterion evaluation; 3C scoring, coverage and overall decisions; 3D evaluation APIs) are implemented. Correction loops, work memos, human review, and the Agent Console remain future stages. Do not implement any stage until a separately approved task requires it. All verification work is governed by the Verification Integrity Contract (`backend/docs/verification-integrity-contract.md`).
 Engineering Verification Engine
 The Verification Engine validates engineering work against authoritative ground truth instead of trusting implementation output.
 - Generate structured verification checklists from user requirements and acceptance criteria.
