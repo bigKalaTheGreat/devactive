@@ -178,6 +178,11 @@ class CheckResponse(BaseModel):
     weight: float | None
     expected_result: str | None
     evidence_required: str | None
+    approved_by_user_id: int | None = None
+    approved_by_username: str | None = None
+    approved_at: datetime | None = None
+    approval_basis: str | None = None
+    provenance_complete: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -193,11 +198,35 @@ class CriterionResponse(BaseModel):
     authority: str
     is_mandatory: bool
     status: str
+    approved_by_user_id: int | None = None
+    approved_by_username: str | None = None
+    approved_at: datetime | None = None
+    approval_basis: str | None = None
+    provenance_complete: bool = False
+    independent_review: bool = False
+    superseded_by_criterion_id: int | None = None
+    superseded_by_user_id: int | None = None
+    superseded_by_username: str | None = None
+    superseded_at: datetime | None = None
+    supersede_reason: str | None = None
     created_at: datetime
     updated_at: datetime
     checks: list[CheckResponse] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
+
+
+class ApproveCriterionRequest(BaseModel):
+    """Explicitly approve a proposed criterion and its checks."""
+
+    basis: str = Field(..., min_length=1, max_length=2000)
+
+
+class SupersedeCriterionRequest(BaseModel):
+    """Replace an approved criterion while preserving history."""
+
+    replacement: CriterionCreate
+    reason: str = Field(..., min_length=1, max_length=2000)
 
 
 class TaskResponse(BaseModel):
@@ -267,5 +296,18 @@ class RunResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ChecklistSnapshotResponse(BaseModel):
+    id: int
+    run_id: int
+    task_id: int
+    policy_version: str
+    snapshot: dict
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class RunDetailResponse(RunResponse):
     results: list[CheckResultResponse] = Field(default_factory=list)
+    snapshot: ChecklistSnapshotResponse | None = None
+    snapshot_available: bool = False

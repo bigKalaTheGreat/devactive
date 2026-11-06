@@ -23,10 +23,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.verification.models import (
     AcceptanceCriterion,
     CheckResult,
+    RunChecklistSnapshot,
     VerificationCheck,
     VerificationRun,
     VerificationTask,
 )
+from app.verification.policy import VERIFICATION_POLICY_VERSION
 from app.verification.runner import VALID_STATUSES as VALID_RESULT_STATUSES
 
 
@@ -56,7 +58,15 @@ VALID_AUTHORITIES = frozenset(
     {"authoritative", "supporting", "agent_proposed"}
 )
 
-VALID_CRITERION_STATUSES = frozenset({"proposed", "approved"})
+VALID_CRITERION_STATUSES = frozenset(
+    {"proposed", "approved", "superseded"}
+)
+
+# Only the dedicated approve/supersede operations may set "approved"
+# or "superseded". Ordinary creation and checklist upsert accept
+# "proposed" only; explicit protected statuses are rejected, never
+# silently converted.
+WRITABLE_CRITERION_STATUSES = frozenset({"proposed"})
 
 VALID_CHECK_METHODS = frozenset(
     {
@@ -145,10 +155,10 @@ def validate_check_method(method: str) -> None:
 
 
 def ensure_not_frozen(criterion: AcceptanceCriterion) -> None:
-    if criterion.status == FROZEN_STATUS:
+    if criterion.status in (FROZEN_STATUS, "superseded"):
         raise FrozenCriterionError(
-            f"Criterion {criterion.id} is frozen "
-            f"(status='approved') and cannot be modified."
+            f"Criterion {criterion.id} is immutable "
+            f"(status='{criterion.status}') and cannot be modified."
         )
 
 
@@ -361,6 +371,261 @@ class VerificationService:
         )
         return list(result.scalars().all())
 
+    async def get_checks_for_run(
+        self, db: AsyncSession, task_id: int
+    ) -> list[VerificationCheck]:
+        """Checks a new run evaluates: all except superseded ones.
+
+        Superseded criteria were replaced; their checks belong to
+        history, not to the currently applicable checklist. Proposed
+        (never approved) rows are still evaluated, preserving
+        existing Stage 2 behavior.
+        """
+        result = await db.execute(
+            select(VerificationCheck)
+            .join(
+                AcceptanceCriterion,
+                VerificationCheck.criterion_id
+                == AcceptanceCriterion.id,
+            )
+            .where(
+                VerificationCheck.task_id == task_id,
+                AcceptanceCriterion.status != "superseded",
+            )
+            .order_by(VerificationCheck.id.asc())
+        )
+        return list(result.scalars().all())
+
+    async def get_snapshot(
+        self, db: AsyncSession, task_id: int, run_id: int
+    ) -> RunChecklistSnapshot | None:
+        result = await db.execute(
+            select(RunChecklistSnapshot).where(
+                RunChecklistSnapshot.run_id == run_id,
+                RunChecklistSnapshot.task_id == task_id,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def save_snapshot(
+        self,
+        db: AsyncSession,
+        *,
+        run: VerificationRun,
+        criteria: list[AcceptanceCriterion],
+        checks: list[VerificationCheck],
+    ) -> RunChecklistSnapshot:
+        """Persist the exact checklist a run evaluates, atomically.
+
+        Called between run creation and check evaluation inside the
+        same transaction flow; the caller commits once at the end,
+        so a run can never exist without its snapshot.
+        """
+        snapshot = {
+            "policy_version": VERIFICATION_POLICY_VERSION,
+            "task_id": run.task_id,
+            "run_id": run.id,
+            "criteria": [
+                {
+                    "id": criterion.id,
+                    "description": criterion.description,
+                    "source_type": criterion.source_type,
+                    "source_ref": criterion.source_ref,
+                    "authority": criterion.authority,
+                    "is_mandatory": criterion.is_mandatory,
+                    "status": criterion.status,
+                    "approved_by_user_id": (
+                        criterion.approved_by_user_id
+                    ),
+                    "approved_by_username": (
+                        criterion.approved_by_username
+                    ),
+                    "approved_at": (
+                        criterion.approved_at.isoformat()
+                        if criterion.approved_at is not None
+                        else None
+                    ),
+                    "approval_basis": criterion.approval_basis,
+                    "superseded_by_criterion_id": (
+                        criterion.superseded_by_criterion_id
+                    ),
+                    "updated_at": criterion.updated_at.isoformat(),
+                }
+                for criterion in criteria
+            ],
+            "checks": [
+                {
+                    "id": check.id,
+                    "criterion_id": check.criterion_id,
+                    "description": check.description,
+                    "method": check.method,
+                    "target_ref": check.target_ref,
+                    "is_mandatory": check.is_mandatory,
+                    "weight": check.weight,
+                    "expected_result": check.expected_result,
+                    "evidence_required": check.evidence_required,
+                    "approved_by_user_id": check.approved_by_user_id,
+                    "approved_by_username": (
+                        check.approved_by_username
+                    ),
+                    "approved_at": (
+                        check.approved_at.isoformat()
+                        if check.approved_at is not None
+                        else None
+                    ),
+                    "approval_basis": check.approval_basis,
+                    "updated_at": check.updated_at.isoformat(),
+                }
+                for check in checks
+            ],
+        }
+        row = RunChecklistSnapshot(
+            run_id=run.id,
+            task_id=run.task_id,
+            policy_version=VERIFICATION_POLICY_VERSION,
+            snapshot=snapshot,
+        )
+        db.add(row)
+        await db.flush()
+        return row
+
+    async def approve_criterion(
+        self,
+        db: AsyncSession,
+        *,
+        task: VerificationTask,
+        criterion_id: int,
+        approver_user_id: int,
+        approver_username: str,
+        basis: str,
+    ) -> AcceptanceCriterion:
+        """Explicitly approve a proposed criterion and its checks.
+
+        Records actor, timestamp, and basis on the criterion and on
+        every check it currently holds. Only ``proposed`` rows can be
+        approved; approved rows are immutable and superseded rows are
+        terminal. The actor is recorded accurately — typically the
+        task owner (self-approval), never misrepresented as an
+        independent review.
+        """
+        from datetime import datetime, timezone
+
+        result = await db.execute(
+            select(AcceptanceCriterion).where(
+                AcceptanceCriterion.id == criterion_id,
+                AcceptanceCriterion.task_id == task.id,
+            )
+        )
+        criterion = result.scalar_one_or_none()
+        if criterion is None:
+            raise ValueError(
+                f"Criterion {criterion_id} not found for this task."
+            )
+        if criterion.status == "superseded":
+            raise FrozenCriterionError(
+                f"Criterion {criterion.id} was superseded and cannot "
+                "be approved. Approve its replacement instead."
+            )
+        if criterion.status == FROZEN_STATUS:
+            raise FrozenCriterionError(
+                f"Criterion {criterion.id} is already approved."
+            )
+        if (
+            criterion.authority == "agent_proposed"
+            or criterion.source_type in AGENT_SOURCES
+        ):
+            raise ValueError(
+                "Agent-proposed criteria cannot be approved. "
+                "Re-source them to an authoritative source first."
+            )
+        if not basis or not basis.strip():
+            raise ValueError(
+                "Approval requires a basis or rationale."
+            )
+        approved_at = datetime.now(timezone.utc)
+        criterion.status = FROZEN_STATUS
+        criterion.approved_by_user_id = approver_user_id
+        criterion.approved_by_username = approver_username
+        criterion.approved_at = approved_at
+        criterion.approval_basis = basis.strip()
+        checks_result = await db.execute(
+            select(VerificationCheck).where(
+                VerificationCheck.criterion_id == criterion.id,
+                VerificationCheck.task_id == task.id,
+            )
+        )
+        for check in checks_result.scalars().all():
+            check.approved_by_user_id = approver_user_id
+            check.approved_by_username = approver_username
+            check.approved_at = approved_at
+            check.approval_basis = basis.strip()
+        await db.commit()
+        await db.refresh(criterion)
+        return criterion
+
+    async def supersede_criterion(
+        self,
+        db: AsyncSession,
+        *,
+        task: VerificationTask,
+        criterion_id: int,
+        replacement: dict[str, Any],
+        reason: str,
+        actor_user_id: int,
+        actor_username: str,
+    ) -> AcceptanceCriterion:
+        """Replace an approved criterion while preserving history.
+
+        The original row keeps its content, provenance, and history
+        and is marked ``superseded`` with a link to the replacement;
+        the replacement is a new ``proposed`` row with no inherited
+        provenance. Only ``approved`` rows can be superseded —
+        proposed rows are edited directly.
+        """
+        from datetime import datetime, timezone
+
+        result = await db.execute(
+            select(AcceptanceCriterion).where(
+                AcceptanceCriterion.id == criterion_id,
+                AcceptanceCriterion.task_id == task.id,
+            )
+        )
+        original = result.scalar_one_or_none()
+        if original is None:
+            raise ValueError(
+                f"Criterion {criterion_id} not found for this task."
+            )
+        if original.status != FROZEN_STATUS:
+            raise ValueError(
+                "Only approved criteria can be superseded; proposed "
+                "criteria are edited directly."
+            )
+        if not reason or not reason.strip():
+            raise ValueError(
+                "Superseding requires a reason."
+            )
+        if replacement.get("id") is not None:
+            raise ValueError(
+                "The replacement must be a new criterion, not an "
+                "existing id."
+            )
+        replacement = dict(replacement)
+        replacement["status"] = "proposed"
+        new_criterion = await self._create_criterion(
+            db, task.id, replacement
+        )
+        superseded_at = datetime.now(timezone.utc)
+        original.status = "superseded"
+        original.superseded_by_criterion_id = new_criterion.id
+        original.superseded_by_user_id = actor_user_id
+        original.superseded_by_username = actor_username
+        original.superseded_at = superseded_at
+        original.supersede_reason = reason.strip()
+        await db.commit()
+        await db.refresh(original)
+        await db.refresh(new_criterion)
+        return new_criterion
+
     # ----------------------------------------------------------
     # Internals
     # ----------------------------------------------------------
@@ -376,6 +641,13 @@ class VerificationService:
         validate_criterion_provenance(source_type, authority)
         status = item.get("status") or "proposed"
         validate_criterion_status(status)
+        if status not in WRITABLE_CRITERION_STATUSES:
+            raise ValueError(
+                f"Status '{status}' cannot be set on creation. New "
+                "criteria start as 'proposed'; use the explicit "
+                "approve operation to approve and the supersede "
+                "operation to replace approved criteria."
+            )
         if status == FROZEN_STATUS and authority == "agent_proposed":
             raise ValueError(
                 "Agent-proposed criteria cannot be created as "
@@ -426,6 +698,12 @@ class VerificationService:
         validate_criterion_provenance(new_source, new_authority)
         new_status = item.get("status", criterion.status)
         validate_criterion_status(new_status)
+        if new_status not in WRITABLE_CRITERION_STATUSES:
+            raise ValueError(
+                f"Status '{new_status}' cannot be set by update. Use "
+                "the explicit approve operation to approve and the "
+                "supersede operation to replace approved criteria."
+            )
         if new_status == FROZEN_STATUS and (
             new_authority == "agent_proposed"
             or new_source in AGENT_SOURCES

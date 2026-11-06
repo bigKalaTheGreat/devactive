@@ -150,7 +150,7 @@ def test_ensure_not_frozen_rejects_approved():
         id = 1
         status = "approved"
 
-    with pytest.raises(FrozenCriterionError, match="frozen"):
+    with pytest.raises(FrozenCriterionError, match="immutable"):
         ensure_not_frozen(_Stub())
 
     class _Draft:
@@ -158,6 +158,13 @@ def test_ensure_not_frozen_rejects_approved():
         status = "proposed"
 
     ensure_not_frozen(_Draft())  # must not raise
+
+    class _Superseded:
+        id = 3
+        status = "superseded"
+
+    with pytest.raises(FrozenCriterionError, match="immutable"):
+        ensure_not_frozen(_Superseded())
 
 
 # -------------------------------------------------------------------
@@ -355,14 +362,12 @@ async def test_frozen_criterion_rejects_writes():
                 "id"
             ]
 
-            # Freeze the criterion.
+            # Freeze the criterion through the explicit approval
+            # endpoint (ordinary upsert can no longer set approved).
             frozen = await client.post(
-                f"/verification/tasks/{task_id}/checklist",
-                json={
-                    "criteria": [
-                        {"id": criterion_id, "status": "approved"}
-                    ]
-                },
+                f"/verification/tasks/{task_id}/criteria/"
+                f"{criterion_id}/approve",
+                json={"basis": "Reviewed against release checklist."},
                 headers=auth_headers(token),
             )
             assert frozen.status_code == 200, frozen.text

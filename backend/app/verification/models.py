@@ -16,7 +16,16 @@ and must not duplicate them here.
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -110,9 +119,48 @@ class AcceptanceCriterion(Base):
         Boolean, nullable=False, default=True
     )
 
-    # proposed | approved (approved == frozen, immutable)
+    # proposed | approved | superseded. approved and superseded rows
+    # are immutable; superseded rows are additionally excluded from
+    # future runs in favor of their replacement.
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="proposed", index=True
+    )
+
+    # Approval provenance (Stage 2.5B). NULL means the approval was
+    # recorded before provenance existed (legacy) or the row was
+    # never approved — never fabricate these values. The actor may
+    # be the task owner (self-approval); that is recorded accurately
+    # and is not represented as independent review.
+    approved_by_user_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    approved_by_username: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    approval_basis: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+
+    # Supersede linkage (Stage 2.5B). Set only by the controlled
+    # supersede operation; the original row is never rewritten.
+    superseded_by_criterion_id: Mapped[int | None] = mapped_column(
+        ForeignKey("acceptance_criteria.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    superseded_by_user_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    superseded_by_username: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    superseded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    supersede_reason: Mapped[str | None] = mapped_column(
+        Text, nullable=True
     )
 
     created_at: Mapped[datetime] = mapped_column(
@@ -177,6 +225,22 @@ class VerificationCheck(Base):
         Text, nullable=True
     )
 
+    # Approval provenance (Stage 2.5B). Stamped together with the
+    # parent criterion by the explicit approval operation; NULL
+    # means legacy or never approved. See AcceptanceCriterion.
+    approved_by_user_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    approved_by_username: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    approval_basis: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -196,6 +260,7 @@ __all__ = [
     "VerificationCheck",
     "VerificationRun",
     "CheckResult",
+    "RunChecklistSnapshot",
 ]
 
 
@@ -300,6 +365,50 @@ class CheckResult(Base):
     evidence: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     evaluated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class RunChecklistSnapshot(Base):
+    """Immutable snapshot of the exact checklist a run evaluated.
+
+    Written once, in the same transaction flow as run creation,
+    before any check is evaluated. Updated checklist rows never touch
+    existing snapshots: history is interpreted from the snapshot,
+    never reconstructed from live relationships alone. There are no
+    update or delete paths for snapshots.
+    """
+
+    __tablename__ = "run_checklist_snapshots"
+    __table_args__ = (
+        Index("ix_run_checklist_snapshots_run_id", "run_id", unique=True),
+        Index("ix_run_checklist_snapshots_task_id", "task_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_tasks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    policy_version: Mapped[str] = mapped_column(
+        String(50), nullable=False
+    )
+
+    snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
         nullable=False,

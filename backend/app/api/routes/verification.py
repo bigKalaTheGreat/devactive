@@ -12,11 +12,13 @@ from app.database.connection import get_database
 from app.security.dependencies import get_current_user
 from app.users.types import BaseUser
 from app.verification.schemas import (
+    ApproveCriterionRequest,
     ChecklistUpsert,
     CriterionResponse,
     RunCreate,
     RunDetailResponse,
     RunResponse,
+    SupersedeCriterionRequest,
     TaskCreate,
     TaskDetailResponse,
     TaskResponse,
@@ -110,6 +112,89 @@ async def upsert_checklist(
 
 
 @router.post(
+    "/tasks/{task_id}/criteria/{criterion_id}/approve",
+    response_model=TaskDetailResponse,
+)
+async def approve_criterion(
+    task_id: int,
+    criterion_id: int,
+    payload: ApproveCriterionRequest,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Explicitly approve a proposed criterion and its checks.
+
+    Records the approving actor (username and id), timestamp, and
+    basis. Approval is typically the task owner's self-approval and
+    is reported as such, never as independent review.
+    """
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+    try:
+        await verification_service.approve_criterion(
+            db,
+            task=task,
+            criterion_id=criterion_id,
+            approver_user_id=current_user.id,
+            approver_username=current_user.username,
+            basis=payload.basis,
+        )
+    except FrozenCriterionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        message = str(exc)
+        if "not found for this task" in message:
+            raise HTTPException(
+                status_code=404, detail=message
+            ) from exc
+        raise HTTPException(status_code=400, detail=message) from exc
+    return await _task_detail(db, task.id)
+
+
+@router.post(
+    "/tasks/{task_id}/criteria/{criterion_id}/supersede",
+    response_model=TaskDetailResponse,
+)
+async def supersede_criterion(
+    task_id: int,
+    criterion_id: int,
+    payload: SupersedeCriterionRequest,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Replace an approved criterion while preserving history.
+
+    The original row keeps its content and provenance and is marked
+    superseded with a link to the replacement; the replacement starts
+    as a new proposed criterion with no inherited provenance.
+    """
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+    try:
+        await verification_service.supersede_criterion(
+            db,
+            task=task,
+            criterion_id=criterion_id,
+            replacement=payload.replacement.model_dump(
+                exclude_unset=True
+            ),
+            reason=payload.reason,
+            actor_user_id=current_user.id,
+            actor_username=current_user.username,
+        )
+    except FrozenCriterionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        message = str(exc)
+        if "not found for this task" in message:
+            raise HTTPException(
+                status_code=404, detail=message
+            ) from exc
+        raise HTTPException(status_code=400, detail=message) from exc
+    return await _task_detail(db, task.id)
+
+
+@router.post(
     "/tasks/{task_id}/runs",
     response_model=RunDetailResponse,
     status_code=201,
@@ -139,10 +224,29 @@ async def start_run(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    checks = await verification_service.get_checks(db, task.id)
+    all_criteria = await verification_service.get_criteria(
+        db, task.id
+    )
+    checks = await verification_service.get_checks_for_run(
+        db, task.id
+    )
+    # The snapshot records exactly what the run evaluates:
+    # superseded criteria belong to history, not to this run.
+    criteria = [
+        criterion
+        for criterion in all_criteria
+        if criterion.status != "superseded"
+    ]
 
     run = await verification_service.create_run(
         db, task=task, project_root=project_root
+    )
+
+    # Snapshot the exact evaluated checklist before evaluating
+    # anything. All three writes commit once in finish_run, so a run
+    # can never persist without its snapshot.
+    await verification_service.save_snapshot(
+        db, run=run, criteria=criteria, checks=checks
     )
 
     for check in checks:
@@ -240,9 +344,14 @@ async def _run_detail(db: AsyncSession, task_id: int, run_id: int):
     results = await verification_service.get_run_results(
         db, task_id, run.id
     )
+    snapshot = await verification_service.get_snapshot(
+        db, task_id, run.id
+    )
     return {
         **_run_summary(run, results),
         "results": results,
+        "snapshot": snapshot,
+        "snapshot_available": snapshot is not None,
     }
 
 
@@ -268,26 +377,77 @@ async def _task_detail(db: AsyncSession, task_id: int):
         "created_at": task.created_at,
         "updated_at": task.updated_at,
         "criteria": [
-            {
-                "id": criterion.id,
-                "task_id": criterion.task_id,
-                "description": criterion.description,
-                "source_type": criterion.source_type,
-                "source_ref": criterion.source_ref,
-                "authority": criterion.authority,
-                "is_mandatory": criterion.is_mandatory,
-                "status": criterion.status,
-                "created_at": criterion.created_at,
-                "updated_at": criterion.updated_at,
-                "checks": [
-                    check
-                    for check in checks_by_criterion.get(
-                        criterion.id, []
-                    )
-                ],
-            }
+            _criterion_detail(task, criterion, checks_by_criterion)
             for criterion in criteria
         ],
+    }
+
+
+def _criterion_detail(task, criterion, checks_by_criterion) -> dict:
+    provenance_complete = (
+        criterion.status == "approved"
+        and criterion.approved_by_user_id is not None
+        and criterion.approved_at is not None
+        and bool(criterion.approval_basis)
+    )
+    checks = []
+    for check in checks_by_criterion.get(criterion.id, []):
+        check_provenance_complete = (
+            check.approved_by_user_id is not None
+            and check.approved_at is not None
+            and bool(check.approval_basis)
+        )
+        checks.append(
+            {
+                "id": check.id,
+                "task_id": check.task_id,
+                "criterion_id": check.criterion_id,
+                "description": check.description,
+                "method": check.method,
+                "target_ref": check.target_ref,
+                "is_mandatory": check.is_mandatory,
+                "weight": check.weight,
+                "expected_result": check.expected_result,
+                "evidence_required": check.evidence_required,
+                "approved_by_user_id": check.approved_by_user_id,
+                "approved_by_username": check.approved_by_username,
+                "approved_at": check.approved_at,
+                "approval_basis": check.approval_basis,
+                "provenance_complete": check_provenance_complete,
+                "created_at": check.created_at,
+                "updated_at": check.updated_at,
+            }
+        )
+    return {
+        "id": criterion.id,
+        "task_id": criterion.task_id,
+        "description": criterion.description,
+        "source_type": criterion.source_type,
+        "source_ref": criterion.source_ref,
+        "authority": criterion.authority,
+        "is_mandatory": criterion.is_mandatory,
+        "status": criterion.status,
+        "approved_by_user_id": criterion.approved_by_user_id,
+        "approved_by_username": criterion.approved_by_username,
+        "approved_at": criterion.approved_at,
+        "approval_basis": criterion.approval_basis,
+        "provenance_complete": provenance_complete,
+        # True only when a different user approved the owner's task;
+        # owner self-approval is recorded accurately as False.
+        "independent_review": (
+            criterion.approved_by_user_id is not None
+            and criterion.approved_by_user_id != task.user_id
+        ),
+        "superseded_by_criterion_id": (
+            criterion.superseded_by_criterion_id
+        ),
+        "superseded_by_user_id": criterion.superseded_by_user_id,
+        "superseded_by_username": criterion.superseded_by_username,
+        "superseded_at": criterion.superseded_at,
+        "supersede_reason": criterion.supersede_reason,
+        "created_at": criterion.created_at,
+        "updated_at": criterion.updated_at,
+        "checks": checks,
     }
 
 

@@ -105,6 +105,13 @@ Never overwrite unrelated user changes.
 Never stage or commit files outside the intended change set.
 
 Do not claim that a solution works without appropriate validation.
+Verification Integrity Contract (mandatory)
+The following invariant governs all agents and all engineering work, current and future. The detailed authoritative specification is `backend/docs/verification-integrity-contract.md`.
+- Determine whether completed work satisfies its requirements using authoritative, approved requirements and independently obtained, traceable verification evidence.
+- Never treat the implementation agent's assertions, confidence, explanations, generated tests, or predictions as proof of successful completion.
+- Justify every verification decision with evidence relevant to the requirement being evaluated. Missing, insufficient, ambiguous, or unavailable evidence must never be interpreted as success.
+- Preserve requirement authority, evidence provenance, evaluation history, and the distinction between machine verification and human approval.
+- No agent may silently modify the conditions by which its own work is judged. Frozen checklists freeze text, not legitimacy: approval provenance is part of the contract.
 7. Technology Standards
 Backend
 - Python.
@@ -280,7 +287,7 @@ Before deployment:
 - Run deployment smoke tests and verify registration, login, conversation persistence and other critical workflows.
 Do not claim deployment is complete until the services are deployed and their critical workflows have been tested.
 Future Architecture: Engineering Verification Engine and Agent Console
-This section records a planned future major development stage after authentication hardening and deployment preparation. It is a plan, not a statement that the Verification Engine or Agent Console has already been implemented. Do not implement them until a separately approved task requires it.
+The Verification Engine is under staged, separately approved implementation: Stage 1 (task, ground-truth and checklist foundation) and Stage 2 (evidence-linked check runner) are implemented. Scoring and decisions, correction loops, work memos, human review, and the Agent Console remain future stages. Do not implement any stage until a separately approved task requires it. All verification work is governed by the Verification Integrity Contract (`backend/docs/verification-integrity-contract.md`).
 Engineering Verification Engine
 The Verification Engine validates engineering work against authoritative ground truth instead of trusting implementation output.
 - Generate structured verification checklists from user requirements and acceptance criteria.
@@ -350,9 +357,9 @@ Safety and Roadmap
 - Protect secrets: verification evidence and logs must never contain credentials, tokens, keys or personal data.
 - Require explicit authorization for destructive operations and deployment.
 - Require human approval for high-risk changes.
-- Implementation is a future major development stage after authentication hardening and deployment preparation.
+- Later verification stages (scoring and decisions, correction loops, work memos, human review, Agent Console) remain future work after authentication hardening and deployment preparation. Do not implement any unapproved stage.
 - MongoDB remains deferred until after the hackathon. PostgreSQL remains the current engineering knowledge store.
-- Do not implement the Verification Engine or Agent Console in this task.
+- Do not implement the Agent Console or any unapproved verification stage in this task.
 Future Product: VIP Access, CLI and Monetisation
 This section defines future commercial requirements for DevActive. These requirements are part of the long-term product vision but must not interrupt the existing engineering roadmap.
 1. Product Access Levels
