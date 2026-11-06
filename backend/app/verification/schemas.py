@@ -31,7 +31,9 @@ CHECK_METHODS = (
     "runtime_check",
     "api_check",
     "db_check",
-    "file_diff",
+    # Canonical name is "file_presence"; the pre-rename "file_diff"
+    # alias is still accepted by the service for persisted rows.
+    "file_presence",
     "human_judgment",
     "manual",
     "documentation_check",
@@ -47,6 +49,7 @@ class CheckCreate(BaseModel):
     id: int | None = None
     description: str = Field(..., min_length=1)
     method: str = Field(..., max_length=50)
+    target_ref: str | None = Field(default=None, max_length=512)
     is_mandatory: bool = True
     weight: float | None = Field(default=None, ge=0)
     expected_result: str | None = None
@@ -85,6 +88,7 @@ class CheckUpsert(BaseModel):
     id: int | None = None
     description: str | None = Field(default=None, min_length=1)
     method: str | None = Field(default=None, max_length=50)
+    target_ref: str | None = Field(default=None, max_length=512)
     is_mandatory: bool | None = None
     weight: float | None = Field(default=None, ge=0)
     expected_result: str | None = None
@@ -169,6 +173,7 @@ class CheckResponse(BaseModel):
     criterion_id: int
     description: str
     method: str
+    target_ref: str | None
     is_mandatory: bool
     weight: float | None
     expected_result: str | None
@@ -213,3 +218,54 @@ class TaskResponse(BaseModel):
 
 class TaskDetailResponse(TaskResponse):
     criteria: list[CriterionResponse] = Field(default_factory=list)
+
+
+# -------------------------------------------------------------------
+# Runs (Stage 2)
+# -------------------------------------------------------------------
+
+
+class RunCreate(BaseModel):
+    """Start a verification run over a task's checklist.
+
+    ``project_root`` is the directory the checks are evaluated
+    against. When omitted, the runner uses the server's working
+    directory. Only existing directories are accepted.
+    """
+
+    project_root: str | None = Field(default=None, max_length=1024)
+
+
+class CheckResultResponse(BaseModel):
+    id: int
+    run_id: int
+    task_id: int
+    criterion_id: int
+    check_id: int
+    status: str
+    message: str | None
+    evidence: dict | None
+    evaluated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class RunResponse(BaseModel):
+    id: int
+    task_id: int
+    user_id: int
+    project_root: str
+    status: str
+    started_at: datetime
+    finished_at: datetime | None
+    total_checks: int = 0
+    passed_checks: int = 0
+    failed_checks: int = 0
+    blocked_checks: int = 0
+    needs_human_review_checks: int = 0
+
+    model_config = {"from_attributes": True}
+
+
+class RunDetailResponse(RunResponse):
+    results: list[CheckResultResponse] = Field(default_factory=list)

@@ -10,6 +10,9 @@ from app.tools.registry import tool_registry
 
 @pytest.fixture(autouse=True)
 def registered_tools():
+    # Snapshot the shared registry: clearing without restoring would
+    # leak an empty registry into later test modules.
+    saved = dict(tool_registry._tools)
     tool_registry._tools.clear()
 
     load_tools()
@@ -17,6 +20,7 @@ def registered_tools():
     yield
 
     tool_registry._tools.clear()
+    tool_registry._tools.update(saved)
 
 
 @pytest.mark.asyncio

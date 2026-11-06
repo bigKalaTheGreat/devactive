@@ -17,6 +17,7 @@ and must not duplicate them here.
 from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.models import Base
@@ -158,6 +159,13 @@ class VerificationCheck(Base):
 
     method: Mapped[str] = mapped_column(String(50), nullable=False)
 
+    # Optional project-relative target the method evaluates, e.g. a
+    # file path for file_diff/static_analysis. Interpretation depends
+    # on the method; never an absolute path or shell command.
+    target_ref: Mapped[str | None] = mapped_column(
+        String(512), nullable=True
+    )
+
     is_mandatory: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True
     )
@@ -186,4 +194,113 @@ __all__ = [
     "VerificationTask",
     "AcceptanceCriterion",
     "VerificationCheck",
+    "VerificationRun",
+    "CheckResult",
 ]
+
+
+class VerificationRun(Base):
+    """One evidence-linked evaluation pass over a task's checklist.
+
+    The run id is the execution/attempt identifier: every rerun
+    creates a new row and new check results, so previous evaluation
+    evidence is never overwritten. No task-level decision or score is
+    stored here; aggregation belongs to a later stage.
+    """
+
+    __tablename__ = "verification_runs"
+    __table_args__ = (
+        Index("ix_verification_runs_task_id", "task_id"),
+        Index("ix_verification_runs_user_id", "user_id"),
+        Index("ix_verification_runs_started_at", "started_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_tasks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    project_root: Mapped[str] = mapped_column(
+        String(1024), nullable=False
+    )
+
+    # Stage 2 runs evaluate synchronously; the column exists so later
+    # stages can represent queued/running executions.
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="completed", index=True
+    )
+
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+
+class CheckResult(Base):
+    """The outcome of one check within one verification run.
+
+    ``evidence`` is a structured JSON record describing what was
+    observed (tool used, file/line references, short excerpts,
+    validator output) and what it establishes. Rows are immutable
+    history: reruns insert new rows under a new run id.
+    """
+
+    __tablename__ = "check_results"
+    __table_args__ = (
+        Index("ix_check_results_run_id", "run_id"),
+        Index("ix_check_results_task_id", "task_id"),
+        Index("ix_check_results_check_id", "check_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_tasks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    criterion_id: Mapped[int] = mapped_column(
+        ForeignKey("acceptance_criteria.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    check_id: Mapped[int] = mapped_column(
+        ForeignKey("verification_checks.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # pass | fail | blocked | needs_human_review
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    evidence: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+    evaluated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )

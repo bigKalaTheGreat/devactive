@@ -78,6 +78,17 @@ class Settings(BaseSettings):
     email_resend_cooldown_seconds: int = 60
     email_max_attempts_per_hour: int = 5
 
+    # ------------------------------------------------------------------
+    # Verification — authorized project roots (Stage 2 hardening)
+    # ------------------------------------------------------------------
+    # Comma-separated absolute directories the evidence-linked check
+    # runner is allowed to inspect. A verification run whose project
+    # root resolves outside every listed root is rejected with 403.
+    # Empty (default) means no directory is authorized: runs are
+    # refused until the operator registers at least one project root.
+    # Never point this at server configuration directories.
+    verification_project_roots: str = ""
+
     model_config = SettingsConfigDict(
         env_file=str(Path(__file__).resolve().parents[2] / ".env"),
         env_file_encoding="utf-8",

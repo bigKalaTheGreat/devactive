@@ -22,9 +22,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.verification.models import (
     AcceptanceCriterion,
+    CheckResult,
     VerificationCheck,
+    VerificationRun,
     VerificationTask,
 )
+from app.verification.runner import VALID_STATUSES as VALID_RESULT_STATUSES
 
 
 # -------------------------------------------------------------------
@@ -63,12 +66,22 @@ VALID_CHECK_METHODS = frozenset(
         "runtime_check",
         "api_check",
         "db_check",
-        "file_diff",
+        "file_presence",
         "human_judgment",
         "manual",
         "documentation_check",
     }
 )
+
+# Transitional alias: checks persisted as "file_diff" before the
+# Stage 2 rename keep evaluating. New writes are normalized to the
+# canonical "file_presence" name (see _create_check/_update_check).
+DEPRECATED_METHOD_ALIASES = {"file_diff": "file_presence"}
+
+
+def canonical_method(method: str) -> str:
+    """Map a deprecated method alias to its canonical name."""
+    return DEPRECATED_METHOD_ALIASES.get(method, method)
 
 FROZEN_STATUS = "approved"
 
@@ -121,7 +134,10 @@ def validate_criterion_status(status: str) -> None:
 
 
 def validate_check_method(method: str) -> None:
-    if method not in VALID_CHECK_METHODS:
+    if (
+        method not in VALID_CHECK_METHODS
+        and method not in DEPRECATED_METHOD_ALIASES
+    ):
         raise ValueError(
             f"Invalid check method '{method}'. "
             f"Valid: {sorted(VALID_CHECK_METHODS)}"
@@ -246,6 +262,106 @@ class VerificationService:
         return updated
 
     # ----------------------------------------------------------
+    # Runs (Stage 2) — each run inserts new rows; history is kept.
+    # ----------------------------------------------------------
+
+    async def create_run(
+        self,
+        db: AsyncSession,
+        *,
+        task: VerificationTask,
+        project_root: str,
+    ) -> VerificationRun:
+        run = VerificationRun(
+            task_id=task.id,
+            user_id=task.user_id,
+            project_root=project_root,
+            status="completed",
+        )
+        db.add(run)
+        await db.flush()  # assign run.id for check results
+        return run
+
+    async def finish_run(
+        self, db: AsyncSession, run: VerificationRun
+    ) -> VerificationRun:
+        from datetime import datetime, timezone
+
+        run.finished_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(run)
+        return run
+
+    async def save_result(
+        self,
+        db: AsyncSession,
+        *,
+        run_id: int,
+        task_id: int,
+        criterion_id: int,
+        check_id: int,
+        status: str,
+        message: str | None,
+        evidence: dict[str, Any] | None,
+    ) -> CheckResult:
+        if status not in VALID_RESULT_STATUSES:
+            raise ValueError(
+                f"Invalid check result status '{status}'. "
+                f"Valid: {sorted(VALID_RESULT_STATUSES)}"
+            )
+        result = CheckResult(
+            run_id=run_id,
+            task_id=task_id,
+            criterion_id=criterion_id,
+            check_id=check_id,
+            status=status,
+            message=message,
+            evidence=evidence,
+        )
+        db.add(result)
+        await db.flush()
+        return result
+
+    async def list_runs(
+        self, db: AsyncSession, task_id: int
+    ) -> list[VerificationRun]:
+        result = await db.execute(
+            select(VerificationRun)
+            .where(VerificationRun.task_id == task_id)
+            .order_by(VerificationRun.id.asc())
+        )
+        return list(result.scalars().all())
+
+    async def get_run(
+        self, db: AsyncSession, task_id: int, run_id: int
+    ) -> VerificationRun | None:
+        result = await db.execute(
+            select(VerificationRun).where(
+                VerificationRun.id == run_id,
+                VerificationRun.task_id == task_id,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_run_results(
+        self, db: AsyncSession, task_id: int, run_id: int
+    ) -> list[CheckResult]:
+        """Return results for one run, explicitly scoped to its task.
+
+        Both keys are enforced so the function cannot be reused to
+        read another task's results by run id alone.
+        """
+        result = await db.execute(
+            select(CheckResult)
+            .where(
+                CheckResult.run_id == run_id,
+                CheckResult.task_id == task_id,
+            )
+            .order_by(CheckResult.id.asc())
+        )
+        return list(result.scalars().all())
+
+    # ----------------------------------------------------------
     # Internals
     # ----------------------------------------------------------
 
@@ -350,14 +466,19 @@ class VerificationService:
     ) -> VerificationCheck:
         method = item.get("method")
         validate_check_method(method)
+        method = canonical_method(method)
         weight = item.get("weight")
         if weight is not None and weight < 0:
             raise ValueError("Check weight must be >= 0.")
+        target_ref = item.get("target_ref")
+        if target_ref is not None:
+            target_ref = self._normalize_target_ref(target_ref)
         check = VerificationCheck(
             task_id=task_id,
             criterion_id=criterion_id,
             description=item["description"],
             method=method,
+            target_ref=target_ref,
             is_mandatory=item.get("is_mandatory", True),
             weight=weight,
             expected_result=item.get("expected_result"),
@@ -366,6 +487,30 @@ class VerificationService:
         db.add(check)
         await db.flush()
         return check
+
+    @staticmethod
+    def _normalize_target_ref(target_ref: Any) -> str:
+        """Validate a check target without touching the filesystem.
+
+        Targets must be project-relative paths. Absolute paths and
+        parent-directory escapes are rejected so stored targets can
+        never steer the runner outside the project root.
+        """
+        text = str(target_ref).strip()
+        if not text:
+            raise ValueError("target_ref must not be empty.")
+        from pathlib import Path as _Path
+
+        candidate = _Path(text)
+        if candidate.is_absolute():
+            raise ValueError(
+                "target_ref must be a project-relative path."
+            )
+        if ".." in candidate.parts:
+            raise ValueError(
+                "target_ref must not contain parent-directory escapes."
+            )
+        return text
 
     async def _update_check(
         self,
@@ -393,7 +538,14 @@ class VerificationService:
             check.description = item["description"]
         if "method" in item and item["method"] is not None:
             validate_check_method(item["method"])
-            check.method = item["method"]
+            check.method = canonical_method(item["method"])
+        if "target_ref" in item:
+            raw_target = item["target_ref"]
+            check.target_ref = (
+                None
+                if raw_target is None
+                else self._normalize_target_ref(raw_target)
+            )
         if "is_mandatory" in item:
             check.is_mandatory = item["is_mandatory"]
         if "weight" in item:

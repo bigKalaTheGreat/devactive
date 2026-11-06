@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+from typing import Any
+
 from app.tools.syntax_validator.runner import (
     ExternalToolRunner,
 )
-from pathlib import Path
-from typing import Any
 
 from app.tools.syntax_validator.base import (
     SyntaxLanguageValidator,
@@ -39,14 +41,25 @@ class RustSyntaxValidator(
                 "the Rust compiler (rustc)."
             )
 
-        result = ExternalToolRunner.run(
-            rustc,
-            [
-                "--emit=metadata",
-                str(path),
-            ],
-            timeout=20,
-        )
+        # Emit metadata into an isolated temp dir so validation never
+        # drops .rmeta artifacts into the project or server directory.
+        # --crate-type=lib: a bare .rs file is otherwise treated as a
+        # binary crate and rejected for lacking `main`, which is a
+        # build concern, not a syntax error.
+        with tempfile.TemporaryDirectory(
+            prefix="devactive-rust-"
+        ) as temp_dir:
+            result = ExternalToolRunner.run(
+                rustc,
+                [
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "-o",
+                    str(Path(temp_dir) / "out.rmeta"),
+                    str(path),
+                ],
+                timeout=20,
+            )
 
         if result.returncode == 0:
             return {

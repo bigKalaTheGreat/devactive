@@ -195,7 +195,7 @@ async def test_create_task_with_nested_checklist():
                                 },
                                 {
                                     "description": "Review expiry handling",
-                                    "method": "file_diff",
+                                    "method": "file_presence",
                                     "is_mandatory": False,
                                     "weight": 0.3,
                                 },

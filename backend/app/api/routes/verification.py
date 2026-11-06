@@ -14,10 +14,19 @@ from app.users.types import BaseUser
 from app.verification.schemas import (
     ChecklistUpsert,
     CriterionResponse,
+    RunCreate,
+    RunDetailResponse,
+    RunResponse,
     TaskCreate,
     TaskDetailResponse,
     TaskResponse,
 )
+from app.core.config import settings
+from app.verification.projects import (
+    ProjectNotAuthorizedError,
+    resolve_authorized_root,
+)
+from app.verification.runner import evaluate_check
 from app.verification.service import (
     FrozenCriterionError,
     verification_service,
@@ -98,6 +107,143 @@ async def upsert_checklist(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return await _task_detail(db, task.id)
+
+
+@router.post(
+    "/tasks/{task_id}/runs",
+    response_model=RunDetailResponse,
+    status_code=201,
+)
+async def start_run(
+    task_id: int,
+    payload: RunCreate,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Evaluate the task checklist against a project directory.
+
+    Read-only: the runner inspects files through the existing
+    read-only tools and never modifies the project, executes code,
+    or calls an AI provider.
+    """
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+
+    try:
+        project_root = resolve_authorized_root(
+            payload.project_root,
+            allowlist=settings.verification_project_roots,
+        )
+    except ProjectNotAuthorizedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    checks = await verification_service.get_checks(db, task.id)
+
+    run = await verification_service.create_run(
+        db, task=task, project_root=project_root
+    )
+
+    for check in checks:
+        outcome = await evaluate_check(
+            run_id=run.id,
+            task_id=task.id,
+            criterion_id=check.criterion_id,
+            check_id=check.id,
+            method=check.method,
+            target_ref=check.target_ref,
+            project_root=project_root,
+        )
+        await verification_service.save_result(
+            db,
+            run_id=run.id,
+            task_id=task.id,
+            criterion_id=check.criterion_id,
+            check_id=check.id,
+            status=outcome.status,
+            message=outcome.message,
+            evidence=outcome.evidence,
+        )
+
+    run = await verification_service.finish_run(db, run)
+    return await _run_detail(db, task.id, run.id)
+
+
+@router.get("/tasks/{task_id}/runs", response_model=list[RunResponse])
+async def list_runs(
+    task_id: int,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+    runs = await verification_service.list_runs(db, task.id)
+    summaries = []
+    for run in runs:
+        results = await verification_service.get_run_results(
+            db, task.id, run.id
+        )
+        summaries.append(_run_summary(run, results))
+    return summaries
+
+
+@router.get(
+    "/tasks/{task_id}/runs/{run_id}",
+    response_model=RunDetailResponse,
+)
+async def get_run(
+    task_id: int,
+    run_id: int,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    task = await verification_service.get_task(db, task_id)
+    _require_owner(task, current_user)
+    run = await verification_service.get_run(db, task.id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return await _run_detail(db, task.id, run.id)
+
+
+def _run_summary(run, results) -> dict:
+    counts = {
+        "total_checks": len(results),
+        "passed_checks": 0,
+        "failed_checks": 0,
+        "blocked_checks": 0,
+        "needs_human_review_checks": 0,
+    }
+    for result in results:
+        if result.status == "pass":
+            counts["passed_checks"] += 1
+        elif result.status == "fail":
+            counts["failed_checks"] += 1
+        elif result.status == "blocked":
+            counts["blocked_checks"] += 1
+        elif result.status == "needs_human_review":
+            counts["needs_human_review_checks"] += 1
+    return {
+        "id": run.id,
+        "task_id": run.task_id,
+        "user_id": run.user_id,
+        "project_root": run.project_root,
+        "status": run.status,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        **counts,
+    }
+
+
+async def _run_detail(db: AsyncSession, task_id: int, run_id: int):
+    run = await verification_service.get_run(db, task_id, run_id)
+    results = await verification_service.get_run_results(
+        db, task_id, run.id
+    )
+    return {
+        **_run_summary(run, results),
+        "results": results,
+    }
 
 
 async def _task_detail(db: AsyncSession, task_id: int):

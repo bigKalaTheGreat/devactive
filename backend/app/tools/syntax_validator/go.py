@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -42,19 +43,26 @@ class GoSyntaxValidator(
                 "Go syntax validation requires the Go toolchain."
             )
 
+        # Direct object output into an isolated temp dir so validation
+        # never drops .o artifacts into the project or server directory.
         try:
-            result = subprocess.run(
-                [
-                    go,
-                    "tool",
-                    "compile",
-                    "-e",
-                    str(path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
+            with tempfile.TemporaryDirectory(
+                prefix="devactive-go-"
+            ) as temp_dir:
+                result = subprocess.run(
+                    [
+                        go,
+                        "tool",
+                        "compile",
+                        "-e",
+                        "-o",
+                        str(Path(temp_dir) / "out.o"),
+                        str(path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
                 "Go syntax validation timed out."
