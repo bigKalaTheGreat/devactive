@@ -89,6 +89,18 @@ class Settings(BaseSettings):
     # Never point this at server configuration directories.
     verification_project_roots: str = ""
 
+    # ------------------------------------------------------------------
+    # Agent Console — supervised execution and correction loop
+    # ------------------------------------------------------------------
+    # The lifecycle controller reuses AgentExecutor through a safe
+    # adapter: executions run one at a time (global lock), inside an
+    # authorized project root, under a wall-clock timeout, with Git
+    # publishing disabled unless explicitly enabled here.
+    agent_execution_timeout_seconds: int = 300
+    agent_publish_enabled: bool = False
+    agent_max_correction_attempts: int = 3
+    agent_correction_budget_seconds: int = 1800
+
     model_config = SettingsConfigDict(
         env_file=str(Path(__file__).resolve().parents[2] / ".env"),
         env_file_encoding="utf-8",

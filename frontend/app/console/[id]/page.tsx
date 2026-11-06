@@ -1,0 +1,625 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import { getToken } from "@/lib/auth/storage";
+import { getMe } from "@/lib/auth/auth";
+import {
+  correctTask,
+  createMemo,
+  decideReview,
+  getTaskStatus,
+  investigateTask,
+  listAttempts,
+  listMemos,
+  listReviews,
+  pendingReviews,
+  planTask,
+  requestReview,
+  startAttempt,
+  verifyAttempt,
+  type Attempt,
+  type Memo,
+  type Review,
+  type TaskStatus,
+} from "@/lib/api/agent-tasks";
+import {
+  getEvaluation,
+  getVerificationTask,
+  type EvaluationDetail,
+  type VerificationTaskDetail,
+} from "@/lib/api/verification";
+
+type Tab =
+  | "overview"
+  | "requirements"
+  | "investigate"
+  | "execution"
+  | "memos"
+  | "verification"
+  | "corrections"
+  | "reviews";
+
+async function fetchWorkspace(token: string, taskId: number) {
+  const [s, a, m, r, me] = await Promise.all([
+    getTaskStatus(token, taskId),
+    listAttempts(token, taskId),
+    listMemos(token, taskId),
+    listReviews(token, taskId),
+    getMe(token).catch(() => null),
+  ]);
+  let verification = null;
+  let evaluation = null;
+  if (s.verification_task_id) {
+    verification = await getVerificationTask(token, s.verification_task_id);
+  }
+  const latest = s.latest_evaluation;
+  const withEval = a.find((x) => x.evaluation_id === latest?.id);
+  if (latest && withEval?.verification_run_id && s.verification_task_id) {
+    evaluation = await getEvaluation(
+      token,
+      s.verification_task_id,
+      withEval.verification_run_id,
+      latest.id,
+    );
+  }
+  return {
+    status: s,
+    attempts: a,
+    memos: m,
+    reviews: r,
+    me,
+    verification,
+    evaluation,
+  };
+}
+
+export default function TaskWorkspacePage() {
+  const params = useParams<{ id: string }>();
+  const router = useRouter();
+  const taskId = Number(params.id);
+  const [status, setStatus] = useState<TaskStatus | null>(null);
+  const [attempts, setAttempts] = useState<Attempt[]>([]);
+  const [memos, setMemos] = useState<Memo[]>([]);
+  const [reviews, setReviews] = useState<Review[]>([]);
+  const [verification, setVerification] =
+    useState<VerificationTaskDetail | null>(null);
+  const [evaluation, setEvaluation] = useState<EvaluationDetail | null>(null);
+  const [tab, setTab] = useState<Tab>("overview");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [currentUserId, setCurrentUserId] = useState<number | null>(null);
+
+  const token = () => getToken();
+
+  const refresh = useCallback(async () => {
+    const t = getToken();
+    if (!t) {
+      router.push("/login");
+      return;
+    }
+    try {
+      const data = await fetchWorkspace(t, taskId);
+      setStatus(data.status);
+      setAttempts(data.attempts);
+      setMemos(data.memos);
+      setReviews(data.reviews);
+      if (data.me) setCurrentUserId(data.me.id);
+      setVerification(data.verification);
+      setEvaluation(data.evaluation);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to load task.");
+    } finally {
+      setLoading(false);
+    }
+  }, [router, taskId]);
+
+  useEffect(() => {
+    const t = getToken();
+    if (!t) {
+      router.push("/login");
+      return;
+    }
+    async function init() {
+      try {
+        const data = await fetchWorkspace(t as string, taskId);
+        setStatus(data.status);
+        setAttempts(data.attempts);
+        setMemos(data.memos);
+        setReviews(data.reviews);
+        if (data.me) setCurrentUserId(data.me.id);
+        setVerification(data.verification);
+        setEvaluation(data.evaluation);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Failed to load task.");
+      } finally {
+        setLoading(false);
+      }
+    }
+    void init();
+  }, [router, taskId]);
+
+  async function run(label: string, fn: (t: string) => Promise<unknown>) {
+    const t = token();
+    if (!t) {
+      router.push("/login");
+      return;
+    }
+    setBusy(label);
+    setError(null);
+    try {
+      await fn(t);
+      setError(null);
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : `${label} failed.`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (loading || !status) {
+    return (
+      <main className="flex min-h-screen items-center justify-center">
+        <p className="text-sm text-gray-500">
+          {loading ? "Loading task…" : "Task not found."}
+        </p>
+      </main>
+    );
+  }
+
+  const latest = status.latest_evaluation;
+  const tabs: Array<[Tab, string]> = [
+    ["overview", "Overview"],
+    ["requirements", "Requirements"],
+    ["investigate", "Investigation"],
+    ["execution", "Execution"],
+    ["memos", "Work memos"],
+    ["verification", "Verification"],
+    ["corrections", "Corrections"],
+    ["reviews", "Human review"],
+  ];
+
+  return (
+    <main className="mx-auto max-w-5xl px-4 py-8">
+      <Link href="/console" className="text-sm text-gray-500 hover:underline">
+        ← All tasks
+      </Link>
+      <div className="mt-2 flex flex-wrap items-center gap-3">
+        <h1 className="text-xl font-semibold">{status.title}</h1>
+        <span className="rounded bg-gray-100 px-2 py-0.5 text-xs">
+          {status.status}
+        </span>
+        {latest && (
+          <span
+            className={`rounded px-2 py-0.5 text-xs font-medium ${
+              latest.decision === "VERIFIED"
+                ? "bg-green-100 text-green-800"
+                : latest.decision === "FAILED"
+                  ? "bg-red-100 text-red-800"
+                  : "bg-yellow-100 text-yellow-800"
+            }`}
+          >
+            {latest.decision ?? "unevaluated"}
+            {latest.score != null && ` · score ${latest.score.toFixed(2)}`}
+            {latest.coverage != null &&
+              ` · coverage ${(latest.coverage * 100).toFixed(0)}%`}
+          </span>
+        )}
+      </div>
+
+      {error && (
+        <p role="alert" className="mt-4 rounded bg-red-50 p-3 text-sm text-red-700">
+          {error}
+        </p>
+      )}
+
+      <nav className="mt-6 flex flex-wrap gap-1 border-b">
+        {tabs.map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setTab(key)}
+            className={`px-3 py-2 text-sm ${
+              tab === key
+                ? "border-b-2 border-black font-medium"
+                : "text-gray-500"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <section className="mt-4">
+        {tab === "overview" && (
+          <div className="space-y-2 text-sm">
+            <p>
+              <strong>Project root:</strong> {status.project_root ?? "—"}
+            </p>
+            <p>
+              <strong>Attempts:</strong> {status.attempts.length} ·
+              <strong> Memos:</strong> {status.memos.length} ·
+              <strong> Corrections:</strong> {status.corrections.length} ·
+              <strong> Reviews:</strong> {status.reviews.length}
+            </p>
+            <p>
+              <strong>Outstanding issues:</strong>{" "}
+              {latest
+                ? `${latest.decision_reason ?? latest.decision}`
+                : "Not yet evaluated."}
+            </p>
+          </div>
+        )}
+
+        {tab === "requirements" && (
+          <div className="space-y-3">
+            {!verification ? (
+              <p className="text-sm text-gray-500">
+                No verification ground truth linked.
+              </p>
+            ) : (
+              verification.criteria.map((c) => (
+                <div key={c.id} className="rounded border p-3 text-sm">
+                  <p className="font-medium">{c.description}</p>
+                  <p className="text-xs text-gray-500">
+                    {c.source_type} · {c.authority} ·{" "}
+                    {c.requirement_class ?? "unclassified"} ·{" "}
+                    {c.is_mandatory ? "mandatory" : "optional"} · {c.status}
+                  </p>
+                  <ul className="mt-1 list-disc pl-5 text-xs">
+                    {c.checks.map((ch) => (
+                      <li key={ch.id}>
+                        {ch.description} ({ch.method})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {tab === "investigate" && (
+          <div className="space-y-3">
+            <div className="flex gap-2">
+              <button
+                disabled={!!busy}
+                onClick={() => void run("Investigating…", (t) => investigateTask(t, taskId))}
+                className="rounded bg-black px-3 py-1.5 text-sm text-white disabled:opacity-50"
+              >
+                {busy ?? "Run investigation"}
+              </button>
+              <button
+                disabled={!!busy}
+                onClick={() => void run("Planning…", (t) => planTask(t, taskId))}
+                className="rounded border px-3 py-1.5 text-sm disabled:opacity-50"
+              >
+                Generate plan
+              </button>
+            </div>
+            <pre className="overflow-auto rounded bg-gray-50 p-3 text-xs">
+              {JSON.stringify(
+                { investigation: status.investigation, plan: status.plan },
+                null,
+                2,
+              )}
+            </pre>
+          </div>
+        )}
+
+        {tab === "execution" && (
+          <div className="space-y-3">
+            <button
+              disabled={!!busy}
+              onClick={() => void run("Executing…", (t) => startAttempt(t, taskId, {}))}
+              className="rounded bg-black px-3 py-1.5 text-sm text-white disabled:opacity-50"
+            >
+              {busy ?? "Start execution attempt"}
+            </button>
+            {attempts.length === 0 ? (
+              <p className="text-sm text-gray-500">No attempts yet.</p>
+            ) : (
+              attempts.map((a) => (
+                <div key={a.id} className="rounded border p-3 text-sm">
+                  <p className="font-medium">
+                    Attempt #{a.attempt_number} ({a.attempt_kind}) — {a.outcome}
+                  </p>
+                  <p className="text-xs text-gray-500">
+                    {a.started_at ?? "—"} → {a.finished_at ?? "—"} · files:{" "}
+                    {(a.files_changed ?? []).join(", ") || "none"}
+                  </p>
+                  {a.error_summary && (
+                    <p className="mt-1 text-xs text-red-700">{a.error_summary}</p>
+                  )}
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      disabled={!!busy}
+                      onClick={() =>
+                        void run("Memo…", (t) => createMemo(t, taskId, a.id))
+                      }
+                      className="rounded border px-2 py-1 text-xs disabled:opacity-50"
+                    >
+                      Generate memo
+                    </button>
+                    <button
+                      disabled={!!busy}
+                      onClick={() =>
+                        void run("Verifying…", (t) => verifyAttempt(t, taskId, a.id))
+                      }
+                      className="rounded border px-2 py-1 text-xs disabled:opacity-50"
+                    >
+                      Verify
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {tab === "memos" && (
+          <div className="space-y-3">
+            {memos.length === 0 ? (
+              <p className="text-sm text-gray-500">No work memos yet.</p>
+            ) : (
+              memos.map((m) => (
+                <MemoCard key={m.id} memoId={m.id} taskId={taskId} />
+              ))
+            )}
+          </div>
+        )}
+
+        {tab === "verification" && (
+          <VerificationPanel evaluation={evaluation} />
+        )}
+
+        {tab === "corrections" && (
+          <div className="space-y-3">
+            <button
+              disabled={!!busy}
+              onClick={() => void run("Correcting…", (t) => correctTask(t, taskId, {}))}
+              className="rounded bg-black px-3 py-1.5 text-sm text-white disabled:opacity-50"
+            >
+              {busy ?? "Run correction cycle"}
+            </button>
+            {status.corrections.length === 0 ? (
+              <p className="text-sm text-gray-500">No correction cycles yet.</p>
+            ) : (
+              status.corrections.map((c) => (
+                <div key={c.id} className="rounded border p-3 text-sm">
+                  <p className="font-medium">
+                    Cycle #{c.retry_number} — {c.stop_reason}
+                  </p>
+                  <p className="text-xs text-gray-500">
+                    parent attempt {c.parent_attempt_id ?? "—"} → correction{" "}
+                    {c.correction_attempt_id ?? "—"} · evaluation{" "}
+                    {c.evaluation_id ?? "—"}
+                  </p>
+                  {c.detail && <p className="mt-1 text-xs">{c.detail}</p>}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {tab === "reviews" && (
+          <ReviewSection
+            taskId={taskId}
+            reviews={reviews}
+            currentUserId={currentUserId}
+            onAction={(label, fn) => void run(label, fn)}
+            busy={!!busy}
+          />
+        )}
+      </section>
+    </main>
+  );
+}
+
+function MemoCard({ memoId, taskId }: { memoId: number; taskId: number }) {
+  const [memo, setMemo] = useState<Memo | null>(null);
+  useEffect(() => {
+    const t = getToken();
+    if (!t) return;
+    import("@/lib/api/agent-tasks").then(({ listMemos }) =>
+      listMemos(t, taskId).then((all) =>
+        setMemo(all.find((x) => x.id === memoId) ?? null),
+      ),
+    );
+  }, [memoId, taskId]);
+  if (!memo) return <p className="text-xs text-gray-500">Loading memo…</p>;
+  return (
+    <div className="rounded border p-3 text-sm">
+      <p className="font-medium">
+        Memo for attempt #{memo.attempt_id} ({memo.generated_by})
+      </p>
+      {memo.verification_summary && (
+        <p className="text-xs text-gray-600">
+          Verification:{" "}
+          {JSON.stringify(memo.verification_summary)}
+        </p>
+      )}
+      <p className="mt-2 whitespace-pre-wrap text-xs">
+        {memo.implementation_performed}
+      </p>
+      {(memo.errors?.length ?? 0) > 0 && (
+        <p className="mt-1 text-xs text-red-700">
+          Errors: {JSON.stringify(memo.errors)}
+        </p>
+      )}
+      {(memo.outstanding_issues?.length ?? 0) > 0 && (
+        <p className="mt-1 text-xs">
+          Outstanding: {JSON.stringify(memo.outstanding_issues)}
+        </p>
+      )}
+      {memo.memo_generation_error && (
+        <p className="mt-1 text-xs text-yellow-700">
+          Summary fallback: {memo.memo_generation_error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function VerificationPanel({
+  evaluation,
+}: {
+  evaluation: EvaluationDetail | null;
+}) {
+  if (!evaluation) {
+    return (
+      <p className="text-sm text-gray-500">
+        No evaluation yet. Verify an attempt to populate this panel.
+      </p>
+    );
+  }
+  return (
+    <div className="space-y-3 text-sm">
+      <div className="rounded border p-3">
+        <p className="font-medium">
+          {evaluation.decision}{" "}
+          <span className="font-normal text-gray-500">
+            ({evaluation.decision_reason})
+          </span>
+        </p>
+        <p className="text-xs">
+          score {evaluation.score ?? "—"} · coverage{" "}
+          {evaluation.coverage != null
+            ? `${(evaluation.coverage * 100).toFixed(0)}%`
+            : "—"}{" "}
+          · policy {evaluation.policy_version}
+        </p>
+      </div>
+      {evaluation.criterion_evaluations.map((c) => (
+        <div key={c.id} className="rounded border p-3">
+          <p className="font-medium">
+            Criterion #{c.criterion_id} — {c.outcome}
+          </p>
+          <p className="text-xs text-gray-500">
+            {c.requirement_class_used} · {c.mandatory ? "mandatory" : "optional"} ·
+            weight {c.weight_used ?? "default"}
+          </p>
+          {c.reason && <p className="mt-1 text-xs">{c.reason}</p>}
+        </div>
+      ))}
+      {(evaluation.excluded_criteria?.length ?? 0) > 0 && (
+        <div className="rounded border p-3">
+          <p className="font-medium">Excluded criteria</p>
+          <ul className="list-disc pl-5 text-xs">
+            {evaluation.excluded_criteria!.map((x) => (
+              <li key={x.criterion_id}>
+                #{x.criterion_id} — {x.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReviewSection({
+  taskId,
+  reviews,
+  currentUserId,
+  onAction,
+  busy,
+}: {
+  taskId: number;
+  reviews: Review[];
+  currentUserId: number | null;
+  onAction: (label: string, fn: (t: string) => Promise<unknown>) => void;
+  busy: boolean;
+}) {
+  const [comment, setComment] = useState("");
+  return (
+    <div className="space-y-3">
+      <div className="flex gap-2">
+        <input
+          value={comment}
+          onChange={(e) => setComment(e.target.value)}
+          placeholder="Review request comment (optional)"
+          className="flex-1 rounded border px-2 py-1.5 text-sm"
+        />
+        <button
+          disabled={busy}
+          onClick={() =>
+            onAction("Requesting…", (t) =>
+              requestReview(t, taskId, { comment }),
+            )
+          }
+          className="rounded bg-black px-3 py-1.5 text-sm text-white disabled:opacity-50"
+        >
+          Request review
+        </button>
+      </div>
+      <PendingQueue />
+      {reviews.length === 0 ? (
+        <p className="text-sm text-gray-500">No reviews yet.</p>
+      ) : (
+        reviews.map((r) => (
+          <div key={r.id} className="rounded border p-3 text-sm">
+            <p className="font-medium">
+              Review #{r.id} — {r.status}
+              {r.decision ? ` (${r.decision})` : ""}
+            </p>
+            {r.comment && <p className="text-xs">{r.comment}</p>}
+            {r.status === "pending" &&
+              currentUserId !== null &&
+              r.requested_by_user_id !== currentUserId && (
+                <div className="mt-2 flex gap-2">
+                  {(["approved", "rejected", "corrections_requested"] as const).map(
+                    (d) => (
+                      <button
+                        key={d}
+                        disabled={busy}
+                        onClick={() =>
+                          onAction(`Deciding…`, (t) =>
+                            decideReview(t, r.id, { decision: d }),
+                          )
+                        }
+                        className="rounded border px-2 py-1 text-xs disabled:opacity-50"
+                      >
+                        {d}
+                      </button>
+                    ),
+                  )}
+                </div>
+              )}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+function PendingQueue() {
+  const [items, setItems] = useState<
+    Array<{
+      id: number;
+      task_title: string | null;
+      evaluation_decision: string | null;
+      comment: string | null;
+    }>
+  >([]);
+  useEffect(() => {
+    const t = getToken();
+    if (!t) return;
+    pendingReviews(t).then(setItems).catch(() => setItems([]));
+  }, []);
+  if (items.length === 0) return null;
+  return (
+    <div className="rounded border border-yellow-300 p-3 text-sm">
+      <p className="font-medium">Reviews awaiting your decision</p>
+      <ul className="list-disc pl-5 text-xs">
+        {items.map((i) => (
+          <li key={i.id}>
+            #{i.id} {i.task_title} — {i.evaluation_decision}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
