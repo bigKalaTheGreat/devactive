@@ -1,0 +1,215 @@
+"""Pydantic schemas for Stage 1 verification foundation."""
+
+from datetime import datetime
+
+from pydantic import BaseModel, Field, model_validator
+
+
+# -------------------------------------------------------------------
+# Shared vocabularies (mirrored in service.py validation)
+# -------------------------------------------------------------------
+
+SOURCE_TYPES = (
+    "user_requirement",
+    "acceptance_criteria",
+    "contract",
+    "spec",
+    "test",
+    "documentation",
+    "implementation_behavior",
+    "agent_suggestion",
+)
+
+AUTHORITIES = ("authoritative", "supporting", "agent_proposed")
+
+CRITERION_STATUSES = ("proposed", "approved")
+
+CHECK_METHODS = (
+    "test",
+    "build",
+    "static_analysis",
+    "runtime_check",
+    "api_check",
+    "db_check",
+    "file_diff",
+    "human_judgment",
+    "manual",
+    "documentation_check",
+)
+
+
+# -------------------------------------------------------------------
+# Create inputs
+# -------------------------------------------------------------------
+
+
+class CheckCreate(BaseModel):
+    id: int | None = None
+    description: str = Field(..., min_length=1)
+    method: str = Field(..., max_length=50)
+    is_mandatory: bool = True
+    weight: float | None = Field(default=None, ge=0)
+    expected_result: str | None = None
+    evidence_required: str | None = None
+
+
+class CriterionCreate(BaseModel):
+    id: int | None = None
+    description: str = Field(..., min_length=1)
+    source_type: str = Field(..., max_length=50)
+    source_ref: str | None = Field(default=None, max_length=512)
+    authority: str = Field(default="supporting", max_length=20)
+    is_mandatory: bool = True
+    status: str = Field(default="proposed", max_length=20)
+    checks: list[CheckCreate] = Field(default_factory=list)
+
+
+class TaskCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=500)
+    objective: str | None = None
+    constraints: str | None = None
+    original_request: str | None = None
+    task_type: str = Field(default="general", max_length=50)
+    conversation_id: int | None = None
+    criteria: list[CriterionCreate] = Field(default_factory=list)
+
+
+class CheckUpsert(BaseModel):
+    """One check within a checklist upsert.
+
+    Carrying an ``id`` updates the existing check (partial fields
+    allowed). Without an ``id`` a new check is created and
+    ``description``/``method`` are required.
+    """
+
+    id: int | None = None
+    description: str | None = Field(default=None, min_length=1)
+    method: str | None = Field(default=None, max_length=50)
+    is_mandatory: bool | None = None
+    weight: float | None = Field(default=None, ge=0)
+    expected_result: str | None = None
+    evidence_required: str | None = None
+
+    @model_validator(mode="after")
+    def _require_create_fields(self):
+        if self.id is None:
+            missing = [
+                name
+                for name, value in (
+                    ("description", self.description),
+                    ("method", self.method),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(
+                    "New checks (no id provided) require: "
+                    + ", ".join(missing)
+                    + "."
+                )
+        return self
+
+
+class CriterionUpsert(BaseModel):
+    """One criterion within a checklist upsert.
+
+    Carrying an ``id`` updates the existing criterion (partial fields
+    allowed). Without an ``id`` a new criterion is created and
+    ``description``/``source_type`` are required.
+    """
+
+    id: int | None = None
+    description: str | None = Field(default=None, min_length=1)
+    source_type: str | None = Field(default=None, max_length=50)
+    source_ref: str | None = Field(default=None, max_length=512)
+    authority: str | None = Field(default=None, max_length=20)
+    is_mandatory: bool | None = None
+    status: str | None = Field(default=None, max_length=20)
+    checks: list[CheckUpsert] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_create_fields(self):
+        if self.id is None:
+            missing = [
+                name
+                for name, value in (
+                    ("description", self.description),
+                    ("source_type", self.source_type),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(
+                    "New criteria (no id provided) require: "
+                    + ", ".join(missing)
+                    + "."
+                )
+        return self
+
+
+class ChecklistUpsert(BaseModel):
+    """Persist or update the generated checklist for a task.
+
+    Items carrying an ``id`` update the existing row (only when it
+    belongs to this task and is not frozen). Items without an ``id``
+    are created. Nothing is deleted by omission in Stage 1.
+    """
+
+    criteria: list[CriterionUpsert] = Field(..., min_length=1)
+
+
+# -------------------------------------------------------------------
+# Responses
+# -------------------------------------------------------------------
+
+
+class CheckResponse(BaseModel):
+    id: int
+    task_id: int
+    criterion_id: int
+    description: str
+    method: str
+    is_mandatory: bool
+    weight: float | None
+    expected_result: str | None
+    evidence_required: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class CriterionResponse(BaseModel):
+    id: int
+    task_id: int
+    description: str
+    source_type: str
+    source_ref: str | None
+    authority: str
+    is_mandatory: bool
+    status: str
+    created_at: datetime
+    updated_at: datetime
+    checks: list[CheckResponse] = Field(default_factory=list)
+
+    model_config = {"from_attributes": True}
+
+
+class TaskResponse(BaseModel):
+    id: int
+    user_id: int
+    conversation_id: int | None
+    title: str
+    objective: str | None
+    constraints: str | None
+    original_request: str | None
+    task_type: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class TaskDetailResponse(TaskResponse):
+    criteria: list[CriterionResponse] = Field(default_factory=list)

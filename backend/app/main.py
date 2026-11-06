@@ -12,6 +12,7 @@ from app.api.routes import users
 from app.api.routes import conversations
 from app.api.routes import messages
 from app.api.routes import experiences, knowledge
+from app.api.routes import verification
 from app.tools.loader import load_tools
 
 
@@ -54,6 +55,7 @@ app.include_router(conversations.router)
 app.include_router(messages.router)
 app.include_router(experiences.router)
 app.include_router(knowledge.router)
+app.include_router(verification.router)
 
 
 

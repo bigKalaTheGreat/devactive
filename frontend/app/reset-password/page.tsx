@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 
 import {
   clearFragment,
@@ -17,6 +17,7 @@ import {
 } from "../../components/auth/AuthCard";
 
 export default function ResetPasswordPage() {
+  const tokenReadRef = useRef(false);
   const [tokenState, setTokenState] = useState<{
     token: string | null;
     ready: boolean;
@@ -29,11 +30,16 @@ export default function ResetPasswordPage() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    // One-shot read of the external URL fragment on mount. The fragment
-    // is stripped immediately so the token leaves the visible
-    // URL/history (no render cascade beyond the mount sync).
+    // Prevent React Strict Mode from consuming the URL fragment twice.
+    if (tokenReadRef.current) {
+      return;
+    }
+
+    tokenReadRef.current = true;
+
     const value = readFragmentToken();
 
+    // Remove the token from the visible URL after reading it.
     clearFragment();
 
     // eslint-disable-next-line react-hooks/set-state-in-effect
