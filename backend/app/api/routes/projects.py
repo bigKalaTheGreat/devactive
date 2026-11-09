@@ -48,6 +48,7 @@ class ProjectResponse(BaseModel):
     technologies: list[str] | None
     markers: list[str] | None
     status: str
+    device_active: bool
     authorized_at: str | None
     revoked_at: str | None
     created_at: str
@@ -59,6 +60,27 @@ class AuthorizationRecordResponse(BaseModel):
     action: str
     reason: str | None
     created_at: str
+
+
+async def _device_active(db, device_id: int) -> bool:
+    from sqlalchemy import select
+
+    from app.database.models import Device
+
+    device = (
+        await db.execute(select(Device).where(Device.id == device_id))
+    ).scalar_one_or_none()
+    return (
+        device is not None
+        and device.status == device_service.DEVICE_ACTIVE
+    )
+
+
+async def _shape_owned(db, project) -> dict:
+    """Project shape plus the reporting device's live status."""
+    base = _shape(project)
+    base["device_active"] = await _device_active(db, project.device_id)
+    return base
 
 
 def _shape(project) -> dict:
@@ -130,7 +152,7 @@ async def register_project(
             else 400
         )
         raise HTTPException(status_code=status, detail=message) from exc
-    return _shape(project)
+    return await _shape_owned(db, project)
 
 
 @router.get("", response_model=list[ProjectResponse])
@@ -141,7 +163,7 @@ async def list_projects(
     projects = await device_service.list_projects(
         db, user_id=current_user.id
     )
-    return [_shape(project) for project in projects]
+    return [await _shape_owned(db, project) for project in projects]
 
 
 @router.post("/sync", response_model=ProjectResponse, status_code=201)
@@ -174,7 +196,7 @@ async def sync_project(
             else 400
         )
         raise HTTPException(status_code=status, detail=message) from exc
-    return _shape(project)
+    return await _shape_owned(db, project)
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)
@@ -184,7 +206,7 @@ async def get_project(
     db: AsyncSession = Depends(get_database),
 ):
     project = await _owned_project(db, current_user.id, project_id)
-    return _shape(project)
+    return await _shape_owned(db, project)
 
 
 @router.post(
@@ -208,7 +230,7 @@ async def authorize_project(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except device_service.ProjectError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _shape(project)
+    return await _shape_owned(db, project)
 
 
 @router.post("/{project_id}/revoke", response_model=ProjectResponse)
@@ -228,7 +250,7 @@ async def revoke_project(
         )
     except device_service.ProjectError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _shape(project)
+    return await _shape_owned(db, project)
 
 
 @router.get(

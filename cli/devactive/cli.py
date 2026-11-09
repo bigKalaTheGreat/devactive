@@ -124,6 +124,18 @@ def build_parser() -> argparse.ArgumentParser:
         "ack", help="Acknowledge a claimed task after reading it."
     )
     tasks_ack.add_argument("task_id", help="Delivery ID.")
+    tasks_exec = tasks_sub.add_parser(
+        "exec", help="Approve and run a supervised local snapshot."
+    )
+    tasks_exec.add_argument("task_id", help="Delivery ID.")
+    tasks_report = tasks_sub.add_parser(
+        "report", help="Submit a stored execution result."
+    )
+    tasks_report.add_argument("task_id", help="Delivery ID.")
+    tasks_propose = tasks_sub.add_parser(
+        "propose", help="Request a preview-only fix proposal."
+    )
+    tasks_propose.add_argument("task_id", help="Delivery ID.")
     return parser
 
 
@@ -743,6 +755,477 @@ def cmd_tasks_status(task_id: str) -> int:
     return 0
 
 
+def _report_outcome(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    delivery_id: int,
+    record: dict,
+    result: dict,
+) -> bool:
+    """Submit one terminal outcome; never re-executes anything."""
+    import uuid as uuid_module
+
+    from devactive import execution as exec_mod
+    from devactive.api import submit_execution as api_submit
+
+    if not record.get("report_key"):
+        record["report_key"] = uuid_module.uuid4().hex
+    record["result"] = result
+    record["reported"] = False
+    record["report_id"] = None
+    exec_mod.save_record(record)
+    payload = {
+        "status": result["status"],
+        "idempotency_key": record["report_key"],
+        "exit_code": result.get("exit_code"),
+        "duration_s": result.get("duration_s"),
+        "summary": f"supervised snapshot for delivery #{delivery_id}",
+        "changed_files": result.get("changed_files") or [],
+        "output_excerpt": result.get("output"),
+        "failure_reason": result.get("reason"),
+    }
+    try:
+        body = api_submit(
+            api_url, device_uuid, secret, delivery_id, payload
+        )
+    except ApiError as exc:
+        print(
+            f"reporting pending ({exc}); result kept locally — "
+            f"retry with `devactive tasks report {delivery_id}`."
+        )
+        return False
+    record["reported"] = True
+    record["report_id"] = body.get("id")
+    exec_mod.save_record(record)
+    print(f"reported execution #{body.get('id')}.")
+    return True
+
+
+PROPOSE_FILE_KINDS = (
+    "inspect_source",
+    "inspect_dependency",
+    "inspect_migration",
+)
+PROPOSE_MAX_FILE_CHARS = 10_000
+
+
+def cmd_tasks_propose(task_id: str) -> int:
+    """Request a preview-only fix proposal; acceptance never applies it."""
+    import os
+
+    from devactive import execution as exec_mod
+    from devactive.api import (
+        get_delivery as api_get_delivery,
+        request_proposal as api_request_proposal,
+    )
+
+    try:
+        delivery_id = int(task_id)
+    except ValueError:
+        print(f"error: invalid task ID: {task_id}", file=sys.stderr)
+        return 2
+    config = load_config()
+    creds = _require_device(config)
+    if creds is None:
+        return 1
+    device_uuid, secret = creds
+    api_url = config.get("api_url", "")
+    try:
+        item = api_get_delivery(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if item.get("status") not in ("claimed", "delivered"):
+        print(
+            f"error: #{delivery_id} is {item.get('status')}; only a "
+            "claimed task can be proposed for (run `devactive tasks "
+            "poll` first).",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        bundle = exec_mod.validate_bundle(
+            item.get("instructions"),
+            delivery_id=delivery_id,
+            experience_id=item.get("experience_id"),
+        )
+    except exec_mod.ExecutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    try:
+        project = exec_mod.fetch_authorized_project(
+            api_url, device_uuid, secret, int(item.get("managed_project_id"))
+        )
+        root = exec_mod.resolve_project_root(
+            registered_local_path=str(project.get("local_path") or ""),
+            scan_roots=[str(r) for r in (config.get("scan_roots") or [])],
+        )
+    except exec_mod.ExecutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    wanted: list[str] = []
+    for step in bundle["steps"]:
+        if step.get("kind") in PROPOSE_FILE_KINDS and step.get("path"):
+            if step["path"] not in wanted:
+                wanted.append(step["path"])
+    if not wanted:
+        print("error: no file targets in the instruction bundle.",
+              file=sys.stderr)
+        return 1
+    if len(wanted) > 30:
+        print("error: bundle selects more than 30 files; refusing.",
+              file=sys.stderr)
+        return 1
+    files: list[dict] = []
+    for rel in wanted:
+        try:
+            target = exec_mod._resolve_step_target(root, rel)
+        except exec_mod.ExecutionError as exc:
+            print(f"warning: skipping {rel}: {exc}")
+            continue
+        if not os.path.isfile(target) or os.path.isdir(target):
+            print(f"warning: skipping {rel}: not a regular file")
+            continue
+        if os.path.getsize(target) > PROPOSE_MAX_FILE_CHARS:
+            print(f"warning: skipping {rel}: exceeds 10 KB")
+            continue
+        with open(target, "rb") as fh:
+            raw = fh.read(PROPOSE_MAX_FILE_CHARS + 1)
+        if len(raw) > PROPOSE_MAX_FILE_CHARS or b"\x00" in raw[:8192]:
+            print(f"warning: skipping {rel}: not plain text")
+            continue
+        files.append(
+            {"path": rel, "content": raw.decode("utf-8", errors="replace")}
+        )
+    if not files:
+        print("error: no readable files selected.", file=sys.stderr)
+        return 1
+    print(f"proposing from {len(files)} file(s):")
+    for entry in files:
+        print(f"  {entry['path']} ({len(entry['content'])} chars)")
+    print("Only a preview will be generated. No files will be modified.")
+    try:
+        answer = input(f"Type PROPOSE {delivery_id} to request: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nnot requested.")
+        return 1
+    if answer.strip() != f"PROPOSE {delivery_id}":
+        print("not requested; nothing was sent.")
+        return 1
+    try:
+        proposal = api_request_proposal(
+            api_url, device_uuid, secret, delivery_id, files
+        )
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"proposal: {proposal.get('summary') or '(no summary)'}")
+    for entry in proposal.get("files", []):
+        print(f"--- {entry.get('path')} "
+              f"(sha {str(entry.get('original_sha256'))[:12]} -> "
+              f"{str(entry.get('proposed_sha256'))[:12]})")
+        diff = exec_mod.redact_secrets(str(entry.get("diff") or ""))
+        print(diff[:6000])
+        if entry.get("truncated"):
+            print("(diff truncated)")
+        proposed = exec_mod.redact_secrets(
+            str(entry.get("proposed_content") or "")
+        )
+        if proposed:
+            print(f"--- proposed {entry.get('path')} ---")
+            print(proposed[:6000])
+            if len(proposed) > 6000:
+                print("(proposed content truncated)")
+    try:
+        verdict = input(
+            f"Type ACCEPT {delivery_id} to approve for a future apply "
+            "stage (no files modified now): "
+        )
+    except (EOFError, KeyboardInterrupt):
+        print("\ndeclined; nothing was modified.")
+        return 1
+    accepted = verdict.strip() == f"ACCEPT {delivery_id}"
+    record = exec_mod.load_record(delivery_id) or exec_mod._blank_record(
+        delivery_id, int(item.get("managed_project_id"))
+    )
+    record["proposal"] = {
+        "summary": proposal.get("summary"),
+        "files": [
+            {
+                "path": e.get("path"),
+                "original_sha256": e.get("original_sha256"),
+                "proposed_sha256": e.get("proposed_sha256"),
+            }
+            for e in proposal.get("files", [])
+        ],
+        "accepted": accepted,
+    }
+    exec_mod.save_record(record)
+    print("accepted for a future apply stage; no files were modified."
+          if accepted else "declined; nothing was modified.")
+    return 0
+
+
+def cmd_tasks_report(task_id: str) -> int:
+    """Retry submitting a stored terminal outcome (no re-execution)."""
+    from devactive import execution as exec_mod
+
+    try:
+        delivery_id = int(task_id)
+    except ValueError:
+        print(f"error: invalid task ID: {task_id}", file=sys.stderr)
+        return 2
+    config = load_config()
+    creds = _require_device(config)
+    if creds is None:
+        return 1
+    device_uuid, secret = creds
+    record = exec_mod.load_record(delivery_id)
+    if record is None or record.get("result") is None:
+        print(
+            f"error: no stored execution result for #{task_id} "
+            "(run `devactive tasks exec` first).",
+            file=sys.stderr,
+        )
+        return 1
+    if record["state"] not in exec_mod.TERMINAL:
+        print(
+            f"error: #{delivery_id} is {record['state']}; only a "
+            "terminal outcome can be reported.",
+            file=sys.stderr,
+        )
+        return 1
+    if record.get("reported"):
+        print(f"#{delivery_id} already reported.")
+        return 0
+    ok = _report_outcome(
+        config.get("api_url", ""),
+        device_uuid,
+        secret,
+        delivery_id,
+        record,
+        record["result"],
+    )
+    return 0 if ok else 1
+
+
+def cmd_tasks_exec(task_id: str) -> int:
+    from devactive import execution as exec_mod
+    from devactive.api import get_delivery as api_get_delivery
+
+    try:
+        delivery_id = int(task_id)
+    except ValueError:
+        print(f"error: invalid task ID: {task_id}", file=sys.stderr)
+        return 2
+    config = load_config()
+    creds = _require_device(config)
+    if creds is None:
+        return 1
+    device_uuid, secret = creds
+    api_url = config.get("api_url", "")
+    try:
+        item = api_get_delivery(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    status = item.get("status")
+    if status not in ("claimed", "delivered"):
+        print(
+            f"error: #{delivery_id} is {status}; only a claimed task "
+            "can be executed (run `devactive tasks poll` first).",
+            file=sys.stderr,
+        )
+        return 1
+    project_id = int(item.get("managed_project_id"))
+    bundle = None
+    envelope = item.get("instructions")
+    if isinstance(envelope, dict) and envelope.get("status") == "ready":
+        try:
+            bundle = exec_mod.validate_bundle(
+                envelope,
+                delivery_id=delivery_id,
+                experience_id=item.get("experience_id"),
+            )
+        except exec_mod.ExecutionError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    prior = exec_mod.load_record(delivery_id)
+    history: list = []
+    if prior is not None:
+        if prior["state"] == "executing":
+            prior = exec_mod.transition(
+                prior, "interrupted",
+                reason="CLI ended while executing; fresh approval required.",
+            )
+            exec_mod.save_record(prior)
+            print(
+                f"warning: previous run of #{delivery_id} was "
+                "interrupted. A fresh approval is required; nothing "
+                "will be replayed."
+            )
+            history = prior["history"]
+        elif prior["state"] in ("approved",):
+            print(
+                f"error: #{delivery_id} already has an active "
+                f"{prior['state']} execution record; refusing a "
+                "duplicate.",
+                file=sys.stderr,
+            )
+            return 1
+        else:
+            history = prior.get("history", [])
+    try:
+        project = exec_mod.fetch_authorized_project(
+            api_url, device_uuid, secret, project_id
+        )
+        root = exec_mod.resolve_project_root(
+            registered_local_path=str(project.get("local_path") or ""),
+            scan_roots=[str(r) for r in (config.get("scan_roots") or [])],
+        )
+    except exec_mod.ExecutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    record = exec_mod._blank_record(delivery_id, project_id)
+    record["history"] = history
+    exec_mod.save_record(record)
+    record = exec_mod.transition(record, "awaiting_approval")
+    exec_mod.save_record(record)
+    _show_delivery(item)
+    print(f"project root: {root}")
+    if bundle is not None:
+        print(
+            f"Instruction bundle v1: {len(bundle['steps'])} read-only "
+            "step(s). File contents are inspected, never modified, "
+            "executed, or installed."
+        )
+    else:
+        print(
+            "Only a read-only change snapshot will run. Free-form task "
+            "instructions are never executed as commands."
+        )
+    try:
+        answer = input(f"Type APPROVE {delivery_id} to proceed: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nnot approved.")
+        record = exec_mod.transition(record, "cancelled", reason="no approval")
+        exec_mod.save_record(record)
+        return 1
+    if answer.strip() != f"APPROVE {delivery_id}":
+        print("not approved; nothing was executed.")
+        record = exec_mod.transition(record, "cancelled", reason="approval declined")
+        exec_mod.save_record(record)
+        return 1
+    record = exec_mod.transition(record, "approved")
+    exec_mod.save_record(record)
+    try:
+        exec_mod.fetch_authorized_project(
+            api_url, device_uuid, secret, project_id
+        )
+    except exec_mod.ExecutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        record = exec_mod.transition(record, "cancelled", reason=str(exc))
+        exec_mod.save_record(record)
+        return 1
+    record = exec_mod.transition(record, "executing")
+    exec_mod.save_record(record)
+    if bundle is not None:
+        try:
+            outcome = exec_mod.run_bundle(
+                root=root, bundle=bundle, record=record
+            )
+        except KeyboardInterrupt:
+            record = exec_mod.transition(
+                record, "cancelled", reason="interrupted by user"
+            )
+            exec_mod.save_record(record)
+            print("\ncancelled.")
+            _report_outcome(
+                api_url, device_uuid, secret, delivery_id, record,
+                {"status": "cancelled", "reason": "interrupted by user",
+                 "changed_files": []},
+            )
+            return 1
+        if outcome["status"] != "completed":
+            record = exec_mod.transition(
+                record, "failed", reason=outcome.get("reason")
+            )
+            exec_mod.save_record(record)
+            print(f"error: {outcome.get('reason')}", file=sys.stderr)
+            _report_outcome(
+                api_url, device_uuid, secret, delivery_id, record,
+                {"status": "failed", "reason": outcome.get("reason"),
+                 "output": outcome.get("output"),
+                 "changed_files": []},
+            )
+            return 1
+        record = exec_mod.transition(record, "completed")
+        exec_mod.save_record(record)
+        done = len(
+            [s for s in record.get("steps", []) if s.get("state") == "completed"]
+        )
+        print(f"bundle done: {done} step(s) completed.")
+        if outcome.get("output"):
+            print(outcome["output"])
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "completed",
+             "output": outcome.get("output"),
+             "changed_files": []},
+        )
+        return 0
+    try:
+        run_result = exec_mod.run_confined_step(root=root, step="git-status")
+    except exec_mod.ExecutionCancelled as exc:
+        record = exec_mod.transition(record, "cancelled", reason=str(exc))
+        exec_mod.save_record(record)
+        print(f"cancelled: {exc}")
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "cancelled", "reason": str(exc),
+             "changed_files": []},
+        )
+        return 1
+    except exec_mod.ExecutionError as exc:
+        record = exec_mod.transition(record, "failed", reason=str(exc))
+        exec_mod.save_record(record)
+        print(f"error: {exc}", file=sys.stderr)
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "failed", "reason": str(exc),
+             "changed_files": []},
+        )
+        return 1
+    except KeyboardInterrupt:
+        record = exec_mod.transition(record, "cancelled", reason="interrupted by user")
+        exec_mod.save_record(record)
+        print("\ncancelled.")
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "cancelled", "reason": "interrupted by user",
+             "changed_files": []},
+        )
+        return 1
+    record = exec_mod.transition(record, "completed")
+    exec_mod.save_record(record)
+    print(f"snapshot done in {run_result['duration_s']:.1f}s "
+          f"(exit {run_result['returncode']}).")
+    if run_result["output"]:
+        print(run_result["output"])
+    if run_result["truncated"]:
+        print("(output truncated)")
+    _report_outcome(
+        api_url, device_uuid, secret, delivery_id, record,
+        {"status": "completed",
+         "exit_code": run_result["returncode"],
+         "duration_s": run_result["duration_s"],
+         "output": run_result["output"],
+         "changed_files": []},
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -793,6 +1276,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_tasks_status(args.task_id)
         if args.tasks_command == "ack":
             return cmd_tasks_ack(args.task_id)
+        if args.tasks_command == "exec":
+            return cmd_tasks_exec(args.task_id)
+        if args.tasks_command == "report":
+            return cmd_tasks_report(args.task_id)
+        if args.tasks_command == "propose":
+            return cmd_tasks_propose(args.task_id)
         parser.parse_args(["tasks", "--help"])
         return 2
     parser.print_help()

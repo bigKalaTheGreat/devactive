@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.connection import get_database
 from app.devices import delivery as delivery_service
+from app.devices import proposals as proposals_service
+from app.devices import reports as reports_service
 from app.devices.device_auth import get_current_device
 from app.security.dependencies import get_current_user
 from app.users.types import BaseUser
@@ -40,6 +42,7 @@ def _shape(delivery, brief: dict) -> dict:
         "cancel_reason": delivery.cancel_reason,
         "title": brief.get("title"),
         "description": brief.get("description"),
+        "instructions": brief.get("instructions"),
         "expires_at": delivery.expires_at.isoformat(),
         "claimed_at": (
             delivery.claimed_at.isoformat()
@@ -209,3 +212,128 @@ async def ack_my_delivery(
     except Exception as exc:
         raise _delivery_error(exc) from exc
     return await _with_brief(db, delivery)
+
+
+def _report_shape(report) -> dict:
+    return {
+        "id": report.id,
+        "delivery_id": report.delivery_id,
+        "managed_project_id": report.managed_project_id,
+        "device_id": report.device_id,
+        "status": report.status,
+        "started_at": (
+            report.started_at.isoformat()
+            if report.started_at
+            else None
+        ),
+        "completed_at": (
+            report.completed_at.isoformat()
+            if report.completed_at
+            else None
+        ),
+        "exit_code": report.exit_code,
+        "duration_s": report.duration_s,
+        "summary": report.summary,
+        "changed_files": list(report.changed_files or []),
+        "output_excerpt": report.output_excerpt,
+        "failure_reason": report.failure_reason,
+        "idempotency_key": report.idempotency_key,
+        "created_at": report.created_at.isoformat(),
+    }
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/executions",
+    response_model=dict,
+)
+async def submit_my_execution(
+    delivery_id: int,
+    payload: dict,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    """Report a local execution outcome for the device's delivery."""
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="Invalid execution report."
+        )
+    try:
+        report, created = await reports_service.submit_report(
+            db, device=device, delivery_id=delivery_id, payload=payload
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        status_code=201 if created else 200,
+        content={**_report_shape(report), "duplicate": not created},
+    )
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/proposal",
+    response_model=dict,
+)
+async def request_execution_proposal(
+    delivery_id: int,
+    payload: dict,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    """Preview-only fix proposal for the device's delivery.
+
+    Accepts explicitly selected source files (bounded), returns
+    validated diffs. Writes nothing, stores nothing.
+    """
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="Invalid proposal request."
+        )
+    try:
+        return await proposals_service.request_proposal(
+            db, device=device, delivery_id=delivery_id, payload=payload
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+
+
+@router.get(
+    "/projects/{project_id}/executions", response_model=list[dict]
+)
+async def list_project_executions(
+    project_id: int,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Owner execution history for an authorized project."""
+    try:
+        reports = await reports_service.list_project_reports(
+            db, user_id=current_user.id, project_id=project_id
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+    return [_report_shape(report) for report in reports]
+
+
+@router.get(
+    "/projects/{project_id}/deliveries/{delivery_id}/executions",
+    response_model=list[dict],
+)
+async def list_delivery_executions(
+    project_id: int,
+    delivery_id: int,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Owner execution history for one delivery."""
+    try:
+        reports = await reports_service.list_delivery_reports(
+            db,
+            user_id=current_user.id,
+            project_id=project_id,
+            delivery_id=delivery_id,
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+    return [_report_shape(report) for report in reports]

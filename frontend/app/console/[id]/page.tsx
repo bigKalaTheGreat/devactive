@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { getToken } from "@/lib/auth/storage";
@@ -30,12 +30,20 @@ import {
   type EvaluationDetail,
   type VerificationTaskDetail,
 } from "@/lib/api/verification";
+import {
+  assignTask,
+  listProjectDeliveries,
+  listProjects,
+  type Delivery,
+  type ManagedProject,
+} from "@/lib/api/deliveries";
 
 type Tab =
   | "overview"
   | "requirements"
   | "investigate"
   | "execution"
+  | "deliver"
   | "memos"
   | "verification"
   | "corrections"
@@ -176,6 +184,7 @@ export default function TaskWorkspacePage() {
     ["requirements", "Requirements"],
     ["investigate", "Investigation"],
     ["execution", "Execution"],
+    ["deliver", "Deliver"],
     ["memos", "Work memos"],
     ["verification", "Verification"],
     ["corrections", "Corrections"],
@@ -359,6 +368,8 @@ export default function TaskWorkspacePage() {
           </div>
         )}
 
+        {tab === "deliver" && <DeliverSection taskId={taskId} />}
+
         {tab === "memos" && (
           <div className="space-y-3">
             {memos.length === 0 ? (
@@ -415,6 +426,202 @@ export default function TaskWorkspacePage() {
         )}
       </section>
     </main>
+  );
+}
+
+type DeliverPhase =
+  | { kind: "loading" }
+  | { kind: "pick" }
+  | { kind: "confirm"; project: ManagedProject }
+  | { kind: "assigning"; project: ManagedProject }
+  | { kind: "success"; delivery: Delivery }
+  | { kind: "pending"; delivery: Delivery }
+  | { kind: "error"; message: string; project: ManagedProject | null };
+
+function DeliverSection({ taskId }: { taskId: number }) {
+  const [phase, setPhase] = useState<DeliverPhase>({ kind: "loading" });
+  const [projects, setProjects] = useState<ManagedProject[]>([]);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const inflight = useRef(false);
+
+  useEffect(() => {
+    const t = getToken();
+    if (!t) return;
+    listProjects(t)
+      .then((all) => {
+        setProjects(all);
+        const first = all.find(
+          (p) => p.status === "authorized" && p.device_active,
+        );
+        setSelectedId(first ? first.id : null);
+        setPhase({ kind: "pick" });
+      })
+      .catch((err: unknown) => {
+        setLoadError(
+          err instanceof Error ? err.message : "Failed to load projects.",
+        );
+        setPhase({ kind: "pick" });
+      });
+  }, []);
+
+  const eligible = projects.filter(
+    (p) => p.status === "authorized" && p.device_active,
+  );
+  const selected =
+    eligible.find((p) => p.id === selectedId) ?? null;
+
+  async function confirm() {
+    const t = getToken();
+    if (!t || !selected || inflight.current) return;
+    inflight.current = true;
+    setPhase({ kind: "assigning", project: selected });
+    try {
+      const delivery = await assignTask(t, selected.id, taskId);
+      setPhase({ kind: "success", delivery });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : "Assignment failed.";
+      if (/already has a live delivery/i.test(message)) {
+        try {
+          const existing = await listProjectDeliveries(t, selected.id);
+          const match =
+            existing.find((d) => d.experience_id === taskId) ?? null;
+          if (match) {
+            setPhase({ kind: "pending", delivery: match });
+            return;
+          }
+        } catch {
+          // Fall through to the generic error state below.
+        }
+      }
+      setPhase({ kind: "error", message, project: selected });
+    } finally {
+      inflight.current = false;
+    }
+  }
+
+  function retry() {
+    setPhase({ kind: "pick" });
+  }
+
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-gray-500">
+        Deliver this task to one of your authorized projects with an
+        active registered device. The device picks it up with{" "}
+        <code>devactive tasks poll</code>.
+      </p>
+      {loadError && (
+        <p role="alert" className="rounded bg-red-50 p-3 text-sm text-red-700">
+          {loadError}
+        </p>
+      )}
+      {(phase.kind === "pick" || phase.kind === "error") && (
+        <div className="space-y-2">
+          {eligible.length === 0 ? (
+            <p className="text-sm text-gray-500">
+              No authorized projects with an active device. Authorize
+              a project from a registered device first.
+            </p>
+          ) : (
+            <>
+              <label className="block text-sm">
+                Target project
+                <select
+                  value={selectedId ?? ""}
+                  onChange={(e) => setSelectedId(Number(e.target.value))}
+                  className="mt-1 block w-full rounded border px-2 py-1.5 text-sm"
+                >
+                  {eligible.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} (#{p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                disabled={!selected}
+                onClick={() =>
+                  selected && setPhase({ kind: "confirm", project: selected })
+                }
+                className="rounded bg-black px-3 py-1.5 text-sm text-white disabled:opacity-50"
+              >
+                Assign to project
+              </button>
+            </>
+          )}
+          {phase.kind === "error" && (
+            <div className="rounded border p-3 text-sm">
+              <p role="alert" className="text-red-700">
+                {phase.message}
+              </p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  onClick={retry}
+                  className="rounded border px-2 py-1 text-xs"
+                >
+                  Try again
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      {phase.kind === "confirm" && (
+        <div className="rounded border p-3 text-sm">
+          <p>
+            Assign task #{taskId} to{" "}
+            <strong>
+              {phase.project.name} (#{phase.project.id})
+            </strong>
+            ?
+          </p>
+          <div className="mt-2 flex gap-2">
+            <button
+              onClick={() => void confirm()}
+              className="rounded bg-black px-3 py-1.5 text-sm text-white"
+            >
+              Confirm delivery
+            </button>
+            <button
+              onClick={() => setPhase({ kind: "pick" })}
+              className="rounded border px-3 py-1.5 text-sm"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {phase.kind === "assigning" && (
+        <p className="text-sm text-gray-500">
+          Delivering to {phase.project.name}…
+        </p>
+      )}
+      {phase.kind === "success" && (
+        <div className="rounded border p-3 text-sm">
+          <p className="font-medium">
+            Delivered (delivery #{phase.delivery.id}, status{" "}
+            {phase.delivery.status}).
+          </p>
+          <p className="text-xs text-gray-500">
+            The registered device will receive it on its next{" "}
+            <code>devactive tasks poll</code>.
+          </p>
+        </div>
+      )}
+      {phase.kind === "pending" && (
+        <div className="rounded border p-3 text-sm">
+          <p className="font-medium">
+            Already assigned (delivery #{phase.delivery.id}, status{" "}
+            {phase.delivery.status}).
+          </p>
+          <p className="text-xs text-gray-500">
+            This task already has a live delivery for the project.
+          </p>
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -938,6 +938,100 @@ class TaskDelivery(Base):
     )
     cancel_reason: Mapped[str | None] = mapped_column(
         Text, nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class ExecutionReport(Base):
+    """Local execution outcome reported by a device (Stage 3.6C).
+
+    A claim about what the CLI did locally — never verification
+    proof. One delivery may have many reports (history is
+    preserved); retries share an ``idempotency_key`` scoped to the
+    delivery. Only redacted metadata is stored: summaries, bounded
+    output excerpts, and changed-file names. Secrets, credentials,
+    and environment variables must never reach this table.
+    """
+
+    __tablename__ = "execution_reports"
+    __table_args__ = (
+        Index("ix_execution_reports_delivery_id", "delivery_id"),
+        Index(
+            "ix_execution_reports_project_id", "managed_project_id"
+        ),
+        Index("ix_execution_reports_device_id", "device_id"),
+        UniqueConstraint(
+            "delivery_id",
+            "idempotency_key",
+            name="uq_execution_reports_delivery_key",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    delivery_id: Mapped[int] = mapped_column(
+        ForeignKey("task_deliveries.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    managed_project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    device_id: Mapped[int] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # completed | failed | cancelled | interrupted
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, index=True
+    )
+
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    exit_code: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    duration_s: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    changed_files: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    output_excerpt: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    failure_reason: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+
+    idempotency_key: Mapped[str] = mapped_column(
+        String(64), nullable=False
     )
 
     created_at: Mapped[datetime] = mapped_column(

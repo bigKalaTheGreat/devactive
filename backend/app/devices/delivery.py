@@ -450,8 +450,19 @@ async def experience_brief(
     )
     experience = result.scalar_one_or_none()
     if experience is None:
-        return {"title": None, "description": None}
+        return {
+            "title": None,
+            "description": None,
+            "instructions": {
+                "status": "unavailable",
+                "bundle": None,
+                "reason": "Task not found.",
+            },
+        }
+    from app.devices.instructions import instruction_envelope
+
     return {
         "title": experience.title,
         "description": experience.description,
+        "instructions": instruction_envelope(experience),
     }

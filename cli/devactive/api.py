@@ -219,6 +219,52 @@ def ack_delivered(
     return body
 
 
+def request_proposal(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    delivery_id: int,
+    files: list,
+) -> dict:
+    """Request a preview-only fix proposal for one delivery."""
+    body = _request(
+        "POST",
+        api_url.rstrip("/")
+        + f"/devices/me/deliveries/{delivery_id}/proposal",
+        body={"files": files},
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body
+
+
+def submit_execution(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    delivery_id: int,
+    payload: dict,
+) -> dict:
+    """Submit a redacted local execution outcome for one delivery."""
+    body = _request(
+        "POST",
+        api_url.rstrip("/")
+        + f"/devices/me/deliveries/{delivery_id}/executions",
+        body=payload,
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body
+
+
 def get_delivery(
     api_url: str, device_uuid: str, secret: str, delivery_id: int
 ) -> dict:

@@ -2,6 +2,8 @@ from __future__ import annotations
 import sys
 
 import ast
+import difflib
+import hashlib
 import json
 import os
 import re
@@ -56,6 +58,96 @@ class OriginalFileState:
     path: str
     existed: bool
     content: str | None
+
+
+# ============================================================
+# FIX PROPOSAL PROMPT (shared by apply + preview paths)
+# ============================================================
+
+_FIX_PROMPT_TEMPLATE = """
+You are DevActive, an autonomous software engineering
+agent.
+
+The user wants you to fix their project.
+
+USER REQUEST:
+
+{message}
+
+PROJECT ROOT:
+
+{root_label}
+
+PROJECT CONTEXT:
+
+{context}
+
+Your job is to identify the actual problem and propose
+the smallest safe code changes required to fix it.
+
+The project can use ANY programming language,
+framework, database, frontend, backend, or architecture.
+
+Do not assume Python, JavaScript, Go, Rust, Java,
+or any particular technology.
+
+IMPORTANT:
+
+You are NOT allowed to directly modify files.
+
+Instead, return a JSON object describing the proposed
+changes.
+
+The response MUST contain ONLY valid JSON.
+
+Use this exact structure:
+
+{{
+    "summary": "short explanation of the fix",
+    "changes": [
+        {{
+            "path": "relative/path/to/file",
+            "action": "write",
+            "content": "complete new file content"
+        }}
+    ]
+}}
+
+Rules:
+
+1. Only include files that actually need modification.
+2. Paths must be relative to the project root.
+3. Never use absolute paths.
+4. Never use paths containing '..'.
+5. Never modify files outside the project.
+6. Only propose files listed in the project context.
+7. Preserve existing functionality.
+8. Make the smallest reasonable change.
+9. Do not invent files unless creating a genuinely
+   required file is necessary.
+10. If a file needs modification, provide its COMPLETE
+    resulting content.
+11. Do not provide patches.
+12. Do not provide markdown.
+13. Do not provide explanations outside the JSON.
+14. Do not claim tests were run.
+15. Do not claim a fix was applied.
+16. If no safe fix can be determined, return:
+
+{{
+    "summary": "No safe automatic fix could be determined.",
+    "changes": []
+}}
+
+The executor will validate and apply the changes.
+
+Return ONLY JSON.
+"""
+
+# Bounds for preview-only proposals (mirror context caps).
+PROPOSAL_MAX_FILES = 30
+PROPOSAL_MAX_CONTENT_CHARS = 100_000
+PROPOSAL_MAX_DIFF_CHARS = 20_000
 
 
 # ============================================================
@@ -1407,84 +1499,11 @@ USER QUESTION:
         # Ask AI for structured changes
         # -----------------------------------------------------
 
-        fix_prompt = f"""
-You are DevActive, an autonomous software engineering
-agent.
-
-The user wants you to fix their project.
-
-USER REQUEST:
-
-{message}
-
-PROJECT ROOT:
-
-{project_tool.root}
-
-PROJECT CONTEXT:
-
-{project_context}
-
-Your job is to identify the actual problem and propose
-the smallest safe code changes required to fix it.
-
-The project can use ANY programming language,
-framework, database, frontend, backend, or architecture.
-
-Do not assume Python, JavaScript, Go, Rust, Java,
-or any particular technology.
-
-IMPORTANT:
-
-You are NOT allowed to directly modify files.
-
-Instead, return a JSON object describing the proposed
-changes.
-
-The response MUST contain ONLY valid JSON.
-
-Use this exact structure:
-
-{{
-    "summary": "short explanation of the fix",
-    "changes": [
-        {{
-            "path": "relative/path/to/file",
-            "action": "write",
-            "content": "complete new file content"
-        }}
-    ]
-}}
-
-Rules:
-
-1. Only include files that actually need modification.
-2. Paths must be relative to the project root.
-3. Never use absolute paths.
-4. Never use paths containing '..'.
-5. Never modify files outside the project.
-6. Preserve existing functionality.
-7. Make the smallest reasonable change.
-8. Do not invent files unless creating a genuinely
-   required file is necessary.
-9. If a file needs modification, provide its COMPLETE
-   resulting content.
-10. Do not provide patches.
-11. Do not provide markdown.
-12. Do not provide explanations outside the JSON.
-13. Do not claim tests were run.
-14. Do not claim a fix was applied.
-15. If no safe fix can be determined, return:
-
-{{
-    "summary": "No safe automatic fix could be determined.",
-    "changes": []
-}}
-
-The executor will validate and apply the changes.
-
-Return ONLY JSON.
-"""
+        fix_prompt = _FIX_PROMPT_TEMPLATE.format(
+            message=message,
+            root_label=project_tool.root,
+            context=project_context,
+        )
 
         print(
             "[ProjectFix] Sending project context "
@@ -2047,6 +2066,108 @@ Return ONLY JSON.
             )
 
         return data
+
+    async def propose_fix_preview(
+        self,
+        *,
+        instruction: str,
+        root_label: str,
+        files: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        """Preview-only fix proposal. NEVER writes files or reads disk.
+
+        ``files`` maps relative paths to their current contents as
+        supplied by the caller. The AI response is parsed with
+        :meth:`_parse_fix_plan`, validated with
+        :meth:`_validate_changes`, bound to the caller-supplied
+        SHA-256 hashes, and rendered as bounded unified diffs.
+        Proposals for files outside ``files`` are rejected.
+        """
+
+        if not files or len(files) > PROPOSAL_MAX_FILES:
+            raise ValueError(
+                "Between 1 and "
+                f"{PROPOSAL_MAX_FILES} files are required."
+            )
+        originals: dict[str, str] = {}
+        total = 0
+        for entry in files:
+            path = entry.get("path", "")
+            content = entry.get("content", "")
+            if not isinstance(path, str) or not isinstance(content, str):
+                raise ValueError("Proposal files must have path and content.")
+            if len(content) > PROPOSAL_MAX_CONTENT_CHARS:
+                raise ValueError(f"File {path!r} exceeds size limit.")
+            total += len(content)
+            if total > PROPOSAL_MAX_CONTENT_CHARS * PROPOSAL_MAX_FILES:
+                raise ValueError("Proposal context exceeds size limit.")
+            originals[path] = content
+        context = "\n\n".join(
+            f"--- {path} ---\n{originals[path]}" for path in originals
+        )
+        prompt = _FIX_PROMPT_TEMPLATE.format(
+            message=instruction,
+            root_label=root_label,
+            context=context,
+        )
+        try:
+            raw_response = await ai_service.provider.generate(prompt)
+        except Exception as exc:
+            raise ValueError(f"AI proposal failed: {exc}")
+        fix_plan = self._parse_fix_plan(raw_response)
+        changes = fix_plan.get("changes", [])
+        if not changes:
+            return {
+                "summary": fix_plan.get(
+                    "summary", "No safe automatic fix was determined."
+                ),
+                "files": [],
+            }
+        validated = self._validate_changes(changes)
+        if len(validated) > PROPOSAL_MAX_FILES:
+            raise ValueError("Proposal exceeds file limit.")
+        rendered: list[dict[str, Any]] = []
+        for change in validated:
+            if change.path not in originals:
+                raise ValueError(
+                    f"Proposal targets unbound file {change.path!r}."
+                )
+            if len(change.content) > PROPOSAL_MAX_CONTENT_CHARS:
+                raise ValueError(f"Proposed file {change.path!r} is too large.")
+            original = originals[change.path]
+            original_hash = hashlib.sha256(
+                original.encode("utf-8")
+            ).hexdigest()
+            proposed_hash = hashlib.sha256(
+                change.content.encode("utf-8")
+            ).hexdigest()
+            diff_lines = list(
+                difflib.unified_diff(
+                    original.splitlines(),
+                    change.content.splitlines(),
+                    fromfile=f"a/{change.path}",
+                    tofile=f"b/{change.path}",
+                    lineterm="",
+                )
+            )
+            diff = "\n".join(diff_lines)
+            truncated = len(diff) > PROPOSAL_MAX_DIFF_CHARS
+            if truncated:
+                diff = diff[:PROPOSAL_MAX_DIFF_CHARS]
+            rendered.append(
+                {
+                    "path": change.path,
+                    "original_sha256": original_hash,
+                    "proposed_sha256": proposed_hash,
+                    "proposed_content": change.content,
+                    "diff": diff,
+                    "truncated": truncated,
+                }
+            )
+        return {
+            "summary": fix_plan.get("summary", ""),
+            "files": rendered,
+        }
 
     # =========================================================
     # CHANGE VALIDATION
