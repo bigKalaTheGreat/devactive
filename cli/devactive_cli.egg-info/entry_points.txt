@@ -1,0 +1,2 @@
+[console_scripts]
+devactive = devactive.cli:main

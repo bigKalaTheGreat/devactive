@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: devactive-cli
+Version: 0.1.0
+Summary: DevActive cross-platform command-line interface (Stage 3.1 foundation)
+Requires-Python: >=3.11
+Requires-Dist: keyring>=24

@@ -681,6 +681,265 @@ class HumanReview(Base):
     )
 
 
+class Device(Base):
+    """A user-owned computer registered for future CLI management.
+
+    Identity is server-assigned (``device_uuid``); a client-supplied
+    identifier is never proof of identity. The raw device secret is
+    returned once at registration and only its SHA-256 hash is
+    stored. Devices are revoked, never deleted, so project
+    provenance survives.
+    """
+
+    __tablename__ = "devices"
+    __table_args__ = (
+        Index("ix_devices_user_id", "user_id"),
+        Index("ix_devices_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Server-assigned stable identifier (uuid4 hex).
+    device_uuid: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+
+    # Self-reported OS/platform and hostname labels only.
+    platform: Mapped[str | None] = mapped_column(
+        String(50), nullable=True
+    )
+    hostname_label: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+
+    # SHA-256 hex of the device secret. The raw secret is never
+    # stored, logged, or returned after registration.
+    credential_hash: Mapped[str] = mapped_column(
+        String(128), unique=True, nullable=False
+    )
+    credential_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1
+    )
+
+    # active | revoked
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="active", index=True
+    )
+
+    last_seen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class ManagedProject(Base):
+    """Project metadata reported by a registered device.
+
+    Metadata only: ``local_path`` is an opaque client-reported
+    label. The cloud MUST NOT resolve it, check its existence, or
+    apply VERIFICATION_PROJECT_ROOTS to it. Local validation is a
+    future CLI responsibility. Discovery never authorizes: new rows
+    are ``discovered`` and only explicit owner authorization flips
+    them to ``authorized``.
+    """
+
+    __tablename__ = "managed_projects"
+    __table_args__ = (
+        Index("ix_managed_projects_user_id", "user_id"),
+        Index("ix_managed_projects_device_id", "device_id"),
+        Index("ix_managed_projects_status", "status"),
+        UniqueConstraint(
+            "device_id",
+            "local_path",
+            name="uq_managed_projects_device_path",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    device_id: Mapped[int] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    # Opaque client-reported path label (may be Windows-style or
+    # point nowhere on the cloud host). Stripped of surrounding
+    # whitespace and trailing separators only — never resolved.
+    local_path: Mapped[str] = mapped_column(
+        String(1024), nullable=False
+    )
+
+    technologies: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    markers: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+
+    # discovered | authorized | revoked
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="discovered", index=True
+    )
+
+    authorized_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class ProjectAuthorization(Base):
+    """Append-only authorization history for a managed project.
+
+    Each explicit owner grant or revocation is a new row; rows are
+    never updated. Current validity is derived from the latest row
+    and mirrored on ``ManagedProject.status`` for cheap reads.
+    """
+
+    __tablename__ = "project_authorizations"
+    __table_args__ = (
+        Index("ix_project_authorizations_project_id", "project_id"),
+        Index(
+            "ix_project_authorizations_created_at", "created_at"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # granted | revoked
+    action: Mapped[str] = mapped_column(
+        String(20), nullable=False
+    )
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class TaskDelivery(Base):
+    """Delivery of an owned task to the device of its project.
+
+    Links an ``EngineeringExperience`` (the console task) to the
+    authorized ``ManagedProject`` (and hence device) it should run
+    on. Polling only — this stage never executes. Status flow:
+    pending -> claimed -> delivered, with cancelled/expired as
+    terminal states. Claims are applied atomically (see service).
+    """
+
+    __tablename__ = "task_deliveries"
+    __table_args__ = (
+        Index("ix_task_deliveries_device_status", "device_id", "status"),
+        Index("ix_task_deliveries_experience_id", "experience_id"),
+        Index("ix_task_deliveries_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    experience_id: Mapped[int] = mapped_column(
+        ForeignKey("engineering_experiences.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    managed_project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    device_id: Mapped[int] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # pending | claimed | delivered | cancelled | expired
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending", index=True
+    )
+
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    claim_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    cancel_reason: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
 class CorrectionRun(Base):
     """One bounded correction cycle within an agent task lifecycle.
 

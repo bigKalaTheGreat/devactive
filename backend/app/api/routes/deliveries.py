@@ -1,0 +1,213 @@
+"""Task delivery API (thin handlers).
+
+Owner side (JWT): assign console tasks to authorized projects and
+cancel deliveries. Device side (device credentials): poll, claim,
+acknowledge, and inspect deliveries assigned to the authenticated
+device only. No execution happens here.
+"""
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database.connection import get_database
+from app.devices import delivery as delivery_service
+from app.devices.device_auth import get_current_device
+from app.security.dependencies import get_current_user
+from app.users.types import BaseUser
+
+router = APIRouter(tags=["Task Delivery"])
+
+
+class DeliveryCreateRequest(BaseModel):
+    experience_id: int = Field(gt=0)
+    ttl_hours: float = Field(
+        default=delivery_service.DELIVERY_TTL_HOURS, gt=0, le=720
+    )
+
+
+class DeliveryCancelRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+def _shape(delivery, brief: dict) -> dict:
+    return {
+        "id": delivery.id,
+        "experience_id": delivery.experience_id,
+        "managed_project_id": delivery.managed_project_id,
+        "device_id": delivery.device_id,
+        "status": delivery.status,
+        "title": brief.get("title"),
+        "description": brief.get("description"),
+        "expires_at": delivery.expires_at.isoformat(),
+        "claimed_at": (
+            delivery.claimed_at.isoformat()
+            if delivery.claimed_at
+            else None
+        ),
+        "delivered_at": (
+            delivery.delivered_at.isoformat()
+            if delivery.delivered_at
+            else None
+        ),
+        "claim_count": delivery.claim_count,
+        "created_at": delivery.created_at.isoformat(),
+    }
+
+
+async def _with_brief(db, delivery) -> dict:
+    brief = await delivery_service.experience_brief(
+        db, experience_id=delivery.experience_id
+    )
+    return _shape(delivery, brief)
+
+
+def _delivery_error(exc: Exception) -> HTTPException:
+    message = str(exc)
+    if isinstance(exc, delivery_service.DeviceForbidden):
+        return HTTPException(status_code=403, detail=message)
+    if "not found" in message.lower():
+        return HTTPException(status_code=404, detail=message)
+    if "already" in message.lower():
+        return HTTPException(status_code=409, detail=message)
+    return HTTPException(status_code=400, detail=message)
+
+
+@router.post(
+    "/projects/{project_id}/deliveries", response_model=dict,
+    status_code=201,
+)
+async def create_delivery(
+    project_id: int,
+    payload: DeliveryCreateRequest,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    try:
+        delivery = await delivery_service.create_delivery(
+            db,
+            user_id=current_user.id,
+            project_id=project_id,
+            experience_id=payload.experience_id,
+            ttl_hours=payload.ttl_hours,
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+    return await _with_brief(db, delivery)
+
+
+@router.get("/projects/{project_id}/deliveries", response_model=list[dict])
+async def list_project_deliveries(
+    project_id: int,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    from sqlalchemy import select
+
+    from app.database.models import ManagedProject, TaskDelivery
+
+    result = await db.execute(
+        select(ManagedProject).where(ManagedProject.id == project_id)
+    )
+    project = result.scalar_one_or_none()
+    if project is None or project.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Project not found")
+    result = await db.execute(
+        select(TaskDelivery)
+        .where(TaskDelivery.managed_project_id == project_id)
+        .order_by(TaskDelivery.created_at.desc())
+        .limit(100)
+    )
+    out = []
+    for delivery in result.scalars().all():
+        out.append(await _with_brief(db, delivery))
+    return out
+
+
+@router.post(
+    "/projects/{project_id}/deliveries/{delivery_id}/cancel",
+    response_model=dict,
+)
+async def cancel_delivery(
+    project_id: int,
+    delivery_id: int,
+    payload: DeliveryCancelRequest,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    try:
+        delivery = await delivery_service.cancel_delivery(
+            db,
+            user_id=current_user.id,
+            delivery_id=delivery_id,
+            reason=payload.reason,
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+    if delivery.managed_project_id != project_id:
+        raise HTTPException(
+            status_code=404, detail="Delivery not found"
+        )
+    return await _with_brief(db, delivery)
+
+
+@router.get("/devices/me/deliveries", response_model=list[dict])
+async def list_my_deliveries(
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    deliveries = await delivery_service.list_device_deliveries(
+        db, device=device
+    )
+    return [await _with_brief(db, item) for item in deliveries]
+
+
+@router.get("/devices/me/deliveries/{delivery_id}", response_model=dict)
+async def get_my_delivery(
+    delivery_id: int,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    delivery = await delivery_service.get_device_delivery(
+        db, device=device, delivery_id=delivery_id
+    )
+    if delivery is None:
+        raise HTTPException(
+            status_code=404, detail="Delivery not found"
+        )
+    return await _with_brief(db, delivery)
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/claim", response_model=dict
+)
+async def claim_my_delivery(
+    delivery_id: int,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    try:
+        delivery = await delivery_service.claim_delivery(
+            db, device=device, delivery_id=delivery_id
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+    return await _with_brief(db, delivery)
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/delivered",
+    response_model=dict,
+)
+async def ack_my_delivery(
+    delivery_id: int,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    try:
+        delivery = await delivery_service.ack_delivered(
+            db, device=device, delivery_id=delivery_id
+        )
+    except Exception as exc:
+        raise _delivery_error(exc) from exc
+    return await _with_brief(db, delivery)

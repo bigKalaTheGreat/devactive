@@ -437,3 +437,48 @@ After the core engineering intelligence is sufficiently mature, introduce:
 The CLI and monetisation architecture must integrate with the existing system rather than compromise its engineering intelligence roadmap.
 
 Do not implement these future milestones during an earlier phase unless explicitly instructed.
+
+14. DEVACTIVE PROJECT DISCOVERY, MANAGEMENT, CLI AND CLOUD CONNECTIVITY
+This section is the approved roadmap entry for connecting DevActive Cloud, the independently installable DevActive CLI, and the Agent Console. It adds direction only; it does not change the Verification Integrity Contract, existing authorization safeguards, or the phased roadmap above. Where this section refers to a future stage, that stage requires its own separately approved task before implementation.
+Product objective
+Users should be able to:
+1. Create a DevActive account.
+2. Install the independently distributable DevActive CLI.
+3. Authenticate using their existing DevActive account.
+4. Register their computer as a DevActive device.
+5. Discover software projects on their local computer.
+6. See discovered projects in the Agent Console.
+7. Explicitly authorize selected projects.
+8. Revoke project access at any time.
+9. Submit engineering tasks through the CLI or Agent Console.
+10. Have DevActive execute authorized work locally under strict execution controls.
+11. Review changes, verification evidence and human approval requests.
+Required capabilities
+- Linux, Windows and macOS support.
+- Multiple devices per user.
+- Multiple projects per device.
+- Local project discovery.
+- Project ownership and authorization.
+- Device registration and revocation.
+- Secure cloud-to-CLI communication.
+- Controlled local execution.
+- Agent Console integration.
+- Future Git repository integration.
+- Future team accounts.
+Critical distinction: discovery is not authorization
+- Project discovery MUST NOT automatically authorize project access.
+- The CLI may report project names, paths and limited metadata (for example detected technologies or marker files) only from explicitly permitted scan locations.
+- The user must explicitly authorize each project before DevActive can access its contents or execute tasks against it.
+- Do not indiscriminately scan the entire filesystem. Discovery locations are user-configured; safe defaults must exclude `.git`, `node_modules`, virtual environments, build directories and other irrelevant folders.
+- A newly discovered project has status `DISCOVERED` (or `AWAITING_AUTHORIZATION`). Only explicitly authorized projects become available for task execution, and authorization is rechecked immediately before execution.
+Implementation roadmap
+1. Project Discovery, Management and CLI Architecture Audit.
+2. Persistent Project Registration and Ownership.
+3. CLI Foundation, Installation and Authentication.
+4. Device Registration and Local Project Discovery.
+5. Explicit Project Authorization and Revocation.
+6. Secure Cloud-to-CLI Communication.
+7. Agent Console Integration.
+8. End-to-End Security and Lifecycle Testing.
+9. Public CLI Distribution and Deployment.
+Do not rewrite unrelated AGENTS.md sections or duplicate existing requirements when implementing this roadmap.
