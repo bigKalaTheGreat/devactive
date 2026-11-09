@@ -77,22 +77,52 @@ def test_tasks_poll_claims_and_shows_instructions(
                     "managed_project_id": 3,
                 },
             ]
-        assert url.endswith("/devices/me/deliveries/5/claim")
-        calls.append(url)
-        return {
-            "id": 5,
-            "status": "claimed",
-            "title": "Add feature",
-            "description": "Implement X without running anything.",
-            "managed_project_id": 3,
-        }
+        if url.endswith("/devices/me/deliveries/5/claim"):
+            calls.append(url)
+            return {
+                "id": 5,
+                "status": "claimed",
+                "title": "Add feature",
+                "description": "Implement X without running anything.",
+                "managed_project_id": 3,
+            }
+        if url.endswith("/devices/me/deliveries/5/delivered"):
+            calls.append(url)
+            return {
+                "id": 5,
+                "status": "delivered",
+                "title": "Add feature",
+                "description": "Implement X without running anything.",
+                "managed_project_id": 3,
+            }
+        if url.endswith("/devices/me/deliveries/6"):
+            assert method == "GET"
+            return {
+                "id": 6,
+                "status": "claimed",
+                "title": "Taken",
+                "description": "Finish the taken task.",
+                "managed_project_id": 3,
+            }
+        if url.endswith("/devices/me/deliveries/6/delivered"):
+            calls.append(url)
+            return {
+                "id": 6,
+                "status": "delivered",
+                "title": "Taken",
+                "description": "Finish the taken task.",
+                "managed_project_id": 3,
+            }
+        raise AssertionError(f"unexpected {method} {url}")
 
     monkeypatch.setattr(api_module, "_request", fake_request)
     assert cli_module.main(["tasks", "poll"]) == 0
     out = capsys.readouterr().out
     assert "claimed 1 task(s)" in out
+    assert "acknowledged 2 task(s)" in out
     assert "Implement X without running anything." in out
-    assert len(calls) == 1
+    assert "Finish the taken task." in out
+    assert len(calls) == 3
 
 
 def test_tasks_poll_tolerates_claim_conflict(

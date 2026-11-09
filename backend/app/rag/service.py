@@ -5,10 +5,25 @@ class RAGService:
     """Service responsible for retrieving trusted knowledge."""
 
     def __init__(self):
-        self._load_knowledge()
+        # Seeded lazily on first search: seeding embeds documents,
+        # which loads the embedding model — that must not happen at
+        # import time (it breaks offline imports/tests).
+        import threading
+
+        self._seed_lock = threading.Lock()
+        self._seeded = False
 
     def _load_knowledge(self):
-        """Load initial knowledge into the retriever."""
+        """Load initial knowledge into the retriever (once)."""
+        if self._seeded:
+            return
+        with self._seed_lock:
+            if self._seeded:
+                return
+            self._seed_documents()
+            self._seeded = True
+
+    def _seed_documents(self):
 
         retriever.add_document(
             """
@@ -45,6 +60,7 @@ class RAGService:
     def search(self, query: str) -> list[str]:
         """Retrieve relevant knowledge for a question."""
 
+        self._load_knowledge()
         return retriever.search(
             query=query,
             top_k=3,

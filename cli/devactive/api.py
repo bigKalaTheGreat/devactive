@@ -201,6 +201,24 @@ def claim_delivery(
     return body
 
 
+def ack_delivered(
+    api_url: str, device_uuid: str, secret: str, delivery_id: int
+) -> dict:
+    """Acknowledge receipt of a claimed delivery for this device."""
+    body = _request(
+        "POST",
+        api_url.rstrip("/") + f"/devices/me/deliveries/{delivery_id}/delivered",
+        body={},
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body
+
+
 def get_delivery(
     api_url: str, device_uuid: str, secret: str, delivery_id: int
 ) -> dict:

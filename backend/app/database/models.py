@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -881,6 +881,19 @@ class TaskDelivery(Base):
         Index("ix_task_deliveries_device_status", "device_id", "status"),
         Index("ix_task_deliveries_experience_id", "experience_id"),
         Index("ix_task_deliveries_status", "status"),
+        # Defense-in-depth: at most one live (pending/claimed) row per
+        # task/project pair. The service pre-check reports duplicates
+        # first; this index closes the concurrent-insert race.
+        Index(
+            "uq_task_deliveries_live_pair",
+            "experience_id",
+            "managed_project_id",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('pending', 'claimed')"
+            ),
+            sqlite_where=text("status IN ('pending', 'claimed')"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)

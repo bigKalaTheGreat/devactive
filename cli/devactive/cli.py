@@ -120,6 +120,10 @@ def build_parser() -> argparse.ArgumentParser:
         "status", help="Inspect one assigned task."
     )
     tasks_status.add_argument("task_id", help="Delivery ID.")
+    tasks_ack = tasks_sub.add_parser(
+        "ack", help="Acknowledge a claimed task after reading it."
+    )
+    tasks_ack.add_argument("task_id", help="Delivery ID.")
     return parser
 
 
@@ -530,43 +534,184 @@ def cmd_tasks_list() -> int:
     return 0
 
 
+def _present_instructions(item: dict) -> None:
+    """Display a delivery only from an already-fetched payload."""
+    _show_delivery(item)
+    print(f"instructions: {item.get('description') or '(none)'}")
+
+
+def _try_ack(
+    api_url: str, device_uuid: str, secret: str, delivery_id: int
+) -> tuple[bool, str | None]:
+    """Ack one displayed delivery. Returns (ok, warning)."""
+    from devactive.api import ack_delivered as api_ack
+
+    try:
+        api_ack(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        if exc.status_code == 409 and "already delivered" in str(exc).lower():
+            return True, None
+        return False, str(exc)
+    return True, None
+
+
 def cmd_tasks_poll() -> int:
-    from devactive.api import claim_delivery as api_claim
+    from devactive.api import (
+        claim_delivery as api_claim,
+        get_delivery as api_get_delivery,
+    )
+    from devactive.api import (
+        list_my_deliveries as api_list_deliveries,
+    )
 
     config = load_config()
     creds = _require_device(config)
     if creds is None:
         return 1
     device_uuid, secret = creds
+    api_url = config.get("api_url", "")
     try:
-        from devactive.api import (
-            list_my_deliveries as api_list_deliveries,
-        )
-
-        items = api_list_deliveries(
-            config.get("api_url", ""), device_uuid, secret
-        )
+        items = api_list_deliveries(api_url, device_uuid, secret)
     except ApiError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     claimed = 0
+    acked = 0
+    ack_failed: list[int] = []
+    claimed_ids: set[int] = set()
     for item in items:
         if item.get("status") != "pending":
             continue
         try:
-            result = api_claim(
-                config.get("api_url", ""),
-                device_uuid,
-                secret,
-                int(item["id"]),
-            )
+            delivery_id = int(item["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        try:
+            result = api_claim(api_url, device_uuid, secret, delivery_id)
         except ApiError as exc:
             print(f"warning: claim #{item.get('id')} failed: {exc}")
             continue
         claimed += 1
-        _show_delivery(result)
-        print(f"instructions: {result.get('description') or '(none)'}")
-    print(f"claimed {claimed} task(s).")
+        claimed_ids.add(delivery_id)
+        _present_instructions(result)
+        ok, warning = _try_ack(api_url, device_uuid, secret, delivery_id)
+        if ok:
+            acked += 1
+            print(f"acknowledged #{delivery_id}.")
+        else:
+            ack_failed.append(delivery_id)
+            print(
+                f"warning: acknowledged receipt of #{delivery_id} "
+                f"failed ({warning}). The claim is preserved; retry "
+                f"with `devactive tasks ack {delivery_id}`."
+            )
+    # Crash recovery: re-display deliveries claimed earlier but never
+    # acknowledged, then acknowledge them now that instructions show.
+    for item in items:
+        if item.get("status") != "claimed":
+            continue
+        try:
+            delivery_id = int(item["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if delivery_id in claimed_ids:
+            continue
+        try:
+            fresh = api_get_delivery(
+                api_url, device_uuid, secret, delivery_id
+            )
+        except ApiError as exc:
+            print(f"warning: retry #{item.get('id')} failed: {exc}")
+            continue
+        if fresh.get("status") == "delivered":
+            print(f"#{delivery_id} already acknowledged.")
+            continue
+        if fresh.get("status") != "claimed":
+            print(
+                f"warning: #{delivery_id} is {fresh.get('status')}; "
+                "not acknowledged."
+            )
+            continue
+        _present_instructions(fresh)
+        ok, warning = _try_ack(api_url, device_uuid, secret, delivery_id)
+        if ok:
+            acked += 1
+            print(f"acknowledged #{delivery_id}.")
+        else:
+            ack_failed.append(delivery_id)
+            print(
+                f"warning: acknowledged receipt of #{delivery_id} "
+                f"failed ({warning}). The claim is preserved; retry "
+                f"with `devactive tasks ack {delivery_id}`."
+            )
+    print(f"claimed {claimed} task(s), acknowledged {acked} task(s).")
+    if ack_failed:
+        ids = ", ".join(f"#{i}" for i in ack_failed)
+        print(
+            f"warning: {len(ack_failed)} acknowledgement(s) failed "
+            f"({ids}); claims preserved, retry after reading."
+        )
+        return 1
+    return 0
+
+
+def cmd_tasks_ack(task_id: str) -> int:
+    from devactive.api import (
+        ack_delivered as api_ack,
+        get_delivery as api_get_delivery,
+    )
+
+    try:
+        delivery_id = int(task_id)
+    except ValueError:
+        print(f"error: invalid task ID: {task_id}", file=sys.stderr)
+        return 2
+    config = load_config()
+    creds = _require_device(config)
+    if creds is None:
+        return 1
+    device_uuid, secret = creds
+    api_url = config.get("api_url", "")
+    try:
+        item = api_get_delivery(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    # Instructions are always presented before any acknowledgement.
+    _present_instructions(item)
+    status = item.get("status")
+    if status == "delivered":
+        print(f"#{delivery_id} already acknowledged.")
+        return 0
+    if status == "cancelled":
+        reason = item.get("cancel_reason")
+        print(
+            f"error: #{delivery_id} was cancelled and cannot be "
+            f"acknowledged.{(' Reason: ' + str(reason)) if reason else ''}",
+            file=sys.stderr,
+        )
+        return 1
+    if status != "claimed":
+        print(
+            f"error: #{delivery_id} is {status}; only a claimed task "
+            "can be acknowledged (run `devactive tasks poll` first).",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        api_ack(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        if exc.status_code == 409 and "already delivered" in str(
+            exc
+        ).lower():
+            print(f"#{delivery_id} already acknowledged.")
+            return 0
+        print(
+            f"warning: acknowledgement of #{delivery_id} failed "
+            f"({exc}). The claim is preserved; retry after reading.",
+        )
+        return 1
+    print(f"acknowledged #{delivery_id}.")
     return 0
 
 
@@ -591,6 +736,8 @@ def cmd_tasks_status(task_id: str) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     _show_delivery(item)
+    if item.get("status") == "cancelled" and item.get("cancel_reason"):
+        print(f"cancel reason: {item.get('cancel_reason')}")
     print(f"instructions: {item.get('description') or '(none)'}")
     print(f"expires: {item.get('expires_at')}")
     return 0
@@ -644,6 +791,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_tasks_poll()
         if args.tasks_command == "status":
             return cmd_tasks_status(args.task_id)
+        if args.tasks_command == "ack":
+            return cmd_tasks_ack(args.task_id)
         parser.parse_args(["tasks", "--help"])
         return 2
     parser.print_help()

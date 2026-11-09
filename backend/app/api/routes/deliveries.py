@@ -37,6 +37,7 @@ def _shape(delivery, brief: dict) -> dict:
         "managed_project_id": delivery.managed_project_id,
         "device_id": delivery.device_id,
         "status": delivery.status,
+        "cancel_reason": delivery.cancel_reason,
         "title": brief.get("title"),
         "description": brief.get("description"),
         "expires_at": delivery.expires_at.isoformat(),
@@ -63,12 +64,12 @@ async def _with_brief(db, delivery) -> dict:
 
 
 def _delivery_error(exc: Exception) -> HTTPException:
-    message = str(exc)
+    message = str(exc) or "Delivery request failed."
     if isinstance(exc, delivery_service.DeviceForbidden):
         return HTTPException(status_code=403, detail=message)
-    if "not found" in message.lower():
+    if isinstance(exc, delivery_service.DeliveryNotFound):
         return HTTPException(status_code=404, detail=message)
-    if "already" in message.lower():
+    if isinstance(exc, delivery_service.DeliveryConflict):
         return HTTPException(status_code=409, detail=message)
     return HTTPException(status_code=400, detail=message)
 
@@ -141,13 +142,10 @@ async def cancel_delivery(
             user_id=current_user.id,
             delivery_id=delivery_id,
             reason=payload.reason,
+            project_id=project_id,
         )
     except Exception as exc:
         raise _delivery_error(exc) from exc
-    if delivery.managed_project_id != project_id:
-        raise HTTPException(
-            status_code=404, detail="Delivery not found"
-        )
     return await _with_brief(db, delivery)
 
 
