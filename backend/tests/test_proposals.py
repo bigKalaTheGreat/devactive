@@ -205,6 +205,34 @@ async def test_proposal_success_and_hash_binding(tmp_path, monkeypatch):
             # Nothing was written anywhere near the request.
             after = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
             assert before == after
+            # Unbound AI paths become creations bound to empty content.
+            fake_provider(
+                monkeypatch,
+                {
+                    "summary": "Add helper",
+                    "changes": [
+                        {
+                            "path": "new_helper.py",
+                            "action": "write",
+                            "content": "HELPER=1\n",
+                        }
+                    ],
+                },
+            )
+            resp = await client.post(
+                f"/devices/me/deliveries/{did}/proposal",
+                json={"files": [{"path": "a.py", "content": ORIGINAL}]},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            entry = resp.json()["files"][0]
+            assert entry["create"] is True
+            assert entry["path"] == "new_helper.py"
+            assert entry["original_sha256"] == hashlib.sha256(b"").hexdigest()
+            assert entry["proposed_sha256"] == hashlib.sha256(
+                b"HELPER=1\n"
+            ).hexdigest()
+            assert "+HELPER=1" in entry["diff"]
             # Empty proposal is a clean no-op, not an error.
             fake_provider(monkeypatch, {"summary": "None", "changes": []})
             resp = await client.post(
@@ -273,7 +301,7 @@ async def test_proposal_rejections(monkeypatch):
                 headers=headers,
             )
             assert resp.status_code == 400, resp.text
-            # Unbound file.
+            # Unbound AI path becomes a creation, not an error.
             fake_provider(
                 monkeypatch, change_for("y")
             )
@@ -282,7 +310,27 @@ async def test_proposal_rejections(monkeypatch):
                 json={"files": [{"path": "b.py", "content": "x"}]},
                 headers=headers,
             )
-            # AI proposes a.py which was not sent.
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["files"][0]["create"] is True
+            # Traversal in an AI-proposed path is still rejected.
+            fake_provider(
+                monkeypatch,
+                {
+                    "summary": "s",
+                    "changes": [
+                        {
+                            "path": "../evil.py",
+                            "action": "write",
+                            "content": "x",
+                        }
+                    ],
+                },
+            )
+            resp = await client.post(
+                f"/devices/me/deliveries/{did}/proposal",
+                json={"files": [{"path": "b.py", "content": "x"}]},
+                headers=headers,
+            )
             assert resp.status_code == 400, resp.text
             # Size limits.
             many = {

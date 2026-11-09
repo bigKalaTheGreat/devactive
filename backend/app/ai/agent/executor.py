@@ -113,6 +113,12 @@ Use this exact structure:
     ]
 }}
 
+Actions are "write" (create or overwrite with complete content),
+"delete" (remove the file; content must be ""), or "replace"
+(overwrite with complete content). Deletion and replacement
+require separate explicit approval downstream and are never
+applied automatically.
+
 Rules:
 
 1. Only include files that actually need modification.
@@ -2123,18 +2129,27 @@ USER QUESTION:
                 ),
                 "files": [],
             }
-        validated = self._validate_changes(changes)
+        validated = self._validate_changes(
+            changes, allow_destructive=True
+        )
         if len(validated) > PROPOSAL_MAX_FILES:
             raise ValueError("Proposal exceeds file limit.")
         rendered: list[dict[str, Any]] = []
         for change in validated:
-            if change.path not in originals:
-                raise ValueError(
-                    f"Proposal targets unbound file {change.path!r}."
-                )
+            # Paths not among the supplied originals are new-file
+            # creations, bound to empty original content. Lexical
+            # safety is already enforced by _validate_changes; the
+            # CLI must additionally verify the target does not exist
+            # and its parent is inside the project root.
+            is_create = change.path not in originals
+            original = originals.get(change.path, "")
             if len(change.content) > PROPOSAL_MAX_CONTENT_CHARS:
                 raise ValueError(f"Proposed file {change.path!r} is too large.")
-            original = originals[change.path]
+            if change.action == "delete" and change.content != "":
+                raise ValueError(
+                    f"Delete proposal for {change.path!r} must not "
+                    "carry content."
+                )
             original_hash = hashlib.sha256(
                 original.encode("utf-8")
             ).hexdigest()
@@ -2157,6 +2172,10 @@ USER QUESTION:
             rendered.append(
                 {
                     "path": change.path,
+                    "op": "create"
+                    if is_create
+                    else change.action,
+                    "create": is_create,
                     "original_sha256": original_hash,
                     "proposed_sha256": proposed_hash,
                     "proposed_content": change.content,
@@ -2176,10 +2195,14 @@ USER QUESTION:
     def _validate_changes(
         self,
         changes: list[Any],
+        *,
+        allow_destructive: bool = False,
     ) -> list[FileChange]:
         """
         Validate all proposed changes before anything
-        is written.
+        is written. Destructive actions (delete/replace) are
+        rejected unless explicitly allowed by the caller; the
+        server-side apply path never allows them.
         """
 
         validated: list[FileChange] = []
@@ -2230,7 +2253,8 @@ USER QUESTION:
                     f"Change #{index} has invalid content."
                 )
 
-            if action != "write":
+            allowed = ("write", "delete", "replace") if allow_destructive else ("write",)
+            if action not in allowed:
 
                 raise ValueError(
                     f"Unsupported action '{action}' "

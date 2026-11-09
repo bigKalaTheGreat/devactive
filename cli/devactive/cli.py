@@ -136,6 +136,10 @@ def build_parser() -> argparse.ArgumentParser:
         "propose", help="Request a preview-only fix proposal."
     )
     tasks_propose.add_argument("task_id", help="Delivery ID.")
+    tasks_apply = tasks_sub.add_parser(
+        "apply", help="Apply an accepted proposal after re-verification."
+    )
+    tasks_apply.add_argument("task_id", help="Delivery ID.")
     return parser
 
 
@@ -762,6 +766,7 @@ def _report_outcome(
     delivery_id: int,
     record: dict,
     result: dict,
+    summary: str | None = None,
 ) -> bool:
     """Submit one terminal outcome; never re-executes anything."""
     import uuid as uuid_module
@@ -780,7 +785,7 @@ def _report_outcome(
         "idempotency_key": record["report_key"],
         "exit_code": result.get("exit_code"),
         "duration_s": result.get("duration_s"),
-        "summary": f"supervised snapshot for delivery #{delivery_id}",
+        "summary": summary or f"supervised snapshot for delivery #{delivery_id}",
         "changed_files": result.get("changed_files") or [],
         "output_excerpt": result.get("output"),
         "failure_reason": result.get("reason"),
@@ -922,6 +927,13 @@ def cmd_tasks_propose(task_id: str) -> int:
         return 1
     print(f"proposal: {proposal.get('summary') or '(no summary)'}")
     for entry in proposal.get("files", []):
+        op = entry.get("op") or (
+            "create" if entry.get("create") else "write"
+        )
+        mark = {"create": "+", "write": "~", "delete": "-",
+                "replace": "="}.get(op, "?")
+        print(f"  {mark} {op}: {entry.get('path')}")
+    for entry in proposal.get("files", []):
         print(f"--- {entry.get('path')} "
               f"(sha {str(entry.get('original_sha256'))[:12]} -> "
               f"{str(entry.get('proposed_sha256'))[:12]})")
@@ -949,13 +961,19 @@ def cmd_tasks_propose(task_id: str) -> int:
     record = exec_mod.load_record(delivery_id) or exec_mod._blank_record(
         delivery_id, int(item.get("managed_project_id"))
     )
+    sent_by_path = {f["path"]: f["content"] for f in files}
     record["proposal"] = {
         "summary": proposal.get("summary"),
         "files": [
             {
                 "path": e.get("path"),
+                "op": e.get("op")
+                or ("create" if e.get("create") else "write"),
+                "create": bool(e.get("create")),
                 "original_sha256": e.get("original_sha256"),
                 "proposed_sha256": e.get("proposed_sha256"),
+                "original_content": sent_by_path.get(e.get("path"), ""),
+                "proposed_content": e.get("proposed_content"),
             }
             for e in proposal.get("files", [])
         ],
@@ -964,6 +982,631 @@ def cmd_tasks_propose(task_id: str) -> int:
     exec_mod.save_record(record)
     print("accepted for a future apply stage; no files were modified."
           if accepted else "declined; nothing was modified.")
+    return 0
+
+
+def _reconcile_interrupted_apply(
+    record: dict, entries: list, verified: list[dict]
+) -> str:
+    """Classify an interrupted apply as done, clean, or conflicted.
+
+    Returns "applied" (all files already match proposed content),
+    "clean" (all files still match original content — safe to retry),
+    or raises :class:`ExecutionError` (mixed state: manual inspection
+    required, never silently replayed).
+    """
+    import os
+
+    from devactive import execution as exec_mod
+
+    by_path = {e["path"]: e for e in entries}
+    states = []
+    for target in verified:
+        stored = by_path[target["path"]]
+        op = exec_mod.entry_op(stored)
+        if op == "create":
+            # Created files: present+matching means applied; a clean
+            # retry requires the name to be absent again.
+            if not os.path.exists(target["target"]):
+                states.append("clean")
+                continue
+            with open(target["target"], "rb") as fh:
+                current = fh.read(exec_mod.APPLY_MAX_FILE_BYTES + 1)
+            if exec_mod.hash_bytes(current) == stored["proposed_sha256"]:
+                states.append("applied")
+            else:
+                raise exec_mod.ExecutionError(
+                    f"Apply target {target['path']!r} matches neither the "
+                    "absent nor the proposed state; manual inspection "
+                    "is required."
+                )
+            continue
+        if op == "delete":
+            # Deleted files: absent means applied; present+matching
+            # the original means clean. Anything else is uncertain.
+            if not os.path.lexists(target["target"]):
+                states.append("applied")
+                continue
+            with open(target["target"], "rb") as fh:
+                current = fh.read(exec_mod.APPLY_MAX_FILE_BYTES + 1)
+            if exec_mod.hash_bytes(current) == stored["original_sha256"]:
+                states.append("clean")
+            else:
+                raise exec_mod.ExecutionError(
+                    f"Apply target {target['path']!r} matches neither the "
+                    "removed nor the original state; manual inspection "
+                    "is required."
+                )
+            continue
+        with open(target["target"], "rb") as fh:
+            current = fh.read(exec_mod.APPLY_MAX_FILE_BYTES + 1)
+        current_hash = exec_mod.hash_bytes(current)
+        if current_hash == stored["proposed_sha256"]:
+            states.append("applied")
+        elif current_hash == stored["original_sha256"]:
+            states.append("clean")
+        else:
+            raise exec_mod.ExecutionError(
+                f"Apply target {target['path']!r} matches neither the "
+                "original nor the proposed content; manual inspection "
+                "is required."
+            )
+    if all(s == "applied" for s in states):
+        return "applied"
+    if all(s == "clean" for s in states):
+        return "clean"
+    raise exec_mod.ExecutionError(
+        "Interrupted apply left files in a mixed state; manual "
+        "inspection is required."
+    )
+
+
+def _verify_all_targets(exec_mod, root: str, entries: list) -> list:
+    """Run the per-entry filesystem verifiers without writing anything.
+
+    Dispatches on the canonical operation (create/delete/write/replace)
+    so the pre-confirmation check and the post-approval preflight use
+    exactly the same verification. Raises
+    :class:`ExecutionError` on the first failure.
+    """
+    targets = []
+    for entry in entries:
+        op = exec_mod.entry_op(entry)
+        if op == "create":
+            target = exec_mod.verify_create_target(root, dict(entry))
+            target["op"] = "create"
+        elif op == "delete":
+            target = exec_mod.verify_delete_target(root, dict(entry))
+            target["op"] = "delete"
+        else:
+            target = exec_mod.verify_apply_target(root, dict(entry))
+            target["op"] = op
+        targets.append(target)
+    return targets
+
+
+def cmd_tasks_apply(task_id: str) -> int:
+    """Apply an accepted proposal after re-verification and approval."""
+    import hashlib as hashlib_module
+    import os
+
+    from devactive import execution as exec_mod
+    from devactive.api import get_delivery as api_get_delivery
+
+    try:
+        delivery_id = int(task_id)
+    except ValueError:
+        print(f"error: invalid task ID: {task_id}", file=sys.stderr)
+        return 2
+    config = load_config()
+    creds = _require_device(config)
+    if creds is None:
+        return 1
+    device_uuid, secret = creds
+    api_url = config.get("api_url", "")
+    record = exec_mod.load_record(delivery_id)
+    proposal = (record or {}).get("proposal")
+    if (
+        record is None
+        or not isinstance(proposal, dict)
+        or proposal.get("accepted") is not True
+    ):
+        print(
+            f"error: no accepted proposal for #{task_id} "
+            "(run `devactive tasks propose` and accept first).",
+            file=sys.stderr,
+        )
+        return 1
+    entries = proposal.get("files") or []
+    if not entries:
+        print("error: accepted proposal has no files.", file=sys.stderr)
+        return 1
+    try:
+        item = api_get_delivery(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if item.get("status") not in ("claimed", "delivered"):
+        print(
+            f"error: #{delivery_id} is {item.get('status')}; apply "
+            "requires a claimed delivery.",
+            file=sys.stderr,
+        )
+        return 1
+    if int(item.get("managed_project_id")) != record.get("project_id"):
+        print(
+            f"error: delivery #{delivery_id} is not for the recorded "
+            "project; refusing.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        project = exec_mod.fetch_authorized_project(
+            api_url, device_uuid, secret, record["project_id"]
+        )
+        root = exec_mod.resolve_project_root(
+            registered_local_path=str(project.get("local_path") or ""),
+            scan_roots=[str(r) for r in (config.get("scan_roots") or [])],
+        )
+    except exec_mod.ExecutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if isinstance(record.get("apply"), dict) and record["apply"].get(
+        "state"
+    ) == "applied":
+        print(
+            f"error: #{delivery_id} was already applied; refusing a "
+            "duplicate.",
+            file=sys.stderr,
+        )
+        return 1
+    seen_paths: set[str] = set()
+    for entry in entries:
+        # Explicitly unknown operations are rejected here. Entries
+        # without an op predate operation tracking and fall back to
+        # the legacy create flag inside entry_op().
+        raw_op = entry.get("op")
+        if raw_op is not None and raw_op not in (
+            "write", "create", "delete", "replace"
+        ):
+            print(
+                f"error: unknown operation {raw_op!r} for "
+                f"{entry.get('path')!r}; request a fresh proposal.",
+                file=sys.stderr,
+            )
+            return 1
+        if entry.get("path") in seen_paths:
+            print(
+                f"error: duplicate proposal entry for "
+                f"{entry.get('path')!r}; refusing.",
+                file=sys.stderr,
+            )
+            return 1
+        seen_paths.add(entry.get("path"))
+    for entry in entries:
+        op = exec_mod.entry_op(entry)
+        for key in ("path", "original_sha256", "proposed_sha256"):
+            if not isinstance(entry.get(key), str) or not entry[key]:
+                print(
+                    "error: accepted proposal is missing appliable "
+                    "content; request a fresh proposal.",
+                    file=sys.stderr,
+                )
+                return 1
+        if not isinstance(entry.get("proposed_content"), str) or (
+            not entry["proposed_content"] and op != "delete"
+        ):
+            print(
+                "error: accepted proposal is missing appliable "
+                "content; request a fresh proposal.",
+                file=sys.stderr,
+            )
+            return 1
+        if not isinstance(entry.get("original_content"), str):
+            print(
+                "error: accepted proposal is missing appliable "
+                "content; request a fresh proposal.",
+                file=sys.stderr,
+            )
+            return 1
+        if hashlib_module.sha256(
+            entry["original_content"].encode("utf-8")
+        ).hexdigest() != entry["original_sha256"]:
+            print(
+                "error: stored original content does not match its "
+                "hash; request a fresh proposal.",
+                file=sys.stderr,
+            )
+            return 1
+        if hashlib_module.sha256(
+            entry["proposed_content"].encode("utf-8")
+        ).hexdigest() != entry["proposed_sha256"]:
+            print(
+                "error: stored proposed content does not match its "
+                "hash; request a fresh proposal.",
+                file=sys.stderr,
+            )
+            return 1
+    if isinstance(record.get("apply"), dict) and record["apply"].get(
+        "state"
+    ) == "applying":
+        try:
+            resolved = [
+                exec_mod.locate_apply_target(root, entry.get("path"))
+                for entry in entries
+            ]
+        except exec_mod.ExecutionError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        try:
+            outcome = _reconcile_interrupted_apply(
+                record, entries, resolved
+            )
+        except exec_mod.ExecutionError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if outcome == "applied":
+            record["apply"] = {
+                "state": "applied",
+                "reason": "reconciled after interruption",
+                "at": exec_mod._utcnow(),
+                "files": [t["path"] for t in resolved],
+            }
+            exec_mod.save_record(record)
+            print("previous apply already completed; nothing rewritten.")
+            _report_outcome(
+                api_url, device_uuid, secret, delivery_id, record,
+                {"status": "completed",
+                 "changed_files": [t["path"] for t in resolved]},
+                summary=f"supervised apply for delivery #{delivery_id}",
+            )
+            return 0
+        record["apply"] = None
+        exec_mod.save_record(record)
+        print("previous interrupted apply left no changes; re-verified.")
+    try:
+        verified = _verify_all_targets(exec_mod, root, entries)
+    except exec_mod.ExecutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        record["apply"] = {
+            "state": "failed",
+            "reason": str(exc),
+            "at": exec_mod._utcnow(),
+        }
+        exec_mod.save_record(record)
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "failed", "reason": str(exc), "changed_files": []},
+            summary=f"supervised apply for delivery #{delivery_id}",
+        )
+        return 1
+    digest = exec_mod.proposal_digest(entries)
+    by_op: dict[str, list] = {}
+    for target in verified:
+        by_op.setdefault(target["op"], []).append(target)
+    print(f"applying {len(verified)} file(s) under {root} "
+          f"(proposal {digest}):")
+    for label, key, mark in (
+        ("new files (will be created)", "create", "+"),
+        ("modified files", "write", "~"),
+        ("replaced files", "replace", "="),
+        ("deleted files", "delete", "-"),
+    ):
+        if by_op.get(key):
+            print(f"{label}:")
+            for target in by_op[key]:
+                print(f"  {mark} {target['path']}")
+    for target in verified:
+        if target["op"] == "delete":
+            preview = exec_mod.redact_secrets(
+                target["original"][:6000].decode("utf-8", errors="replace")
+            )
+            print(f"--- {target['path']} (deleted; current content:)")
+            print(preview)
+            continue
+        diff = exec_mod.redact_secrets(
+            exec_mod.render_apply_diff(
+                target["path"], target["original"], target["proposed"]
+            )
+        )
+        print(f"--- {target['path']}")
+        print(diff)
+    try:
+        answer = input(
+            f"Type APPLY {delivery_id} {digest} to write these files: "
+        )
+    except (EOFError, KeyboardInterrupt):
+        print("\nnot applied; nothing was written.")
+        return 1
+    if answer.strip() != f"APPLY {delivery_id} {digest}":
+        print("not applied; nothing was written.")
+        return 1
+    for target in verified:
+        if target["op"] not in ("delete", "replace"):
+            continue
+        verb = "DELETE" if target["op"] == "delete" else "REPLACE"
+        try:
+            specific = input(
+                f"Type {verb} {delivery_id} {target['path']} to confirm: "
+            )
+        except (EOFError, KeyboardInterrupt):
+            print("\nnot applied; nothing was written.")
+            return 1
+        if specific.strip() != f"{verb} {delivery_id} {target['path']}":
+            print("not applied; nothing was written.")
+            return 1
+    # Post-approval preflight (Stage 3.6K): anything may have changed
+    # while the confirmation prompts were displayed — file contents,
+    # symlinks, creation targets, device/project authorization, the
+    # delivery itself, or the stored proposal. Revalidate everything
+    # from freshly loaded state before the first filesystem mutation.
+    # Any failure refuses the whole proposal with nothing written.
+    try:
+        fresh_record = exec_mod.load_record(delivery_id)
+        fresh_proposal = (fresh_record or {}).get("proposal")
+        fresh_entries = (
+            fresh_proposal.get("files")
+            if isinstance(fresh_proposal, dict)
+            else None
+        )
+        if (
+            fresh_record is None
+            or not isinstance(fresh_proposal, dict)
+            or fresh_proposal.get("accepted") is not True
+            or not isinstance(fresh_entries, list)
+            or not fresh_entries
+        ):
+            raise exec_mod.ExecutionError(
+                "stored proposal changed after approval; refusing."
+            )
+        # Approval is bound to the exact confirmed digest, and the
+        # stored entries must additionally be byte-identical to what
+        # was displayed: same operations, paths, hashes and contents.
+        if exec_mod.proposal_digest(fresh_entries) != digest:
+            raise exec_mod.ExecutionError(
+                "proposal changed after approval; refusing."
+            )
+        if fresh_entries != entries:
+            raise exec_mod.ExecutionError(
+                "proposal changed after approval; refusing."
+            )
+        for fresh in fresh_entries:
+            op = exec_mod.entry_op(fresh)
+            if not isinstance(fresh.get("proposed_content"), str) or (
+                not fresh["proposed_content"] and op != "delete"
+            ):
+                raise exec_mod.ExecutionError(
+                    "stored proposal content changed after approval; "
+                    "refusing."
+                )
+            if not isinstance(fresh.get("original_content"), str):
+                raise exec_mod.ExecutionError(
+                    "stored proposal content changed after approval; "
+                    "refusing."
+                )
+            if hashlib_module.sha256(
+                fresh["original_content"].encode("utf-8")
+            ).hexdigest() != fresh.get("original_sha256"):
+                raise exec_mod.ExecutionError(
+                    "stored original content changed after approval; "
+                    "refusing."
+                )
+            if hashlib_module.sha256(
+                fresh["proposed_content"].encode("utf-8")
+            ).hexdigest() != fresh.get("proposed_sha256"):
+                raise exec_mod.ExecutionError(
+                    "stored proposed content changed after approval; "
+                    "refusing."
+                )
+        # Device, delivery and project authorization are rechecked
+        # against the backend: revocation during approval must refuse.
+        fresh_item = api_get_delivery(
+            api_url, device_uuid, secret, delivery_id
+        )
+        if fresh_item.get("status") not in ("claimed", "delivered"):
+            raise exec_mod.ExecutionError(
+                f"delivery #{delivery_id} is now "
+                f"{fresh_item.get('status')}; refusing."
+            )
+        if (
+            int(fresh_item.get("managed_project_id"))
+            != fresh_record.get("project_id")
+        ):
+            raise exec_mod.ExecutionError(
+                f"delivery #{delivery_id} is no longer bound to the "
+                "approved project; refusing."
+            )
+        fresh_project = exec_mod.fetch_authorized_project(
+            api_url, device_uuid, secret, fresh_record["project_id"]
+        )
+        fresh_root = exec_mod.resolve_project_root(
+            registered_local_path=str(fresh_project.get("local_path") or ""),
+            scan_roots=[str(r) for r in (config.get("scan_roots") or [])],
+        )
+        if fresh_root != root:
+            raise exec_mod.ExecutionError(
+                "project root changed after approval; refusing."
+            )
+        verified = _verify_all_targets(exec_mod, fresh_root, fresh_entries)
+        entries = fresh_entries
+    except (ApiError, exec_mod.ExecutionError) as exc:
+        reason = (
+            f"post-approval revalidation failed ({exc}); nothing was "
+            "written"
+        )
+        print(f"error: {reason}", file=sys.stderr)
+        record["apply"] = {
+            "state": "failed",
+            "reason": reason,
+            "at": exec_mod._utcnow(),
+        }
+        exec_mod.save_record(record)
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "failed", "reason": reason, "changed_files": []},
+            summary=f"supervised apply for delivery #{delivery_id}",
+        )
+        return 1
+    try:
+        quarantine = exec_mod.quarantine_dir(delivery_id)
+        backups: dict[str, str] = {}
+        index = 0
+        for target in verified:
+            if target["op"] not in ("delete", "replace"):
+                continue
+            backups[target["path"]] = exec_mod.backup_to_quarantine(
+                quarantine, index, target["original"]
+            )
+            index += 1
+    except (OSError, exec_mod.ExecutionError) as exc:
+        print(f"error: backup failed, nothing was written: {exc}",
+              file=sys.stderr)
+        record["apply"] = {
+            "state": "failed",
+            "reason": f"backup failed ({exc}); nothing was written",
+            "at": exec_mod._utcnow(),
+        }
+        exec_mod.save_record(record)
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "failed",
+             "reason": record["apply"]["reason"],
+             "changed_files": []},
+            summary=f"supervised apply for delivery #{delivery_id}",
+        )
+        return 1
+    record["apply"] = {
+        "state": "applying",
+        "at": exec_mod._utcnow(),
+        "files": [t["path"] for t in verified],
+        "backups": backups,
+    }
+    exec_mod.save_record(record)
+    written: list[dict] = []
+    try:
+        for target in verified:
+            op = target["op"]
+            if op == "create":
+                exec_mod.create_file_confined(
+                    target["target"], target["proposed"], target["mode"]
+                )
+            elif op == "delete":
+                os.unlink(target["target"])
+                if os.path.lexists(target["target"]):
+                    raise OSError(
+                        f"deletion of {target['path']} could not be verified"
+                    )
+            else:
+                exec_mod.write_file_confined(
+                    target["target"], target["proposed"], target["mode"]
+                )
+            written.append(target)
+            record["apply"] = {
+                "state": "applying",
+                "at": exec_mod._utcnow(),
+                "files": [t["path"] for t in written],
+                "backups": backups,
+            }
+            exec_mod.save_record(record)
+        for target in verified:
+            if target["op"] == "delete":
+                if os.path.lexists(target["target"]):
+                    raise OSError(
+                        f"post-delete mismatch for {target['path']}"
+                    )
+                continue
+            with open(target["target"], "rb") as fh:
+                current = fh.read(exec_mod.APPLY_MAX_FILE_BYTES + 1)
+            if exec_mod.hash_bytes(current) != next(
+                e["proposed_sha256"]
+                for e in entries
+                if e["path"] == target["path"]
+            ):
+                raise OSError(f"post-write mismatch for {target['path']}")
+    except (OSError, exec_mod.ExecutionError) as exc:
+        restored_ok = True
+        restored: list[str] = []
+        removed: list[str] = []
+        for target in reversed(written):
+            try:
+                if target["op"] == "create":
+                    exec_mod.remove_created_file(
+                        target["target"], target["proposed"]
+                    )
+                    removed.append(target["path"])
+                elif target["op"] in ("delete", "replace"):
+                    exec_mod.restore_from_backup(
+                        target["target"],
+                        backups[target["path"]],
+                        target["mode"],
+                        target["original"],
+                    )
+                    restored.append(target["path"])
+                else:
+                    exec_mod.write_file_confined(
+                        target["target"], target["original"], target["mode"]
+                    )
+                    with open(target["target"], "rb") as fh:
+                        check = fh.read(exec_mod.APPLY_MAX_FILE_BYTES + 1)
+                    if exec_mod.hash_bytes(check) != next(
+                        e["original_sha256"]
+                        for e in entries
+                        if e["path"] == target["path"]
+                    ):
+                        restored_ok = False
+                    else:
+                        restored.append(target["path"])
+            except (OSError, exec_mod.ExecutionError):
+                restored_ok = False
+        record["apply"] = {
+            "state": "rolled-back",
+            "reason": f"write failed ({exc}); "
+            + (
+                f"restored {', '.join(restored)}"
+                + (
+                    f"; removed created {', '.join(removed)}"
+                    if removed
+                    else ""
+                )
+                if restored_ok
+                else "RESTORE INCOMPLETE — manual check required"
+            ),
+            "at": exec_mod._utcnow(),
+            "backups": backups,
+        }
+        exec_mod.save_record(record)
+        print(f"error: apply failed and was rolled back: {exc}",
+              file=sys.stderr)
+        _report_outcome(
+            api_url, device_uuid, secret, delivery_id, record,
+            {"status": "failed",
+             "reason": record["apply"]["reason"],
+             "changed_files": []},
+            summary=f"supervised apply for delivery #{delivery_id}",
+        )
+        return 1
+    record["apply"] = {
+        "state": "applied",
+        "at": exec_mod._utcnow(),
+        "files": [t["path"] for t in verified],
+        "backups": backups,
+    }
+    exec_mod.save_record(record)
+    changed = [t["path"] for t in verified]
+    deleted = sorted(t["path"] for t in verified if t["op"] == "delete")
+    replaced = sorted(t["path"] for t in verified if t["op"] == "replace")
+    print(f"applied {len(changed)} file(s); no commit, push, or publish ran.")
+    _report_outcome(
+        api_url, device_uuid, secret, delivery_id, record,
+        {"status": "completed",
+         "changed_files": changed,
+         "output": (
+             f"applied: {', '.join(changed)}"
+             + (f"; deleted: {', '.join(deleted)}" if deleted else "")
+             + (f"; replaced: {', '.join(replaced)}" if replaced else "")
+         )},
+        summary=f"supervised apply for delivery #{delivery_id}",
+    )
     return 0
 
 
@@ -1282,6 +1925,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_tasks_report(args.task_id)
         if args.tasks_command == "propose":
             return cmd_tasks_propose(args.task_id)
+        if args.tasks_command == "apply":
+            return cmd_tasks_apply(args.task_id)
         parser.parse_args(["tasks", "--help"])
         return 2
     parser.print_help()

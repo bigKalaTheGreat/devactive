@@ -10,6 +10,8 @@ allowlisted read-only snapshot plus validated instruction bundles
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import os
 import re
@@ -85,6 +87,7 @@ _REPORT_DEFAULTS = {
     "result": None,
     "steps": [],
     "proposal": None,
+    "apply": None,
 }
 
 
@@ -104,6 +107,7 @@ def _blank_record(delivery_id: int, project_id: int) -> dict:
         "result": None,
         "steps": [],
         "proposal": None,
+        "apply": None,
     }
 
 
@@ -731,3 +735,366 @@ def run_bundle(*, root: str, bundle: dict, record: dict) -> dict:
         "output": "\n".join(outputs)[:STEP_OUTPUT_LIMIT],
         "changed_files": [],
     }
+
+
+# =========================================================
+# Confined source application (Stage 3.6H)
+# =========================================================
+
+APPLY_MAX_FILE_BYTES = 100_000
+APPLY_OUTPUT_LIMIT = 6000
+
+
+def hash_bytes(data: bytes) -> str:
+    """SHA-256 hex of in-memory bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def locate_apply_target(root: str, path: str | None) -> dict:
+    """Locate an apply target inside the root without touching content.
+
+    Checks: lexical path and containment only — the target may or
+    may not exist yet. Used for interrupted-apply reconciliation,
+    where created files can legitimately be absent.
+
+    The returned target keeps the lexical final component. The
+    resolved path is used only for the containment check, so that
+    symlink checks on the named object (and not its target) decide
+    whether the proposal acts on the file the user approved.
+    """
+    _validate_bundle_path(path)
+    joined = os.path.normpath(os.path.join(root, path))
+    if joined != root and not joined.startswith(root + os.sep):
+        raise ExecutionError(
+            f"Apply target {path!r} escapes the project root."
+        )
+    resolved = os.path.realpath(joined)
+    if resolved != root and not resolved.startswith(root + os.sep):
+        raise ExecutionError(
+            f"Apply target {path!r} escapes the project root."
+        )
+    real_parent = os.path.realpath(os.path.dirname(resolved))
+    if real_parent != root and not real_parent.startswith(root + os.sep):
+        raise ExecutionError(
+            f"Parent of {path!r} escapes the project root."
+        )
+    return {"path": path, "target": joined}
+
+
+def resolve_apply_target(root: str, path: str | None) -> dict:
+    """Resolve one apply target inside the root without hashing.
+
+    Checks: lexical path, containment, existence, regular file
+    (never a symlink, directory, or special file). Used for
+    interrupted-apply reconciliation, where the current bytes may
+    legitimately match the proposed content already.
+    """
+    located = locate_apply_target(root, path)
+    joined = located["target"]
+    if os.path.islink(joined):
+        raise ExecutionError(
+            f"Apply target {path!r} is a symlink; refusing."
+        )
+    if not os.path.isfile(joined) or os.path.isdir(joined):
+        raise ExecutionError(
+            f"Apply target {path!r} is not a regular file."
+        )
+    return {
+        "path": path,
+        "target": joined,
+        "mode": os.stat(joined).st_mode & 0o777,
+    }
+
+
+def verify_apply_target(root: str, entry: dict) -> dict:
+    """Verify one proposed file write without writing anything.
+
+    Checks: lexical path, containment, existence, regular file
+    (never a symlink, directory, or special file), and that the
+    current bytes still match the proposal's original SHA-256.
+    Returns the resolved target plus original bytes and mode for
+    rollback. Raises :class:`ExecutionError` on any mismatch.
+    """
+    if not isinstance(entry, dict):
+        raise ExecutionError("Proposal entry is malformed.")
+    path = entry.get("path")
+    _validate_bundle_path(path)
+    if not isinstance(entry.get("original_content"), str):
+        raise ExecutionError(
+            f"Proposal for {path!r} has no appliable original content; "
+            "request a fresh proposal."
+        )
+    if not isinstance(entry.get("proposed_content"), str):
+        raise ExecutionError(
+            f"Proposal for {path!r} has no appliable proposed content; "
+            "request a fresh proposal."
+        )
+    original = entry["original_content"].encode("utf-8")
+    proposed = entry["proposed_content"].encode("utf-8")
+    if len(original) > APPLY_MAX_FILE_BYTES:
+        raise ExecutionError(f"Proposal file {path!r} exceeds size limit.")
+    if len(proposed) > APPLY_MAX_FILE_BYTES:
+        raise ExecutionError(f"Proposal file {path!r} exceeds size limit.")
+    if hash_bytes(original) != entry.get("original_sha256"):
+        raise ExecutionError(
+            f"Stored original for {path!r} does not match its hash."
+        )
+    resolved = resolve_apply_target(root, path)
+    joined = resolved["target"]
+    with open(joined, "rb") as fh:
+        current = fh.read(APPLY_MAX_FILE_BYTES + 1)
+    if len(current) > APPLY_MAX_FILE_BYTES:
+        raise ExecutionError(f"Apply target {path!r} is too large.")
+    if hash_bytes(current) != entry.get("original_sha256"):
+        raise ExecutionError(
+            f"Apply target {path!r} changed since the proposal; refusing."
+        )
+    return {
+        "path": path,
+        "target": joined,
+        "mode": resolved["mode"],
+        "original": current,
+        "proposed": proposed,
+    }
+
+
+def entry_op(entry: dict) -> str:
+    """Canonical operation for a proposal entry (legacy-safe)."""
+    op = entry.get("op")
+    if op in ("write", "create", "delete", "replace"):
+        return op
+    return "create" if entry.get("create") else "write"
+
+
+def proposal_digest(files: list) -> str:
+    """Short binding hash over the complete proposal file set."""
+    canonical = sorted(
+        (
+            {
+                "path": f.get("path"),
+                "op": entry_op(f),
+                "original_sha256": f.get("original_sha256"),
+                "proposed_sha256": f.get("proposed_sha256"),
+            }
+            for f in files
+            if isinstance(f, dict)
+        ),
+        key=lambda d: str(d.get("path")),
+    )
+    return hashlib.sha256(
+        json.dumps(canonical, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+
+
+def verify_create_target(root: str, entry: dict) -> dict:
+    """Verify a new-file creation without writing anything.
+
+    Requires an explicitly proposed relative path whose parent
+    directory already exists inside the root. Rejects traversal,
+    absolute paths, symlinks, directories, and existing names.
+    The stored original hash must bind empty content.
+    """
+    if not isinstance(entry, dict):
+        raise ExecutionError("Proposal entry is malformed.")
+    path = entry.get("path")
+    _validate_bundle_path(path)
+    if not isinstance(entry.get("proposed_content"), str):
+        raise ExecutionError(
+            f"Proposal for {path!r} has no appliable proposed content; "
+            "request a fresh proposal."
+        )
+    if entry.get("original_sha256") != hash_bytes(b""):
+        raise ExecutionError(
+            f"Proposal for {path!r} is not a clean creation."
+        )
+    proposed = entry["proposed_content"].encode("utf-8")
+    if len(proposed) > APPLY_MAX_FILE_BYTES:
+        raise ExecutionError(f"Proposal file {path!r} exceeds size limit.")
+    located = locate_apply_target(root, path)
+    joined = located["target"]
+    if os.path.islink(joined) or os.path.lexists(joined):
+        raise ExecutionError(
+            f"Apply target {path!r} already exists; refusing."
+        )
+    real_parent = os.path.realpath(os.path.dirname(joined))
+    if not os.path.isdir(real_parent):
+        raise ExecutionError(
+            f"Parent directory of {path!r} does not exist; "
+            "directories are never created automatically."
+        )
+    return {
+        "path": path,
+        "target": joined,
+        "mode": 0o644,
+        "original": b"",
+        "proposed": proposed,
+        "create": True,
+    }
+
+
+def verify_delete_target(root: str, entry: dict) -> dict:
+    """Verify a file deletion without deleting anything.
+
+    Requires an explicitly proposed relative path to an existing
+    regular file (never a symlink, directory, or special file)
+    whose current bytes still match the proposal's original hash.
+    Returns the resolved target, current bytes, and mode for
+    quarantine backup and rollback.
+    """
+    if not isinstance(entry, dict):
+        raise ExecutionError("Proposal entry is malformed.")
+    path = entry.get("path")
+    _validate_bundle_path(path)
+    if not isinstance(entry.get("original_content"), str):
+        raise ExecutionError(
+            f"Proposal for {path!r} has no appliable original content; "
+            "request a fresh proposal."
+        )
+    original = entry["original_content"].encode("utf-8")
+    if hash_bytes(original) != entry.get("original_sha256"):
+        raise ExecutionError(
+            f"Stored original for {path!r} does not match its hash."
+        )
+    located = locate_apply_target(root, path)
+    joined = located["target"]
+    if os.path.islink(joined):
+        raise ExecutionError(
+            f"Apply target {path!r} is a symlink; refusing."
+        )
+    if not os.path.isfile(joined) or os.path.isdir(joined):
+        raise ExecutionError(
+            f"Apply target {path!r} is not a regular file."
+        )
+    with open(joined, "rb") as fh:
+        current = fh.read(APPLY_MAX_FILE_BYTES + 1)
+    if len(current) > APPLY_MAX_FILE_BYTES:
+        raise ExecutionError(f"Apply target {path!r} is too large.")
+    if hash_bytes(current) != entry.get("original_sha256"):
+        raise ExecutionError(
+            f"Apply target {path!r} changed since the proposal; refusing."
+        )
+    return {
+        "path": path,
+        "target": joined,
+        "mode": os.stat(joined).st_mode & 0o777,
+        "original": current,
+        "proposed": b"",
+        "op": "delete",
+    }
+
+
+def quarantine_dir(delivery_id: int) -> str:
+    """Backup directory for one delivery's destructive operations."""
+    path = os.path.join(
+        journal_dir(), "quarantine", str(int(delivery_id))
+    )
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def backup_to_quarantine(
+    quarantine: str, index: int, data: bytes
+) -> str:
+    """Store recoverable bytes; returns the backup path."""
+    backup = os.path.join(quarantine, f"{index:03d}.bak")
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(backup, 0o600)
+    return backup
+
+
+def restore_from_backup(
+    target: str, backup: str, mode: int, expected: bytes
+) -> None:
+    """Restore quarantined bytes and verify the result."""
+    with open(backup, "rb") as fh:
+        data = fh.read(APPLY_MAX_FILE_BYTES + 1)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(target, mode)
+    with open(target, "rb") as fh:
+        check = fh.read(APPLY_MAX_FILE_BYTES + 1)
+    if hash_bytes(check) != hash_bytes(expected):
+        raise ExecutionError(
+            f"Restoration of {target!r} could not be verified."
+        )
+
+
+def remove_created_file(target: str, proposed: bytes) -> None:
+    """Remove a file this application created, verifying first.
+
+    Refuses to remove anything whose current bytes are not exactly
+    what this run wrote — never removes externally modified files.
+    """
+    with open(target, "rb") as fh:
+        current = fh.read(APPLY_MAX_FILE_BYTES + 1)
+    if hash_bytes(current) != hash_bytes(proposed):
+        raise ExecutionError(
+            f"Created file changed externally; refusing to remove {target!r}."
+        )
+    os.unlink(target)
+    if os.path.lexists(target):
+        raise ExecutionError(f"Removal of {target!r} could not be verified.")
+
+
+def render_apply_diff(path: str, original: bytes, proposed: bytes) -> str:
+    """Bounded unified diff for display (never executed)."""
+    old = original.decode("utf-8", errors="replace").splitlines()
+    new = proposed.decode("utf-8", errors="replace").splitlines()
+    diff = "\n".join(
+        difflib.unified_diff(
+            old, new, fromfile=f"a/{path}", tofile=f"b/{path}",
+            lineterm="",
+        )
+    )
+    if len(diff) > APPLY_OUTPUT_LIMIT:
+        return diff[:APPLY_OUTPUT_LIMIT] + "\n…(truncated)"
+    return diff
+
+
+def create_file_confined(target: str, data: bytes, mode: int) -> None:
+    """Create a new file exclusively. Fails if the name exists.
+
+    ``O_CREAT | O_EXCL`` guarantees no accidental overwrite; pure
+    filesystem calls only — no shell, no subprocess.
+    """
+    fd = os.open(
+        target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+    )
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(target, mode)
+
+
+def write_file_confined(target: str, data: bytes, mode: int) -> None:
+    """Write bytes with pure filesystem calls. No shell, no subprocess."""
+    fd = os.open(target, os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(target, mode)
