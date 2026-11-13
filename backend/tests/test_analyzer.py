@@ -1,0 +1,289 @@
+"""DevActive Code Analyzer API tests.
+
+Covers POST /analyzer/analyze against the real app with a real
+database user and login token:
+- authentication required
+- empty input and oversized code rejected
+- successful analysis via the configured provider
+- provider failure and empty output handled safely
+
+The AI provider is mocked in every test (monkeypatch): no real
+external AI request is ever made.
+"""
+
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+from app.ai.providers.base import AIProvider
+from app.ai.service import ai_service
+from app.database.connection import AsyncSessionLocal
+from app.database.models import User
+from app.main import app
+from app.security.password import hash_password
+
+
+class FakeSuccessProvider(AIProvider):
+    """Captures the prompt and returns fixed analysis text."""
+
+    def __init__(self, analysis_text: str = "No bugs found."):
+        self.analysis_text = analysis_text
+        self.prompts: list[str] = []
+        self.calls = 0
+
+    async def generate(self, prompt: str) -> str:
+        self.calls += 1
+        self.prompts.append(prompt)
+        return self.analysis_text
+
+
+class FakeFailingProvider(AIProvider):
+    """Simulates a provider-side error."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def generate(self, prompt: str) -> str:
+        self.calls += 1
+        raise RuntimeError("provider exploded")
+
+
+class FakeEmptyProvider(AIProvider):
+    """Simulates a provider returning no usable text."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def generate(self, prompt: str) -> str:
+        self.calls += 1
+        return "   "
+
+
+class FakeGeminiProvider(AIProvider):
+    """Stands in for the real Gemini provider (class-name identity)."""
+
+    async def generate(self, prompt: str) -> str:
+        return "Gemini analysis."
+
+
+class FakeBasetenProvider(AIProvider):
+    """Stands in for the real Baseten provider (instance model)."""
+
+    def __init__(self):
+        self.model = "meta-models/muse-spark-open-1026"
+
+    async def generate(self, prompt: str) -> str:
+        return "Baseten analysis."
+
+
+async def create_test_user(password: str = "TestPass123!") -> User:
+    async with AsyncSessionLocal() as db:
+        user = User(
+            email=f"analyzer_{uuid.uuid4().hex[:8]}@test.com",
+            username=f"analyzer_{uuid.uuid4().hex[:6]}",
+            password_hash=hash_password(password),
+            email_verified=True,
+            email_verified_at=datetime.now(timezone.utc),
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+        return user
+
+
+async def delete_test_user(user_id: int) -> None:
+    async with AsyncSessionLocal() as db:
+        await db.execute(
+            text("DELETE FROM users WHERE id = :uid"), {"uid": user_id}
+        )
+        await db.commit()
+
+
+async def get_auth_token(email: str, password: str = "TestPass123!") -> str:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        resp = await client.post(
+            "/auth/login", data={"username": email, "password": password}
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["access_token"]
+
+
+def auth_headers(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def valid_payload(**overrides) -> dict:
+    payload = {
+        "code": "def add(a, b):\n    return a + b\n",
+        "language": "python",
+        "instruction": "Review this code for bugs.",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def install_provider(monkeypatch, provider: AIProvider):
+    """Mock the provider and prove the chat pipeline is not used."""
+    monkeypatch.setattr(ai_service, "provider", provider)
+
+    async def _must_not_run(*args, **kwargs):
+        raise AssertionError(
+            "ai_service.generate_response must not be used by /analyzer/analyze"
+        )
+
+    monkeypatch.setattr(ai_service, "generate_response", _must_not_run)
+
+
+async def post_analyze(token: str | None, payload: dict):
+    transport = ASGITransport(app=app)
+    headers = auth_headers(token) if token else {}
+    async with AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        return await client.post(
+            "/analyzer/analyze", json=payload, headers=headers
+        )
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_requires_authentication(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    resp = await post_analyze(None, valid_payload())
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_rejects_empty_code(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload(code="   "))
+        assert resp.status_code == 422
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_rejects_empty_language(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload(language="  "))
+        assert resp.status_code == 422
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_rejects_empty_instruction(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload(instruction=" "))
+        assert resp.status_code == 422
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_rejects_oversized_code(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        big_code = "x = 1\n" * 3000  # well over 12,000 characters
+        assert len(big_code) > 12000
+        resp = await post_analyze(token, valid_payload(code=big_code))
+        assert resp.status_code == 422
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_success(monkeypatch):
+    provider = FakeSuccessProvider("Looks good: no issues found.")
+    install_provider(monkeypatch, provider)
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload())
+    finally:
+        await delete_test_user(user.id)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["analysis_text"] == "Looks good: no issues found."
+    assert isinstance(body["provider"], str) and body["provider"]
+    assert isinstance(body["model_name"], str) and body["model_name"]
+    assert isinstance(body["latency_ms"], int) and body["latency_ms"] >= 0
+
+    # Exactly one direct provider call carrying the submitted material.
+    assert provider.calls == 1
+    prompt = provider.prompts[0]
+    assert "def add" in prompt
+    assert "python" in prompt
+    assert "Review this code for bugs." in prompt
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_gemini_identity(monkeypatch):
+    install_provider(monkeypatch, FakeGeminiProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload())
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["provider"] == "gemini"
+        assert body["model_name"] == "gemini-3.5-flash-lite"
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_baseten_identity(monkeypatch):
+    install_provider(monkeypatch, FakeBasetenProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload())
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["provider"] == "baseten"
+        assert body["model_name"] == "meta-models/muse-spark-open-1026"
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_provider_failure_is_safe(monkeypatch):
+    install_provider(monkeypatch, FakeFailingProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload())
+        assert resp.status_code == 502
+        assert "failed" in resp.json()["detail"].lower()
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_empty_output_is_safe(monkeypatch):
+    install_provider(monkeypatch, FakeEmptyProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_analyze(token, valid_payload())
+        assert resp.status_code == 502
+    finally:
+        await delete_test_user(user.id)

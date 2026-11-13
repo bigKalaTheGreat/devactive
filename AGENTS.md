@@ -482,3 +482,15 @@ Implementation roadmap
 8. End-to-End Security and Lifecycle Testing.
 9. Public CLI Distribution and Deployment.
 Do not rewrite unrelated AGENTS.md sections or duplicate existing requirements when implementing this roadmap.
+
+15. Firebase Hybrid Code Analyzer — Approved Architecture
+This section records permanent decisions for the separate browser-based Hybrid Code Analyzer feature. It adds direction only; it does not change the Verification Integrity Contract, existing authorization safeguards, or the phased roadmap above. Where this section refers to a future stage, that stage requires its own separately approved task before implementation.
+- DevActive retains its existing Baseten/Gemini AI orchestration. The existing AI chat, Agent Console, CLI, and Verification Engine must not be modified to implement this feature.
+- Firebase is a separate browser-based code-analysis feature. It must never replace, wrap, or silently fall back to the existing Baseten/Gemini orchestration.
+- Use the official Firebase AI Logic Web SDK hybrid inference API, version 12.5.0 or later (`firebase/ai`: `getAI`, `getGenerativeModel`, `GoogleAIBackend`, `InferenceMode`).
+- Use `PREFER_ON_DEVICE`. Firebase handles cloud fallback. Never implement a separate Chrome Prompt API router.
+- Use actual Firebase `response.inferenceSource` metadata to report `ON_DEVICE` or `IN_CLOUD`. Never simulate, infer, or manually toggle inference-origin labels. A label may be displayed only when confirmed by the actual response.
+- Firebase App Check is required for cloud inference. Use an officially supported web attestation provider. Never put service-account credentials or private API secrets in frontend code; read only public configuration through `NEXT_PUBLIC_FIREBASE_*` environment variables.
+- Clearly disclose that cloud fallback may transmit submitted code to a cloud-hosted model. Do not describe `PREFER_ON_DEVICE` as a guarantee of local execution.
+- Do not claim on-device support on unsupported browsers or hardware. Compatible on-device demonstration target: desktop Chrome 139 or later, with the required model and browser capabilities available.
+- Automated tests must use mocks for the Firebase SDK and must never claim mocked tests prove genuine on-device execution.

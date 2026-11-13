@@ -1,0 +1,304 @@
+/**
+ * Hybrid Code Analyzer — SDK-free core.
+ *
+ * This module contains no Firebase imports so its logic (prompt building,
+ * origin reporting, error classification, orchestration) can be unit tested
+ * with mocked model dependencies. It never contacts Baseten, Gemini, or any
+ * other provider: the only execution path is the injected Firebase hybrid
+ * model dependency.
+ */
+
+/** Inference origin confirmed by the Firebase response. Never fabricated. */
+export type InferenceOrigin = "ON_DEVICE" | "IN_CLOUD";
+
+/** Displayed when no genuine `inferenceSource` was present in the response. */
+export const ORIGIN_UNCONFIRMED = "UNCONFIRMED" as const;
+
+export type ReportedOrigin = InferenceOrigin | typeof ORIGIN_UNCONFIRMED;
+
+export type AnalyzerErrorCode =
+  | "not-configured"
+  | "unsupported-browser"
+  | "model-unavailable"
+  | "app-check"
+  | "quota"
+  | "network"
+  | "unknown";
+
+export interface AnalyzerInput {
+  code: string;
+  language: string;
+  instruction: string;
+}
+
+export interface RawModelResponse {
+  text: string;
+  inferenceSource: unknown;
+  modelName?: string | null;
+}
+
+export interface HybridModelDeps {
+  /** False when the browser cannot run hybrid inference at all. */
+  isSupported: () => boolean | Promise<boolean>;
+  /** Prepares the on-device model. Called from the user's click handler. */
+  ensureModel: (onProgress?: (fraction: number) => void) => Promise<void>;
+  /** Single-turn generation through the Firebase hybrid model. */
+  generate: (prompt: string) => Promise<RawModelResponse>;
+  now: () => number;
+}
+
+export interface HybridAnalysisSuccess {
+  ok: true;
+  analysisText: string;
+  inferenceOrigin: ReportedOrigin;
+  modelName: string | null;
+  latencyMs: number;
+}
+
+export interface HybridAnalysisFailure {
+  ok: false;
+  code: AnalyzerErrorCode;
+  message: string;
+  latencyMs: number;
+}
+
+export type HybridAnalysisResult =
+  | HybridAnalysisSuccess
+  | HybridAnalysisFailure;
+
+const MAX_CODE_CHARS = 12000;
+
+/**
+ * Build the single-turn prompt sent to the hybrid model. On-device
+ * inference supports single-turn text generation only (not chat), so code
+ * analysis is expressed as one self-contained prompt.
+ */
+export function buildAnalysisPrompt(input: AnalyzerInput): string {
+  const language = input.language.trim() || "plaintext";
+  const instruction = input.instruction.trim() || "Review this code.";
+  const code =
+    input.code.length > MAX_CODE_CHARS
+      ? input.code.slice(0, MAX_CODE_CHARS) + "\n…[truncated]"
+      : input.code;
+
+  return [
+    "You are a code analysis assistant. Follow the instruction for the",
+    `given ${language} code. Be concise and specific.`,
+    "",
+    `Instruction: ${instruction}`,
+    "",
+    `Language: ${language}`,
+    "",
+    "Code:",
+    "```",
+    code,
+    "```",
+  ].join("\n");
+}
+
+/**
+ * Return the reported origin only when the response carries a genuine,
+ * exact `inferenceSource` value. Anything else yields null so the UI must
+ * show UNCONFIRMED instead of inventing ON_DEVICE or IN_CLOUD.
+ */
+export function parseInferenceSource(value: unknown): InferenceOrigin | null {
+  // The installed Firebase AI Logic SDK types `inferenceSource` as
+  // "on_device" | "in_cloud"; documentation renders them uppercase. Accept
+  // only these exact genuine values and normalize to the display labels.
+  if (value === "on_device" || value === "ON_DEVICE") {
+    return "ON_DEVICE";
+  }
+  if (value === "in_cloud" || value === "IN_CLOUD") {
+    return "IN_CLOUD";
+  }
+  return null;
+}
+
+function messageOf(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+/**
+ * Classify a generation failure into a user-facing error. There is
+ * deliberately no fallback to another provider: every branch is terminal
+ * and reported to the user.
+ */
+export function classifyAnalyzerError(error: unknown): {
+  code: AnalyzerErrorCode;
+  message: string;
+} {
+  const raw = messageOf(error);
+  const text = raw.toLowerCase();
+
+  if (
+    text.includes("app check") ||
+    text.includes("appcheck") ||
+    text.includes("app_check") ||
+    text.includes("attestation") ||
+    text.includes("failed-precondition")
+  ) {
+    return {
+      code: "app-check",
+      message:
+        "Firebase App Check rejected the request. The app must be registered " +
+        "with an App Check attestation provider before cloud inference can run.",
+    };
+  }
+
+  if (
+    text.includes("quota") ||
+    text.includes("429") ||
+    text.includes("resource-exhausted") ||
+    text.includes("resource exhausted")
+  ) {
+    return {
+      code: "quota",
+      message:
+        "The cloud model quota is exhausted or rate-limited. Try again later. " +
+        "No other provider was used as a substitute.",
+    };
+  }
+
+  if (
+    text.includes("network") ||
+    text.includes("fetch failed") ||
+    text.includes("failed to fetch") ||
+    text.includes("offline") ||
+    text.includes("econnrefused") ||
+    text.includes("timeout")
+  ) {
+    return {
+      code: "network",
+      message:
+        "A network error prevented the analysis request. Check connectivity " +
+        "and try again.",
+    };
+  }
+
+  if (
+    text.includes("not supported") ||
+    text.includes("unsupported") ||
+    text.includes("prompt api") ||
+    text.includes("languagemodel")
+  ) {
+    return {
+      code: "unsupported-browser",
+      message:
+        "Hybrid inference is not supported in this browser. On-device " +
+        "inference requires desktop Chrome 139 or later with the required " +
+        "model capabilities.",
+    };
+  }
+
+  if (
+    text.includes("model") &&
+    (text.includes("unavailable") ||
+      text.includes("not available") ||
+      text.includes("not found") ||
+      text.includes("download"))
+  ) {
+    return {
+      code: "model-unavailable",
+      message:
+        "The hybrid model is unavailable: the on-device model could not be " +
+        "used and cloud fallback did not succeed. See the underlying error " +
+        "for details.",
+    };
+  }
+
+  return {
+    code: "unknown",
+    message:
+      raw.trim().length > 0
+        ? raw
+        : "Analysis failed with an unknown error. No other provider was used.",
+  };
+}
+
+/**
+ * Run one analysis through the injected hybrid model dependency and report
+ * the genuine inference origin. Throws nothing: all failures are returned
+ * as data so the UI can render them explicitly.
+ */
+export async function runHybridAnalysis(
+  deps: HybridModelDeps,
+  input: AnalyzerInput,
+  onProgress?: (fraction: number) => void,
+): Promise<HybridAnalysisResult> {
+  const started = deps.now();
+
+  if (!input.code.trim()) {
+    return {
+      ok: false,
+      code: "unknown",
+      message: "Paste source code before running the analysis.",
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+
+  let supported = false;
+  try {
+    supported = await deps.isSupported();
+  } catch {
+    supported = false;
+  }
+  if (!supported) {
+    return {
+      ok: false,
+      code: "unsupported-browser",
+      message:
+        "Hybrid inference is not supported in this browser. On-device " +
+        "inference requires desktop Chrome 139 or later with the required " +
+        "model capabilities.",
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+
+  try {
+    await deps.ensureModel(onProgress);
+  } catch (error) {
+    const classified = classifyAnalyzerError(error);
+    return {
+      ok: false,
+      code:
+        classified.code === "unknown"
+          ? "model-unavailable"
+          : classified.code,
+      message: classified.message,
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+
+  try {
+    const response = await deps.generate(buildAnalysisPrompt(input));
+    const origin = parseInferenceSource(response.inferenceSource);
+    const analysisText = response.text.trim();
+
+    if (!analysisText) {
+      return {
+        ok: false,
+        code: "unknown",
+        message:
+          "The model returned an empty analysis. No other provider was used.",
+        latencyMs: Math.max(0, deps.now() - started),
+      };
+    }
+
+    return {
+      ok: true,
+      analysisText,
+      inferenceOrigin: origin ?? ORIGIN_UNCONFIRMED,
+      modelName: response.modelName ?? null,
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  } catch (error) {
+    const classified = classifyAnalyzerError(error);
+    return {
+      ok: false,
+      code: classified.code,
+      message: classified.message,
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+}

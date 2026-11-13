@@ -253,22 +253,43 @@ PostgreSQL remains the operational database for application data, engineering ex
 
 MongoDB Atlas is deferred to a future, separately approved migration. There is no MongoDB integration in the current codebase.
 
-## Firebase Hybrid Inference
+## Firebase Hybrid Code Analyzer
 
-**Status: Planned, not implemented.**
+**Status: Implemented in code. Real inference not yet demonstrated — Firebase project configuration is still required.**
 
-There is currently no Firebase integration, Firebase configuration, Firebase dependency, App Check setup, or browser-based inference in the repository.
+A dedicated, isolated browser workspace at `/analyze` runs code analysis entirely in the browser through Firebase AI Logic hybrid inference. It does not replace, wrap, or fall back to the existing server-side Baseten/Gemini chat orchestration, Agent Console, CLI, or Verification Engine.
 
-The planned direction is a dedicated, isolated browser code-analysis surface that keeps the existing server-side Baseten and Gemini orchestration unchanged.
+How it works:
 
-It will need:
+- Model: Firebase AI Logic `GenerativeModel` with `InferenceMode.PREFER_ON_DEVICE`. Firebase performs cloud fallback; there is no separate Chrome Prompt API router.
+- Backend choice: Gemini Developer API (`GoogleAIBackend`) for the initial integration. Switch to the Agent Platform backend only if the Firebase project configuration requires it.
+- Origin reporting: the UI badge shows `ON_DEVICE` or `IN_CLOUD` only when confirmed by the actual `response.inferenceSource` metadata (Firebase AI Logic Web SDK 12.5.0+; the installed SDK is 13.3.0). Missing or unrecognized metadata shows "Origin unconfirmed" — never a guessed label.
+- Single-turn prompts only: on-device inference does not support multi-turn chat, so analysis is one self-contained prompt per run (code, language, instruction). Model name (when known) and execution latency are displayed alongside the result.
 
-- Explicit Firebase project configuration.
-- Firebase AI Logic Web SDK setup using its hybrid inference capability.
-- Firebase App Check enforcement.
-- Genuine inference-origin reporting that distinguishes actually executed on-device inference from actually executed cloud inference.
+Browser requirements:
 
-Mocked or manually toggled origin labels are not acceptable.
+- Any modern browser can load the page, but on-device inference requires desktop Chrome 139 or later with the required model and browser capabilities available.
+- Unsupported browsers get an explicit error, not a silent substitution.
+
+Firebase setup (manual console steps still required):
+
+1. Create or select a Firebase project and register the web app; copy the public web config into `frontend/.env.local` (see `frontend/.env.example`).
+2. In the Firebase console, open AI Logic and complete the guided setup, choosing the Gemini Developer API provider.
+3. Enable and enforce Firebase App Check for AI Logic using an officially supported web attestation provider (for example reCAPTCHA v3); put the site key in `NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY`.
+4. For localhost development only, set `NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG=true` and register the printed debug token in the console. Never enable the debug flag in production builds.
+5. Optional: set `NEXT_PUBLIC_FIREBASE_CLOUD_MODEL` to override the default cloud fallback model.
+
+Privacy: on-device analysis keeps code in the browser. Cloud fallback transmits submitted code to the cloud-hosted model. The workspace shows this notice before every run. Preferring on-device is not a guarantee of local execution.
+
+Manual verification procedure (requires the Firebase configuration above):
+
+1. Open `/analyze` in desktop Chrome 139+ with on-device inference available; run an analysis and confirm a genuine `ON_DEVICE` response.
+2. Repeat with on-device inference unavailable; confirm automatic cloud fallback and a genuine `IN_CLOUD` response.
+3. Revoke or break the App Check configuration; confirm an explicit App Check failure with no silent fallback.
+4. Open `/analyze` in an unsupported browser; confirm the unsupported-browser error.
+5. Confirm no analysis traffic reaches Baseten, Gemini backend endpoints, or any provider other than Firebase.
+
+Automated tests (`npm run test:analyzer`) use mocked model dependencies for routing, origin reporting, and error classification. They do not prove genuine on-device execution.
 
 ## Limitations and Roadmap
 
@@ -279,5 +300,5 @@ Accurate as of the current codebase:
 - No phone-number, SMS, or voice authentication is implemented.
 - Public CLI distribution is not complete.
 - The MongoDB Atlas knowledge migration is deferred and must not begin without a separate approved plan.
-- Firebase browser hybrid inference is planned only, as described above.
+- Firebase Hybrid Code Analyzer code is implemented, but genuine `ON_DEVICE` / `IN_CLOUD` inference has not been demonstrated: Firebase project credentials, App Check console setup, and the manual verification procedure above are still outstanding.
 
