@@ -1,3 +1,7 @@
+## License
+
+MIT License. See [LICENSE](./LICENSE).
+
 # DevActive
 
 DevActive is an autonomous AI software engineering agent. It helps developers understand unfamiliar repositories, analyse code, investigate defects, plan fixes, execute supervised changes, and verify the work against explicit requirements with traceable evidence.
@@ -277,6 +281,3 @@ Accurate as of the current codebase:
 - The MongoDB Atlas knowledge migration is deferred and must not begin without a separate approved plan.
 - Firebase browser hybrid inference is planned only, as described above.
 
-## License
-
-MIT License. See [LICENSE](./LICENSE).
