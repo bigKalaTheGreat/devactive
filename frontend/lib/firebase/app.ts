@@ -15,7 +15,7 @@ import {
   ReCaptchaV3Provider,
   type AppCheck,
 } from "firebase/app-check";
-import { getFirebaseWebConfig } from "./config";
+import { appCheckRequirement, getFirebaseWebConfig } from "./config";
 
 let app: FirebaseApp | null = null;
 let appCheck: AppCheck | null = null;
@@ -50,11 +50,14 @@ export function getFirebaseApp(): FirebaseApp {
  * Initialize App Check exactly once. Returns an error message instead of
  * throwing so the UI can distinguish App Check failures from other errors.
  * A null site key means App Check cannot be initialized: cloud inference
- * stays unavailable rather than running unprotected.
+ * stays unavailable rather than running unprotected (fail-closed).
  */
-export function getAppCheckStatus(): { error: string | null } {
+export function getAppCheckStatus(): {
+  error: string | null;
+  initialized: boolean;
+} {
   if (appCheck || appCheckError) {
-    return { error: appCheckError };
+    return { error: appCheckError, initialized: appCheck !== null };
   }
 
   const config = getFirebaseWebConfig();
@@ -62,14 +65,14 @@ export function getAppCheckStatus(): { error: string | null } {
     return {
       error:
         "Firebase is not configured, so App Check was not initialized.",
+      initialized: false,
     };
   }
 
-  if (!config.appCheckSiteKey) {
-    appCheckError =
-      "App Check is not configured: NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY " +
-      "is missing. Cloud inference requires App Check.";
-    return { error: appCheckError };
+  const requirement = appCheckRequirement(config);
+  if (requirement.error) {
+    appCheckError = requirement.error;
+    return { error: appCheckError, initialized: false };
   }
 
   try {
@@ -85,7 +88,7 @@ export function getAppCheckStatus(): { error: string | null } {
     }
 
     appCheck = initializeAppCheck(getFirebaseApp(), {
-      provider: new ReCaptchaV3Provider(config.appCheckSiteKey),
+      provider: new ReCaptchaV3Provider(config.appCheckSiteKey as string),
       isTokenAutoRefreshEnabled: true,
     });
   } catch (error) {
@@ -93,5 +96,11 @@ export function getAppCheckStatus(): { error: string | null } {
       error instanceof Error ? error.message : String(error);
   }
 
-  return { error: appCheckError };
+  return { error: appCheckError, initialized: appCheck !== null };
+}
+
+/** Reset the cached App Check singleton (used by tests and hot reload). */
+export function __resetAppCheckForTests(): void {
+  appCheck = null;
+  appCheckError = null;
 }

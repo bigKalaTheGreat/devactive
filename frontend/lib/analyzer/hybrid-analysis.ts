@@ -8,6 +8,8 @@
  * model dependency.
  */
 
+import type { OnDeviceCapability } from "../firebase/capabilities";
+
 /** Inference origin confirmed by the Firebase response. Never fabricated. */
 export type InferenceOrigin = "ON_DEVICE" | "IN_CLOUD";
 
@@ -38,13 +40,34 @@ export interface RawModelResponse {
 }
 
 export interface HybridModelDeps {
-  /** False when the browser cannot run hybrid inference at all. */
+  /**
+   * Browser compatibility for the Firebase AI Logic Web SDK (cloud
+   * fallback included). This says nothing about on-device execution.
+   */
   isSupported: () => boolean | Promise<boolean>;
-  /** Prepares the on-device model. Called from the user's click handler. */
-  ensureModel: (onProgress?: (fraction: number) => void) => Promise<void>;
+  /**
+   * Prepares the on-device model. Called from the user's click handler.
+   * Returns the detected device capability; an unavailable on-device model
+   * is reported, not fatal, so Firebase's cloud fallback stays usable.
+   */
+  ensureModel: (
+    onProgress?: (fraction: number) => void,
+  ) => Promise<DeviceModelPreparation | void>;
   /** Single-turn generation through the Firebase hybrid model. */
   generate: (prompt: string) => Promise<RawModelResponse>;
+  /** Reports whether on-device inference is possible in this browser. */
+  onDeviceCapability?: () => Promise<OnDeviceCapability>;
   now: () => number;
+}
+
+/**
+ * Result of preparing the on-device model. `deviceModelReady` describes
+ * preparation only — it is never evidence that a request ran on-device.
+ */
+export interface DeviceModelPreparation {
+  onDevice: OnDeviceCapability;
+  deviceModelReady: boolean;
+  deviceModelError?: string | null;
 }
 
 export interface HybridAnalysisSuccess {
@@ -53,6 +76,10 @@ export interface HybridAnalysisSuccess {
   inferenceOrigin: ReportedOrigin;
   modelName: string | null;
   latencyMs: number;
+  /** Browser capability for on-device inference (not an origin claim). */
+  onDevice: OnDeviceCapability;
+  /** Whether the on-device model was prepared successfully. */
+  deviceModelReady: boolean;
 }
 
 export interface HybridAnalysisFailure {
@@ -201,9 +228,9 @@ export function classifyAnalyzerError(error: unknown): {
     return {
       code: "unsupported-browser",
       message:
-        "Hybrid inference is not supported in this browser. On-device " +
-        "inference requires desktop Chrome 139 or later with the required " +
-        "model capabilities.",
+        "The on-device model is not supported in this browser. On-device " +
+        "inference requires desktop Chrome 139 or later with the Prompt API " +
+        "and the required model capabilities.",
     };
   }
 
@@ -264,15 +291,27 @@ export async function runHybridAnalysis(
       ok: false,
       code: "unsupported-browser",
       message:
-        "Hybrid inference is not supported in this browser. On-device " +
-        "inference requires desktop Chrome 139 or later with the required " +
-        "model capabilities.",
+        "This browser cannot run the Firebase AI Logic Web SDK, so the " +
+        "Firebase Hybrid engine is unavailable here. The DevActive Backend " +
+        "engine remains available and is never selected automatically.",
       latencyMs: Math.max(0, deps.now() - started),
     };
   }
 
+  // Capability is reported separately from the inference origin: a browser
+  // that supports the SDK may still have no usable on-device model.
+  let onDevice: OnDeviceCapability = "unknown";
+  if (deps.onDeviceCapability) {
+    try {
+      onDevice = await deps.onDeviceCapability();
+    } catch {
+      onDevice = "unknown";
+    }
+  }
+
+  let preparation: DeviceModelPreparation | void;
   try {
-    await deps.ensureModel(onProgress);
+    preparation = await deps.ensureModel(onProgress);
   } catch (error) {
     const classified = classifyAnalyzerError(error);
     return {
@@ -284,6 +323,11 @@ export async function runHybridAnalysis(
       message: classified.message,
       latencyMs: Math.max(0, deps.now() - started),
     };
+  }
+
+  const deviceModelReady = preparation?.deviceModelReady ?? false;
+  if (preparation?.onDevice) {
+    onDevice = preparation.onDevice;
   }
 
   try {
@@ -307,6 +351,8 @@ export async function runHybridAnalysis(
       inferenceOrigin: origin ?? ORIGIN_UNCONFIRMED,
       modelName: response.modelName ?? null,
       latencyMs: Math.max(0, deps.now() - started),
+      onDevice,
+      deviceModelReady,
     };
   } catch (error) {
     const classified = classifyAnalyzerError(error);

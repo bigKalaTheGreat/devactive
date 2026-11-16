@@ -29,10 +29,12 @@ import {
   type EngineDispatchResult,
 } from "@/lib/analyzer/engine";
 import {
+  getOnDeviceCapability,
   isHybridInferenceSupported,
   ensureHybridModel,
   generateHybridAnalysis,
 } from "@/lib/firebase/analyzer-model";
+import { describeOnDeviceCapability } from "@/lib/firebase/capabilities";
 
 const LANGUAGES = [
   "python",
@@ -72,6 +74,7 @@ export default function HybridAnalyzer() {
               isSupported: isHybridInferenceSupported,
               ensureModel: ensureHybridModel,
               generate: generateHybridAnalysis,
+              onDeviceCapability: getOnDeviceCapability,
               now: () => Date.now(),
             },
             inp,
@@ -284,6 +287,14 @@ export default function HybridAnalyzer() {
               </>
             )}
           </div>
+          {result.engine === "firebase" && result.result.ok && (
+            <p className="text-xs text-gray-500">
+              {describeOnDeviceCapability(result.result.onDevice)}
+              {result.result.deviceModelReady
+                ? " The on-device model was prepared for this request."
+                : ""}
+            </p>
+          )}
           {result.result.ok ? (
             <p className="whitespace-pre-wrap text-sm text-gray-900">
               {result.result.analysisText}

@@ -4,13 +4,23 @@
  * Firebase AI Logic hybrid model wiring for the Hybrid Code Analyzer.
  *
  * - Backend choice: Gemini Developer API (`GoogleAIBackend`), as approved
- *   for the initial integration. Switch to the Agent Platform backend only
- *   if the Firebase project configuration requires it.
+ *   for the initial integration. The Agent Platform backend is never used:
+ *   it requires a billable Google Cloud project, which the Spark plan
+ *   forbids.
  * - Inference mode: `PREFER_ON_DEVICE`; Firebase performs cloud fallback.
  * - The reported origin comes exclusively from `response.inferenceSource`
  *   ("ON_DEVICE" or "IN_CLOUD", Firebase AI Logic Web SDK 12.5.0+).
  * - `initializeDeviceModel()` is called from the user's Analyze click, which
  *   satisfies the user-activation requirement.
+ * - App Check is fail-closed: without an initialized App Check (and its
+ *   public site key) no request is sent at all.
+ *
+ * Browser support and on-device capability are deliberately separate:
+ * `isHybridInferenceSupported()` reports whether the browser can run the
+ * Firebase AI Logic Web SDK (cloud fallback included), while
+ * `getOnDeviceCapability()` reports whether Chrome's Prompt API can serve
+ * an on-device model. Neither is ever presented as proof of where a
+ * request ran.
  */
 
 import {
@@ -18,29 +28,57 @@ import {
   getGenerativeModel,
   GoogleAIBackend,
   InferenceMode,
+  type AI,
+  type AIOptions,
   type GenerativeModel,
+  type HybridParams,
 } from "firebase/ai";
+import type { FirebaseApp } from "firebase/app";
 import { getFirebaseApp, getAppCheckStatus } from "./app";
-import { getFirebaseWebConfig } from "./config";
-import type { RawModelResponse } from "@/lib/analyzer/hybrid-analysis";
+import {
+  DEFAULT_CLOUD_MODEL,
+  getFirebaseWebConfig,
+  sparkCompatibleModelError,
+} from "./config";
+import {
+  detectBrowserSupport,
+  detectOnDeviceCapability,
+  readCapabilityEnvironment,
+  type OnDeviceCapability,
+} from "./capabilities";
+import {
+  createHybridModelFactory,
+  prepareHybridModel,
+  runHybridGeneration,
+  type HybridRuntimeDeps,
+  type HybridSdk,
+  type HybridSdkModel,
+} from "./hybrid-runtime";
+import type {
+  DeviceModelPreparation,
+  RawModelResponse,
+} from "../../lib/analyzer/hybrid-analysis";
 
-let model: GenerativeModel | null = null;
+let modelFactory: (() => HybridSdkModel) | null = null;
 
-export function isHybridInferenceSupported(): boolean {
-  // Hybrid on-device inference needs Chrome's Prompt API surface, which
-  // Firebase AI Logic uses under the hood. Cloud-only paths still require
-  // a configured Firebase project.
-  if (typeof window === "undefined") return false;
-  const w = window as unknown as Record<string, unknown>;
-  return (
-    typeof w.LanguageModel !== "undefined" ||
-    (navigator as Navigator & { userAgentData?: unknown }).userAgent !==
-      undefined
-  );
+/** The real Firebase AI Logic SDK, adapted to the runtime contract. */
+const firebaseSdk: HybridSdk = {
+  getAI: (app, options) =>
+    getAI(app as FirebaseApp, options as AIOptions) as AI,
+  getGenerativeModel: (ai, params) =>
+    getGenerativeModel(
+      ai as AI,
+      params as unknown as HybridParams,
+    ) as unknown as GenerativeModel as HybridSdkModel,
+  createBackend: () => new GoogleAIBackend(),
+};
+
+function getCloudModel(): string {
+  return getFirebaseWebConfig()?.cloudModel ?? DEFAULT_CLOUD_MODEL;
 }
 
-function getModel(): GenerativeModel {
-  if (model) return model;
+function getModelFactory(): () => HybridSdkModel {
+  if (modelFactory) return modelFactory;
 
   const config = getFirebaseWebConfig();
   if (!config) {
@@ -50,37 +88,68 @@ function getModel(): GenerativeModel {
     );
   }
 
-  const ai = getAI(getFirebaseApp(), { backend: new GoogleAIBackend() });
+  // Spark (no-billing) guard: never send a request to a model that
+  // Firebase documents as requiring the pay-as-you-go Blaze plan.
+  const modelError = sparkCompatibleModelError(config.cloudModel);
+  if (modelError) {
+    throw new Error(modelError);
+  }
 
-  model = getGenerativeModel(ai, {
-    mode: InferenceMode.PREFER_ON_DEVICE,
-    ...(config.cloudModel
-      ? { inCloudParams: { model: config.cloudModel } }
-      : {}),
+  modelFactory = createHybridModelFactory(firebaseSdk, {
+    createApp: () => getFirebaseApp(),
+    inferenceMode: InferenceMode.PREFER_ON_DEVICE,
+    cloudModel: config.cloudModel,
+    // Limited-use App Check tokens keep the integration compatible with
+    // replay protection; baseline enforcement is unaffected.
+    useLimitedUseAppCheckTokens: true,
   });
 
-  return model;
+  return modelFactory;
+}
+
+function createRuntimeDeps(): HybridRuntimeDeps {
+  return {
+    createApp: () => getFirebaseApp(),
+    appCheckStatus: () => getAppCheckStatus(),
+    sdk: firebaseSdk,
+    onDeviceCapability: getOnDeviceCapability,
+    cloudModel: getCloudModel(),
+    inferenceMode: InferenceMode.PREFER_ON_DEVICE,
+    getModel: () => getModelFactory()(),
+  };
+}
+
+/**
+ * Browser compatibility for the Firebase AI Logic Web SDK.
+ *
+ * This is deliberately not an on-device claim: a browser without Chrome's
+ * Prompt API still supports Firebase's cloud fallback and must not be
+ * blocked from the hybrid engine.
+ */
+export function isHybridInferenceSupported(): boolean {
+  return detectBrowserSupport(readCapabilityEnvironment()).supported;
+}
+
+/**
+ * Whether an on-device model can be used in this browser. This is a
+ * capability report, never an inference-origin report.
+ */
+export async function getOnDeviceCapability(): Promise<OnDeviceCapability> {
+  return detectOnDeviceCapability(readCapabilityEnvironment());
 }
 
 /**
  * Prepare the hybrid model. Must be called from a user gesture (the
  * Analyze button). Reports download progress for the on-device model when
  * the SDK provides it.
+ *
+ * An unsupported or unavailable on-device model is reported, not fatal:
+ * Firebase serves the request from the cloud under PREFER_ON_DEVICE.
  */
 export async function ensureHybridModel(
   onProgress?: (fraction: number) => void,
-): Promise<void> {
-  const status = getAppCheckStatus();
-  if (status.error) {
-    throw new Error(status.error);
-  }
-
-  const current = getModel();
-  await current.initializeDeviceModel((progress: number) => {
-    if (typeof progress === "number" && onProgress) {
-      onProgress(Math.min(1, Math.max(0, progress)));
-    }
-  });
+): Promise<DeviceModelPreparation> {
+  return prepareHybridModel(createRuntimeDeps(), onProgress);
 }
 
 /**
@@ -90,26 +159,10 @@ export async function ensureHybridModel(
 export async function generateHybridAnalysis(
   prompt: string,
 ): Promise<RawModelResponse> {
-  const current = getModel();
-  const result = await current.generateContent(prompt);
-  const response = result.response as {
-    text?: () => string;
-    inferenceSource?: unknown;
-  };
-
-  const text =
-    typeof response.text === "function" ? response.text() : "";
-
-  const config = getFirebaseWebConfig();
-
-  return {
-    text,
-    inferenceSource: response.inferenceSource,
-    modelName: config?.cloudModel ?? null,
-  };
+  return runHybridGeneration(createRuntimeDeps(), prompt);
 }
 
 /** Reset cached singletons (used by tests and hot reload). */
 export function __resetHybridModelForTests(): void {
-  model = null;
+  modelFactory = null;
 }
