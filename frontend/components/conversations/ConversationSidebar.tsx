@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useConversation } from "../../lib/conversation/context";
 
 type Props = {
@@ -16,19 +17,27 @@ export default function ConversationSidebar({ onClose }: Props) {
 
   return (
     <aside className="flex h-full w-72 shrink-0 flex-col border-r border-gray-200 bg-gray-50">
-      <div className="flex items-center justify-between p-4">
-        <button
-          onClick={createNewConversation}
-          disabled={creating}
-          className="flex-1 rounded-lg bg-black px-4 py-3 text-sm font-medium text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {creating ? "Creating..." : "+ New Chat"}
-        </button>
-        {onClose && (
-          <button onClick={onClose} className="ml-2 rounded-lg p-2 text-gray-500 hover:bg-gray-200 md:hidden">
-            ✕
+      <div className="p-4">
+        <div className="flex items-center justify-between">
+          <button
+            onClick={createNewConversation}
+            disabled={creating}
+            className="flex-1 rounded-lg bg-black px-4 py-3 text-sm font-medium text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {creating ? "Creating..." : "+ New Chat"}
           </button>
-        )}
+          {onClose && (
+            <button onClick={onClose} className="ml-2 rounded-lg p-2 text-gray-500 hover:bg-gray-200 md:hidden">
+              ✕
+            </button>
+          )}
+        </div>
+        <Link
+          href="/console"
+          className="mt-2 block w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-center text-sm font-medium text-gray-900 transition hover:bg-gray-100"
+        >
+          Agent Console
+        </Link>
       </div>
 
       <div className="px-4 pb-2">
