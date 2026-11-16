@@ -1,3 +1,6 @@
+import { removeToken } from "../auth/storage";
+import { buildLoginPath } from "../auth/session";
+
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -64,6 +67,29 @@ export function isAuthError(
   return error instanceof ApiError;
 }
 
+/**
+ * The backend answered 401: the token is expired, malformed, or its
+ * auth_version no longer matches. Treat the local session as dead —
+ * clear it and move the user to login, preserving the destination.
+ * Login itself is excluded: wrong credentials are a form error, not
+ * a session-expiry event.
+ */
+function handleSessionRejection(endpoint: string): void {
+  if (typeof window === "undefined") return;
+  if (endpoint.startsWith("/auth/login")) return;
+
+  removeToken();
+
+  if (window.location.pathname.startsWith("/login")) return;
+
+  window.location.replace(
+    buildLoginPath(
+      window.location.pathname + window.location.search,
+      "expired",
+    ),
+  );
+}
+
 export async function apiClient<T>(
   endpoint: string,
   options: RequestOptions = {},
@@ -88,6 +114,10 @@ export async function apiClient<T>(
 
   if (!response.ok) {
     const errorBody = await response.text();
+
+    if (response.status === 401) {
+      handleSessionRejection(endpoint);
+    }
 
     throw new ApiError(
       response.status,

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import LogoutButton from "../auth/LogoutButton";
 import { useConversation } from "../../lib/conversation/context";
 
 type Props = {
@@ -32,12 +33,20 @@ export default function ConversationSidebar({ onClose }: Props) {
             </button>
           )}
         </div>
-        <Link
-          href="/console"
-          className="mt-2 block w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-center text-sm font-medium text-gray-900 transition hover:bg-gray-100"
-        >
-          Agent Console
-        </Link>
+        <div className="mt-2 flex gap-2">
+          <Link
+            href="/console"
+            className="flex-1 rounded-lg border border-gray-300 bg-white px-4 py-3 text-center text-sm font-medium text-gray-900 transition hover:bg-gray-100"
+          >
+            Agent Console
+          </Link>
+          <Link
+            href="/analyze"
+            className="flex-1 rounded-lg border border-gray-300 bg-white px-4 py-3 text-center text-sm font-medium text-gray-900 transition hover:bg-gray-100"
+          >
+            Analyzer
+          </Link>
+        </div>
       </div>
 
       <div className="px-4 pb-2">
@@ -72,6 +81,7 @@ export default function ConversationSidebar({ onClose }: Props) {
             <p className="text-xs text-gray-500">Active session</p>
           </div>
         </div>
+        <LogoutButton className="mt-3 w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-center text-sm font-medium text-gray-900 transition hover:bg-gray-100" />
       </div>
     </aside>
   );

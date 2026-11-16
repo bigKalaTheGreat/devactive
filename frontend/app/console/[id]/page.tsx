@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { getToken } from "@/lib/auth/storage";
+import RequireSession from "@/components/auth/RequireSession";
 import { getMe } from "@/lib/auth/auth";
 import {
   correctTask,
@@ -84,6 +85,14 @@ async function fetchWorkspace(token: string, taskId: number) {
 }
 
 export default function TaskWorkspacePage() {
+  return (
+    <RequireSession>
+      <TaskWorkspaceContent />
+    </RequireSession>
+  );
+}
+
+function TaskWorkspaceContent() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
   const taskId = Number(params.id);

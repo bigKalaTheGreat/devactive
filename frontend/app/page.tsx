@@ -3,6 +3,7 @@
 import { useState } from "react";
 import ConversationSidebar from "@/components/conversations/ConversationSidebar";
 import ChatWindow from "@/components/chat/ChatWindow";
+import RequireSession from "@/components/auth/RequireSession";
 import { ConversationProvider } from "@/lib/conversation/context";
 
 function HomeContent() {
@@ -32,8 +33,10 @@ function HomeContent() {
 
 export default function Home() {
   return (
-    <ConversationProvider>
-      <HomeContent />
-    </ConversationProvider>
+    <RequireSession>
+      <ConversationProvider>
+        <HomeContent />
+      </ConversationProvider>
+    </RequireSession>
   );
 }

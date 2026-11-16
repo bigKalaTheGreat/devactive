@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { getToken } from "@/lib/auth/storage";
+import RequireSession from "@/components/auth/RequireSession";
+import LogoutButton from "@/components/auth/LogoutButton";
 import {
   createAgentTask,
   listAgentTasks,
@@ -22,6 +24,14 @@ function emptyRequirement() {
 }
 
 export default function ConsolePage() {
+  return (
+    <RequireSession>
+      <ConsolePageContent />
+    </RequireSession>
+  );
+}
+
+function ConsolePageContent() {
   const router = useRouter();
   const [tasks, setTasks] = useState<AgentTask[]>([]);
   const [loading, setLoading] = useState(true);
@@ -99,6 +109,7 @@ export default function ConsolePage() {
           >
             {showForm ? "Cancel" : "New task"}
           </button>
+          <LogoutButton className="rounded border px-3 py-1.5 text-sm" />
         </div>
       </div>
 

@@ -1,11 +1,16 @@
 import HybridAnalyzer from "@/components/analyzer/HybridAnalyzer";
+import RequireSession from "@/components/auth/RequireSession";
 
 export const metadata = {
   title: "DevActive Code Analyzer — DevActive",
   description:
-    "Authenticated code analysis through the DevActive backend and its configured AI provider.",
+    "Dual-engine code analysis: DevActive Backend or Firebase AI Logic hybrid inference (PREFER_ON_DEVICE).",
 };
 
 export default function AnalyzePage() {
-  return <HybridAnalyzer />;
+  return (
+    <RequireSession>
+      <HybridAnalyzer />
+    </RequireSession>
+  );
 }

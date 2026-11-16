@@ -131,6 +131,22 @@ export function classifyAnalyzerError(error: unknown): {
   const raw = messageOf(error);
   const text = raw.toLowerCase();
 
+  // Incomplete Firebase configuration is reported as its own terminal
+  // error (never retried on another engine) with the underlying detail
+  // preserved so the user can see which setting is missing.
+  if (
+    text.includes("not configured") ||
+    text.includes("next_public_firebase")
+  ) {
+    return {
+      code: "not-configured",
+      message:
+        raw.trim().length > 0
+          ? raw
+          : "Firebase configuration is incomplete. Set the required NEXT_PUBLIC_FIREBASE_* environment variables.",
+    };
+  }
+
   if (
     text.includes("app check") ||
     text.includes("appcheck") ||

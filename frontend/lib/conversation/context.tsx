@@ -4,6 +4,7 @@ import React, { createContext, useContext, useEffect, useCallback, useState, use
 import { useRouter } from "next/navigation";
 import { ApiError } from "../api/client";
 import { getToken, removeToken } from "../auth/storage";
+import { buildLoginPath, isSessionActive } from "../auth/session";
 import { getConversations, createConversation, Conversation } from "../api/conversations";
 import { getMessages, sendMessage, ApiMessage } from "../api/messages";
 
@@ -42,7 +43,13 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const getAuthToken = useCallback(() => {
     const token = getToken();
     if (!token) {
-      router.push("/login");
+      router.replace(buildLoginPath("/"));
+      return null;
+    }
+    if (!isSessionActive(token)) {
+      // The token's own exp has passed: this login session is over.
+      removeToken();
+      router.replace(buildLoginPath("/", "expired"));
       return null;
     }
     return token;
@@ -53,18 +60,24 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     // A password reset invalidates stored JWTs and unverified accounts
     // are gated: stop treating the session as authenticated.
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      if (err.status === 401 && getToken() === null) {
+        // apiClient already cleared the rejected session and started
+        // the login redirect; do not start a second navigation.
+        return true;
+      }
       try {
         removeToken();
       } catch {}
-      router.push(err.status === 403 ? "/login?reason=unverified" : "/login?reason=expired");
+      router.push(err.status === 403 ? buildLoginPath("/", "unverified") : buildLoginPath("/", "expired"));
       return true;
     }
     const msg = err instanceof Error ? err.message : "";
     if (msg.includes("401") || msg.includes("Unauthorized") || msg.includes("Invalid token") || msg.includes("403")) {
+      if (getToken() === null) return true;
       try {
         removeToken();
       } catch {}
-      router.push("/login?reason=expired");
+      router.push(buildLoginPath("/", "expired"));
       return true;
     }
     return false;
@@ -191,10 +204,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     initializedRef.current = true;
 
     async function init() {
-      const token = getToken();
+      const token = getAuthToken();
       if (!token) {
         setLoading(false);
-        router.push("/login");
         return;
       }
       try {
@@ -262,7 +274,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       }
     }
     init();
-  }, [router, handleAuthFailure]);
+  }, [getAuthToken, handleAuthFailure]);
 
   const clearError = useCallback(() => setError(null), []);
 

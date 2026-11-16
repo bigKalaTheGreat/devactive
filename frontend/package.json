@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:analyzer": "node --experimental-strip-types --test lib/analyzer/backend-analysis.test.ts lib/analyzer/hybrid-analysis.test.ts"
+    "test:analyzer": "node --experimental-strip-types --test lib/analyzer/backend-analysis.test.ts lib/analyzer/hybrid-analysis.test.ts lib/analyzer/engine.test.ts",
+    "test:frontend": "node --experimental-strip-types --test lib/auth/session.test.ts lib/auth/logout.test.ts lib/navigation/navigation.test.ts"
   },
   "dependencies": {
     "firebase": "^13.3.0",

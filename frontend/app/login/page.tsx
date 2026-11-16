@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 import { getMe, login } from "../../lib/auth/auth";
 import { ApiError } from "../../lib/api/client";
 import { removeToken, saveToken } from "../../lib/auth/storage";
+import { safeNextPath } from "../../lib/auth/session";
 import {
   AuthCard,
   FormError,
@@ -84,7 +85,12 @@ export default function LoginPage() {
         throw probeError;
       }
 
-      router.push("/");
+      // Return to the protected page the session guard bounced from.
+      // safeNextPath keeps this a same-origin path — never a token.
+      const next = safeNextPath(
+        new URLSearchParams(window.location.search).get("next"),
+      );
+      router.push(next ?? "/");
     } catch (error) {
       if (
         error instanceof ApiError &&
