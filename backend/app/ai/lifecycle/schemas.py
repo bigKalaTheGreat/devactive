@@ -28,6 +28,12 @@ class AgentTaskCreate(BaseModel):
     requirements: list[ConsoleCriterionCreate] = Field(..., min_length=1)
     constraints: str | None = None
     expected_deliverables: str | None = None
+    # When set, the task executes on a connected CLI device that owns an
+    # active, owner-authorized managed project. The project_root is that
+    # project's opaque client-reported local_path label: the cloud never
+    # resolves or existence-checks it and never validates it against
+    # VERIFICATION_PROJECT_ROOTS.
+    managed_project_id: int | None = None
 
 
 # -------------------------------------------------------------------

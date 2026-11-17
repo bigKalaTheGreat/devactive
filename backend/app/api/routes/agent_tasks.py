@@ -107,6 +107,7 @@ async def create_agent_task(
             ],
             constraints=payload.constraints,
             expected_deliverables=payload.expected_deliverables,
+            managed_project_id=payload.managed_project_id,
         )
     except Exception as exc:
         raise _map_lifecycle_error(exc) from exc

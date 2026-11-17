@@ -149,6 +149,7 @@ export async function createAgentTask(
     requirements: CriterionInput[];
     constraints?: string;
     expected_deliverables?: string;
+    managed_project_id?: number;
   },
 ): Promise<AgentTask> {
   return apiClient<AgentTask>("/agent-tasks", {

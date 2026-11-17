@@ -73,6 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
         "status", help="Show login and device status."
     )
     subparsers.add_parser(
+        "setup", help="Guide through connecting a local project to DevActive."
+    )
+    subparsers.add_parser(
         "logout", help="Revoke this device and clear credentials."
     )
     scan_parser = subparsers.add_parser(
@@ -301,6 +304,662 @@ def cmd_logout() -> int:
     save_config(config)
     print("logged out; local credentials cleared.")
     return 0
+
+
+def _prompt_line(message: str, default: str | None = None) -> str | None:
+    """Read one line from stdin.
+
+    Returns the stripped input, or ``default`` when the input is empty and a
+    default is supplied. Returns ``None`` on cancel/EOF or when the input is
+    empty and no default is supplied.
+    """
+    try:
+        prompt = f"{message} [{default}]: " if default else f"{message}: "
+        value = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print("\nsetup cancelled.")
+        return None
+    value = (value or "").strip()
+    if not value:
+        return default
+    return value
+
+
+def _device_credentials(config: dict):
+    """Return (device_uuid, secret) if an existing registered device is
+    usable, else (None, None). Never creates a device."""
+    device = config.get("device") or {}
+    device_uuid = device.get("device_uuid")
+    if not device_uuid:
+        return None, None
+    try:
+        secret = get_secret(device_uuid)
+    except CredentialStorageError:
+        return None, None
+    return device_uuid, secret
+
+
+def _login_and_register(config: dict, api_url: str):
+    """Run the interactive login + device registration flow.
+
+    Reuses the existing login/device-registration API calls. Returns
+    (device_uuid, secret) or (None, None) on failure or cancel. Never
+    registers a duplicate device: callers must only invoke this when no
+    usable device already exists.
+    """
+    import getpass
+    import socket
+
+    import platform as platform_module
+
+    print("You need to log in to connect a project to DevActive.")
+    try:
+        username = _prompt_line("Email or username")
+        if username is None or not username:
+            if username is not None:
+                print("error: username must not be empty.", file=sys.stderr)
+            return None, None
+        password = getpass.getpass("Password: ")
+        if not password:
+            print("error: password must not be empty.", file=sys.stderr)
+            return None, None
+    except (EOFError, KeyboardInterrupt):
+        print("\nsetup cancelled.")
+        return None, None
+
+    try:
+        token = api_login(api_url, username, password)
+    except ApiError as exc:
+        print(f"login failed: {exc}", file=sys.stderr)
+        return None, None
+
+    try:
+        device = api_register_device(
+            api_url,
+            token,
+            platform=platform_module.system() or "unknown",
+            hostname_label=socket.gethostname() or "unknown",
+        )
+    except ApiError as exc:
+        print(f"device registration failed: {exc}", file=sys.stderr)
+        return None, None
+
+    device_uuid = str(device.get("device_uuid") or "")
+    device_secret = str(device.get("device_secret") or "")
+    if not device_uuid or not device_secret:
+        print(
+            "device registration failed: invalid server response.",
+            file=sys.stderr,
+        )
+        return None, None
+    try:
+        store_secret(device_uuid, device_secret)
+    except CredentialStorageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None, None
+    config["device"] = {
+        "device_uuid": device_uuid,
+        "username": username,
+    }
+    save_config(config)
+    print(f"Logged in as {username}; device {device_uuid} registered.")
+    return device_uuid, device_secret
+
+
+def _is_within_excluded_dir(path: str) -> bool:
+    """Return True if any component of ``path`` is an excluded directory.
+
+    Checking only the candidate's basename is insufficient: a directory
+    nested anywhere inside ``node_modules``, ``.venv``, ``.next``, etc. must
+    be skipped so generated/vendor/build output is never selected as a
+    project root.
+    """
+    import os
+    from devactive.discovery import EXCLUDED_DIRS
+
+    parts = []
+    current = path
+    while True:
+        head, tail = os.path.split(current)
+        if tail:
+            parts.append(tail)
+        if head == current:
+            if head:
+                parts.append(head)
+            break
+        current = head
+    return any(part in EXCLUDED_DIRS for part in parts)
+
+
+def _detect_project_root(start: str) -> str | None:
+    """Return the nearest ancestor (including ``start``) that holds a
+    discovery marker, walking up safely to the filesystem root.
+
+    Directories nested inside an excluded directory (``EXCLUDED_DIRS``) are
+    skipped so generated/vendor/build output is never selected as a project
+    root. The walk examines the starting directory and at most
+    ``MAX_DEPTH`` directories above it; an unrelated marker beyond that
+    range is ignored. Only directory listings are consulted; no file is
+    opened and no symlink that escapes the starting tree is followed.
+    """
+    import os
+    from devactive.discovery import (
+        EXCLUDED_DIRS,
+        MARKER_TECHNOLOGIES,
+        MAX_DEPTH,
+        PRESENCE_MARKERS,
+    )
+
+    current = os.path.realpath(start)
+    markers = set(MARKER_TECHNOLOGIES) | set(PRESENCE_MARKERS)
+    seen: set[str] = set()
+    depth = 0
+    while current not in seen and depth <= MAX_DEPTH:
+        seen.add(current)
+        if not _is_within_excluded_dir(current):
+            try:
+                entries = set(os.listdir(current))
+            except OSError:
+                entries = set()
+            if entries & markers:
+                return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+        depth += 1
+    return None
+
+
+def _project_entry(root: str) -> dict | None:
+    """Return the discovery entry for ``root`` if it is itself a project.
+
+    Reuses the existing discovery routine.
+    """
+    from devactive import discovery as discovery_module
+
+    for project in discovery_module.discover_projects([root]):
+        if project.get("local_path") == root:
+            return project
+    return None
+
+
+def _prompt_project_selection(projects: list[dict]) -> list[dict] | None:
+    """Display a numbered list of candidate projects and let the user select.
+
+    Supports comma-separated numbers (``1,3``), the keyword ``all`` to
+    select every project, and a blank answer to cancel. Returns the
+    selected projects, or ``None`` if the user cancels or enters an
+    invalid selection.
+    """
+    print("\nDiscovered projects:")
+    for index, project in enumerate(projects, start=1):
+        techs = ", ".join(project.get("technologies") or [])
+        markers = ", ".join(project.get("markers") or [])
+        print(f"  {index}. {project.get('name')}")
+        print(f"     path: {project.get('local_path')}")
+        if techs:
+            print(f"     technologies: {techs}")
+        if markers:
+            print(f"     markers: {markers}")
+    print()
+    print("Selection options:")
+    print("  - comma-separated numbers (for example 1,3)")
+    print("  - all          (select every project)")
+    print("  - <blank>      (cancel, synchronize nothing)")
+    answer = _prompt_line("Select projects to synchronize")
+    if answer is None:
+        return None
+    answer = answer.strip()
+    if not answer:
+        return None
+    if answer.lower() == "all":
+        return list(projects)
+    selected: list[dict] = []
+    for token in answer.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            number = int(token)
+        except ValueError:
+            print(f"error: invalid selection '{token}'.", file=sys.stderr)
+            return None
+        if number < 1 or number > len(projects):
+            print(
+                f"error: selection {number} is out of range "
+                f"(1-{len(projects)}).",
+                file=sys.stderr,
+            )
+            return None
+        selected.append(projects[number - 1])
+    return selected
+
+
+def _sync_selected_projects(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    projects: list[dict],
+) -> list[dict]:
+    """Synchronize only the selected projects.
+
+    Returns a list of result dictionaries, each with keys ``project``,
+    ``status`` (one of ``synchronized``, ``already_registered``,
+    ``failed``) and ``message``.
+    """
+    from devactive.api import sync_project as api_sync_project
+
+    results: list[dict] = []
+    for project in projects:
+        try:
+            api_sync_project(api_url, device_uuid, secret, project)
+            results.append(
+                {
+                    "project": project,
+                    "status": "synchronized",
+                    "message": "synchronized",
+                }
+            )
+        except ApiError as exc:
+            if exc.status_code == 409:
+                results.append(
+                    {
+                        "project": project,
+                        "status": "already_registered",
+                        "message": "already registered",
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "project": project,
+                        "status": "failed",
+                        "message": str(exc),
+                    }
+                )
+    return results
+
+
+def cmd_setup() -> int:
+    """Guide the user through connecting local project(s) to DevActive.
+
+    Stage 2 scope: log in (or reuse an existing registered device), register
+    a scan root, discover candidate projects across configured scan roots,
+    let the user select which to synchronize, synchronize only those, and
+    report per-project results.
+
+    Deliberately out of scope: no automatic project authorization.
+    """
+    import os
+
+    config = load_config()
+    api_url = config.get("api_url", "")
+
+    # ------------------------------------------------------------------
+    # 1. Log in or reuse an existing registered device.
+    # ------------------------------------------------------------------
+    device_uuid, secret = _device_credentials(config)
+    if device_uuid is None:
+        device_uuid, secret = _login_and_register(config, api_url)
+        if device_uuid is None:
+            return 1
+        config = load_config()
+
+    if not secret:
+        print(
+            "error: device credentials are unavailable "
+            "(run `devactive login`).",
+            file=sys.stderr,
+        )
+        return 1
+
+    # ------------------------------------------------------------------
+    # 2. Detect the project root from the current working directory and
+    #    register it as a scan root.
+    # ------------------------------------------------------------------
+    cwd = os.path.realpath(os.getcwd())
+    detected = _detect_project_root(cwd)
+
+    roots = [str(r) for r in (config.get("scan_roots") or [])]
+
+    selected_root: str | None = None
+    if detected:
+        entry = _project_entry(detected)
+        techs = entry.get("technologies") or [] if entry else []
+        print(f"Detected project root: {detected}")
+        if techs:
+            print(f"Detected technologies: {', '.join(techs)}")
+        if detected in roots:
+            print("This directory is already a configured scan root.")
+            selected_root = detected
+        else:
+            answer = _prompt_line(
+                "Use this directory as the project root", detected
+            )
+            if answer is None:
+                return 1
+            if answer in ("y", "yes"):
+                selected_root = detected
+            else:
+                selected_root = answer
+    else:
+        print(
+            "No project markers were found in the current directory or "
+            "its parent directories."
+        )
+        answer = _prompt_line("Enter the project directory")
+        if answer is None:
+            return 1
+        selected_root = answer
+
+    if selected_root is None:
+        return 1
+
+    try:
+        resolved = _resolve_scan_root(selected_root)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if resolved in roots:
+        print(f"Already a configured scan directory: {resolved}")
+    else:
+        roots.append(resolved)
+        config["scan_roots"] = sorted(roots)
+        save_config(config)
+        print(f"Added scan directory: {resolved}")
+
+    # ------------------------------------------------------------------
+    # 3. Discover candidate projects across all configured scan roots.
+    # ------------------------------------------------------------------
+    projects = discover_projects(roots)
+    if not projects:
+        print(
+            "\nNo projects were discovered in the configured scan "
+            "directories."
+        )
+        print(
+            "Add a scan directory (`devactive scan-root add <dir>`) and "
+            "re-run `devactive setup` to synchronize a project."
+        )
+        print("Project discovery does not synchronize or authorize anything.")
+        return 0
+
+    # ------------------------------------------------------------------
+    # 4. Let the user select which projects to synchronize.
+    # ------------------------------------------------------------------
+    chosen = _prompt_project_selection(projects)
+    if chosen is None:
+        print("Synchronization cancelled; no projects were synchronized.")
+        print("Project discovery does not synchronize or authorize anything.")
+        return 0
+
+    # ------------------------------------------------------------------
+    # 5. Synchronize ONLY the selected projects.
+    # ------------------------------------------------------------------
+    results = _sync_selected_projects(api_url, device_uuid, secret, chosen)
+
+    print("\nSynchronization results:")
+    synchronized = 0
+    already_registered = 0
+    failed = 0
+    for result in results:
+        project = result["project"]
+        status = result["status"]
+        if status == "synchronized":
+            synchronized += 1
+            print(
+                f"  [synchronized] {project.get('name')} "
+                f"({project.get('local_path')})"
+            )
+        elif status == "already_registered":
+            already_registered += 1
+            print(
+                f"  [already registered] {project.get('name')} "
+                f"({project.get('local_path')})"
+            )
+        else:
+            failed += 1
+            print(
+                f"  [failed] {project.get('name')} "
+                f"({project.get('local_path')}): {result['message']}"
+            )
+    print(
+        f"\nSummary: {synchronized} synchronized, "
+        f"{already_registered} already registered, {failed} failed."
+    )
+
+    # ------------------------------------------------------------------
+    # 6. Retrieve and display synchronized projects with authorization
+    #    status (device-authenticated call).
+    # ------------------------------------------------------------------
+    device_projects: list[dict] = []
+    try:
+        from devactive.api import (
+            list_device_projects as api_list_device_projects,
+        )
+
+        device_projects = api_list_device_projects(
+            api_url, device_uuid, secret
+        )
+    except Exception as exc:
+        print(
+            f"warning: could not retrieve synchronized projects: {exc}",
+            file=sys.stderr,
+        )
+
+    if device_projects:
+        print("\nSynchronized projects:")
+        for project in device_projects:
+            status = project.get("status", "unknown")
+            marker = " (authorized)" if status == "authorized" else ""
+            print(
+                f"  #{project.get('id')} {project.get('name')} "
+                f"[{status}] {project.get('local_path')}{marker}"
+            )
+
+    # ------------------------------------------------------------------
+    # 7. Authorize selected unauthorized projects (owner-authenticated,
+    #    never automatic).
+    # ------------------------------------------------------------------
+    unauthorized_projects = [
+        p for p in device_projects
+        if p.get("status") != "authorized"
+    ]
+    authorized_projects = [
+        p for p in device_projects
+        if p.get("status") == "authorized"
+    ]
+
+    print("\nAuthorization:")
+    print("Authorizing a project permits the registered device to receive")
+    print("tasks for that project and execute them locally, within its")
+    print("configured scan-root confinement. Authorization requires")
+    print("owner authentication (your account password).")
+
+    if unauthorized_projects:
+        print()
+        print("Unauthorized projects:")
+        for index, project in enumerate(unauthorized_projects, start=1):
+            print(
+                f"  {index}. {project.get('name')} "
+                f"({project.get('local_path')})"
+            )
+        print()
+        print("Selection options:")
+        print("  - comma-separated numbers (for example 1,3)")
+        print("  - all          (authorize every unauthorized project)")
+        print("  - <blank>      (cancel, authorize nothing)")
+        answer = _prompt_line("Select projects to authorize")
+        if answer is None:
+            print("Authorization cancelled; no projects were authorized.")
+        else:
+                answer = answer.strip()
+                if answer:
+                    selection_invalid = False
+                    if answer.lower() == "all":
+                        to_authorize = list(unauthorized_projects)
+                    else:
+                        to_authorize = []
+                        selection_invalid = False
+                        for token in answer.split(","):
+                            token = token.strip()
+                            if not token:
+                                continue
+                            try:
+                                number = int(token)
+                            except ValueError:
+                                print(
+                                    f"error: invalid selection '{token}'.",
+                                    file=sys.stderr,
+                                )
+                                selection_invalid = True
+                                break
+                            if number < 1 or number > len(
+                                unauthorized_projects
+                            ):
+                                print(
+                                    f"error: selection {number} is out of "
+                                    f"range (1-{len(unauthorized_projects)}).",
+                                    file=sys.stderr,
+                                )
+                                selection_invalid = True
+                                break
+                            to_authorize.append(
+                                unauthorized_projects[number - 1]
+                            )
+                if not selection_invalid and to_authorize:
+                    print()
+                    names = ", ".join(
+                        p.get("name", str(p.get("id")))
+                        for p in to_authorize
+                    )
+                    confirm = _prompt_line(
+                        f"Authorize {len(to_authorize)} project(s) "
+                        f"({names})? This requires owner authentication.",
+                        "no",
+                    )
+                    if confirm is None:
+                        print("Authorization cancelled.")
+                    elif confirm in ("y", "yes"):
+                        token = _owner_token(config)
+                        if token is None:
+                            print(
+                                "error: owner authentication required "
+                                "to authorize projects.",
+                                file=sys.stderr,
+                            )
+                        else:
+                            from devactive.api import (
+                                authorize_project as api_authorize_project,
+                            )
+
+                        if token is not None:
+                            auth_results: list[dict] = []
+                            for project in to_authorize:
+                                try:
+                                    api_authorize_project(
+                                        api_url, token, int(project["id"])
+                                    )
+                                    auth_results.append(
+                                        {
+                                            "project": project,
+                                            "status": "authorized",
+                                            "message": "authorized",
+                                        }
+                                    )
+                                except ApiError as exc:
+                                    auth_results.append(
+                                        {
+                                            "project": project,
+                                            "status": "failed",
+                                            "message": str(exc),
+                                        }
+                                    )
+                            print("\nAuthorization results:")
+                            auth_ok = 0
+                            auth_failed = 0
+                            for result in auth_results:
+                                project = result["project"]
+                                status = result["status"]
+                                if status == "authorized":
+                                    auth_ok += 1
+                                    print(
+                                        f"  [authorized] {project.get('name')} "
+                                        f"({project.get('local_path')})"
+                                    )
+                                else:
+                                    auth_failed += 1
+                                    print(
+                                        f"  [failed] {project.get('name')} "
+                                        f"({project.get('local_path')}): "
+                                        f"{result['message']}"
+                                    )
+                            print(
+                                f"\nAuthorization summary: "
+                                f"{auth_ok} authorized, "
+                                f"{auth_failed} failed."
+                            )
+                            authorized_projects.extend(
+                                r["project"]
+                                for r in auth_results
+                                if r["status"] == "authorized"
+                            )
+                            unauthorized_projects = [
+                                r["project"]
+                                for r in auth_results
+                                if r["status"] == "failed"
+                            ]
+                    else:
+                        print("Authorization cancelled.")
+            # if selection_invalid, fall through without authorizing
+    else:
+        print()
+        print("No projects available to authorize.")
+        print("To authorize a synchronized project later, run:")
+        print("  devactive projects authorize <project-id>")
+        print("Discovery and synchronization do not authorize anything.")
+
+    # ------------------------------------------------------------------
+    # 8. Final setup summary.
+    # ------------------------------------------------------------------
+    print("\n" + "=" * 50)
+    print("Setup summary")
+    print("=" * 50)
+    device = config.get("device") or {}
+    print(f"Device: {device.get('device_uuid', 'not registered')}")
+    print(f"User: {device.get('username', 'not logged in')}")
+    roots = config.get("scan_roots") or []
+    print(f"Scan roots ({len(roots)}):")
+    for root in roots:
+        print(f"  - {root}")
+    print(f"Discovered projects ({len(projects)}):")
+    for project in projects:
+        print(
+            f"  - {project.get('name')} ({project.get('local_path')})"
+        )
+    print(f"Synchronized projects ({len(device_projects)}):")
+    for project in device_projects:
+        status = project.get("status", "unknown")
+        marker = ""
+        if status == "authorized":
+            marker = " (authorized)"
+        elif status in unauthorized_projects:
+            marker = " (authorization failed)"
+        print(f"  - {project.get('name')} [{status}]{marker}")
+    print(f"Authorized projects ({len(authorized_projects)}):")
+    for project in authorized_projects:
+        print(f"  - {project.get('name')} ({project.get('local_path')})")
+    still_awaiting = [
+        p for p in unauthorized_projects
+    ]
+    print(f"Projects awaiting authorization ({len(still_awaiting)}):")
+    for project in still_awaiting:
+        print(f"  - {project.get('name')} ({project.get('local_path')})")
+    print("=" * 50)
+
+    return 1 if failed else 0
 
 
 def _resolve_scan_root(raw: str) -> str:
@@ -1888,6 +2547,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_login()
     if args.command == "status":
         return cmd_status()
+    if args.command == "setup":
+        return cmd_setup()
     if args.command == "logout":
         return cmd_logout()
     if args.command == "scan-root":

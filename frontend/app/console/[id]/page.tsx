@@ -33,9 +33,11 @@ import {
 } from "@/lib/api/verification";
 import {
   assignTask,
+  listDeliveryExecutions,
   listProjectDeliveries,
   listProjects,
   type Delivery,
+  type ExecutionReport,
   type ManagedProject,
 } from "@/lib/api/deliveries";
 
@@ -452,6 +454,8 @@ function DeliverSection({ taskId }: { taskId: number }) {
   const [projects, setProjects] = useState<ManagedProject[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [reports, setReports] = useState<ExecutionReport[]>([]);
+  const [reportsError, setReportsError] = useState<string | null>(null);
   const inflight = useRef(false);
 
   useEffect(() => {
@@ -473,6 +477,30 @@ function DeliverSection({ taskId }: { taskId: number }) {
         setPhase({ kind: "pick" });
       });
   }, []);
+
+  const reportsKey =
+    (phase.kind === "success" || phase.kind === "pending")
+      ? `${phase.delivery.managed_project_id}:${phase.delivery.id}`
+      : "";
+  useEffect(() => {
+    const t = getToken();
+    if (!t || !reportsKey) return;
+    const [projectId, deliveryId] = reportsKey.split(":").map(Number);
+    let cancelled = false;
+    listDeliveryExecutions(t, projectId, deliveryId)
+      .then((r) => {
+        if (!cancelled) setReports(r);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled)
+          setReportsError(
+            err instanceof Error ? err.message : "Failed to load execution reports.",
+          );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reportsKey, taskId]);
 
   const eligible = projects.filter(
     (p) => p.status === "authorized" && p.device_active,
@@ -628,6 +656,50 @@ function DeliverSection({ taskId }: { taskId: number }) {
           <p className="text-xs text-gray-500">
             This task already has a live delivery for the project.
           </p>
+        </div>
+      )}
+      {(phase.kind === "success" || phase.kind === "pending") && (
+        <div className="mt-4 rounded border p-3 text-sm">
+          <h3 className="font-medium mb-2">Execution reports</h3>
+          {reportsError && (
+            <p className="text-xs text-red-700">{reportsError}</p>
+          )}
+          {reports.length === 0 && (
+            <p className="text-xs text-gray-500">
+              No execution reports yet. The device runs the task with{" "}
+              <code>devactive tasks exec</code> and submits results with{" "}
+              <code>devactive tasks report</code>.
+            </p>
+          )}
+          {reports.map((r) => (
+            <div key={r.id} className="mt-2 rounded border p-2 text-xs">
+              <p className="font-medium">
+                Report #{r.id} — {r.status}
+              </p>
+              <p className="text-[10px] text-gray-500 truncate">
+                {r.summary ?? "(no summary)"}
+              </p>
+              <p className="text-[10px] text-gray-500">
+                {r.exit_code != null ? `exit ${r.exit_code} · ` : ""}
+                {r.duration_s != null
+                  ? `${r.duration_s.toFixed(2)}s`
+                  : ""}
+                {r.changed_files?.length
+                  ? ` · changed: ${r.changed_files.join(", ")}`
+                  : ""}
+              </p>
+              {r.output_excerpt && (
+                <p className="mt-1 text-[10px] text-gray-700 truncate">
+                  {r.output_excerpt}
+                </p>
+              )}
+              {r.failure_reason && (
+                <p className="mt-1 text-[10px] text-red-700 truncate">
+                  {r.failure_reason}
+                </p>
+              )}
+            </div>
+          ))}
         </div>
       )}
     </div>

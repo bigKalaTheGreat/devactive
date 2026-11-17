@@ -21,10 +21,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.lifecycle.execution import run_supervised
 from app.core.config import settings
 from app.database.models import (
+    Device,
     EngineeringExperience,
     ExperienceAttempt,
+    ManagedProject,
     WorkMemo,
 )
+from app.devices.service import DEVICE_ACTIVE, PROJECT_AUTHORIZED
 from app.verification.projects import resolve_authorized_root
 from app.verification.runner import evaluate_check, redact_secrets
 from app.verification.service import verification_service
@@ -122,6 +125,39 @@ def _validate_requirements(
     return cleaned
 
 
+async def _get_authorized_device_project(
+    db: AsyncSession, *, owner_id: int, managed_project_id: int
+) -> ManagedProject:
+    """Return an owned, authorized managed project on an active device.
+
+    Only explicitly owner-authorized project/device combinations may
+    execute. Revoked devices and deauthorized projects are refused.
+    """
+    from sqlalchemy import select
+
+    result = await db.execute(
+        select(ManagedProject).where(ManagedProject.id == managed_project_id)
+    )
+    project = result.scalar_one_or_none()
+    if project is None or project.user_id != owner_id:
+        raise LifecycleError("Project not found.")
+    if project.status != PROJECT_AUTHORIZED:
+        raise LifecycleError("Project is not authorized.")
+    result = await db.execute(
+        select(Device).where(Device.id == project.device_id)
+    )
+    device = result.scalar_one_or_none()
+    if device is None or device.status != DEVICE_ACTIVE:
+        raise LifecycleForbiddenError("The reporting device is not active.")
+    return project
+
+
+def _device_mode(experience: EngineeringExperience) -> bool:
+    """True when the task executes on a connected CLI device."""
+    evidence = experience.evidence or {}
+    return evidence.get("execution_mode") == "device"
+
+
 class LifecycleController:
     """Coordinates the existing agent systems per owned task."""
 
@@ -141,37 +177,60 @@ class LifecycleController:
         requirements: list[dict[str, Any]],
         constraints: str | None = None,
         expected_deliverables: str | None = None,
+        managed_project_id: int | None = None,
     ) -> EngineeringExperience:
         """Submit a task: persist experience + verified ground truth.
 
-        Requirements are created proposed, then each non-agent
-        criterion is approved through the explicit approval
-        operation with the owner recorded accurately and the
-        submission noted as basis. Agent-sourced criteria stay
-        proposed and are excluded from evaluation later.
+        Two execution modes:
+        * backend (AgentExecutor): ``project_root`` must resolve inside
+          ``VERIFICATION_PROJECT_ROOTS``; the cloud executes it.
+        * device (connected CLI): ``managed_project_id`` names an
+          owner-authorized project on an active device. Its
+          ``local_path`` is an opaque client-reported label the cloud
+          never resolves, existence-checks, or validates against
+          ``VERIFICATION_PROJECT_ROOTS``. Execution is delegated to the
+          device through the delivery queue.
         """
         title = (title or "").strip()
         if not title:
             raise LifecycleError("A task needs a title.")
-        root = resolve_authorized_root(
-            project_root,
-            allowlist=settings.verification_project_roots,
-        )
         cleaned = _validate_requirements(requirements)
+
+        execution_mode = "backend"
+        project: ManagedProject | None = None
+        root = project_root
+        if managed_project_id is not None:
+            project = await _get_authorized_device_project(
+                db, owner_id=owner_id, managed_project_id=managed_project_id
+            )
+            # Client-reported local_path is opaque: never resolved,
+            # never existence-checked, never checked against the
+            # server allowlist.
+            root = project.local_path
+            execution_mode = "device"
+        else:
+            root = resolve_authorized_root(
+                project_root,
+                allowlist=settings.verification_project_roots,
+            )
+
+        evidence: dict[str, Any] = {"execution_mode": execution_mode}
+        if execution_mode == "device" and project is not None:
+            evidence["managed_project_id"] = managed_project_id
+            evidence["local_path"] = project.local_path
+        if constraints or expected_deliverables:
+            evidence["constraints"] = constraints
+            evidence["expected_deliverables"] = expected_deliverables
 
         experience = EngineeringExperience(
             user_id=owner_id,
             task_type="agent_console",
             title=title,
             description=description,
-            project_root=str(root),
+            project_root=root,
             status="proposed",
+            evidence=evidence,
         )
-        if constraints or expected_deliverables:
-            experience.evidence = {
-                "constraints": constraints,
-                "expected_deliverables": expected_deliverables,
-            }
         db.add(experience)
         await db.flush()
 
@@ -262,6 +321,23 @@ class LifecycleController:
 
         from app.ai.investigation.engine import InvestigationEngine
 
+        if _device_mode(experience):
+            bundle = {
+                "project_root": experience.project_root,
+                "entries": [],
+                "markers": [],
+                "engine_results": [],
+                "engine_error": None,
+                "device_local": True,
+            }
+            experience.investigation_summary = (
+                f"Local project {experience.project_root}: directory "
+                "scan delegated to the connected device."
+            )
+            experience.investigation = bundle
+            await db.commit()
+            await db.refresh(experience)
+            return bundle
         root = resolve_authorized_root(
             experience.project_root or "",
             allowlist=settings.verification_project_roots,
@@ -345,6 +421,31 @@ class LifecycleController:
 
         from app.ai.planning.planner import EngineeringPlanner
 
+        if _device_mode(experience):
+            plan = {
+                "objective": (
+                    objective or experience.title or "Complete the task"
+                ),
+                "plan": {
+                    "steps": [
+                        {
+                            "order": 1,
+                            "action": "inspect_source",
+                            "target": None,
+                            "description": "Inspect project sources on the connected device.",
+                            "reason": (
+                                "Local project files are only accessible "
+                                "on the connected device."
+                            ),
+                        }
+                    ]
+                },
+            }
+            experience.plan = plan
+            experience.proposed_solution = experience.title
+            await db.commit()
+            await db.refresh(experience)
+            return plan
         root = resolve_authorized_root(
             experience.project_root or "",
             allowlist=settings.verification_project_roots,
@@ -426,6 +527,13 @@ class LifecycleController:
         if kind not in ("initial", "correction"):
             raise LifecycleError(
                 f"Unknown attempt kind {kind!r}."
+            )
+        if _device_mode(experience):
+            raise LifecycleError(
+                "This task executes on a connected CLI device. Use "
+                "`devactive tasks poll` and `devactive tasks exec` on "
+                "the device; cloud AgentExecutor execution is not "
+                "available for local projects."
             )
         root = resolve_authorized_root(
             experience.project_root or "",
@@ -708,6 +816,13 @@ class LifecycleController:
         services — never reimplements evaluation. Links the run
         and evaluation back to the attempt.
         """
+        if _device_mode(experience):
+            raise LifecycleError(
+                "Local project verification requires device-local file "
+                "access. Run `devactive tasks exec` on the connected "
+                "device and submit an execution report; cloud "
+                "verification is not available for local projects."
+            )
         if experience.verification_task_id is None:
             raise LifecycleError(
                 "This task has no verification ground truth."

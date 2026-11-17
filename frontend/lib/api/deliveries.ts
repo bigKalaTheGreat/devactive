@@ -29,6 +29,24 @@ export type Delivery = {
   created_at: string;
 };
 
+export type ExecutionReport = {
+  id: number;
+  delivery_id: number;
+  managed_project_id: number;
+  device_id: number;
+  status: string;
+  started_at: string | null;
+  completed_at: string | null;
+  exit_code: number | null;
+  duration_s: number | null;
+  summary: string | null;
+  changed_files: string[] | null;
+  output_excerpt: string | null;
+  failure_reason: string | null;
+  idempotency_key: string;
+  created_at: string;
+};
+
 export async function listProjects(
   token: string,
 ): Promise<ManagedProject[]> {
@@ -54,4 +72,24 @@ export async function listProjectDeliveries(
   return apiClient<Delivery[]>(`/projects/${projectId}/deliveries`, {
     token,
   });
+}
+
+export async function listProjectExecutions(
+  token: string,
+  projectId: number,
+): Promise<ExecutionReport[]> {
+  return apiClient<ExecutionReport[]>(`/projects/${projectId}/executions`, {
+    token,
+  });
+}
+
+export async function listDeliveryExecutions(
+  token: string,
+  projectId: number,
+  deliveryId: number,
+): Promise<ExecutionReport[]> {
+  return apiClient<ExecutionReport[]>(
+    `/projects/${projectId}/deliveries/${deliveryId}/executions`,
+    { token },
+  );
 }

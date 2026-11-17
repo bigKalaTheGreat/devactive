@@ -12,6 +12,10 @@ import {
   type AgentTask,
 } from "@/lib/api/agent-tasks";
 import { ApiError } from "@/lib/api/client";
+import {
+  listProjects,
+  type ManagedProject,
+} from "@/lib/api/deliveries";
 
 function emptyRequirement() {
   return {
@@ -40,8 +44,22 @@ function ConsolePageContent() {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [projectRoot, setProjectRoot] = useState("");
+  const [executionMode, setExecutionMode] = useState<"backend" | "device">(
+    "backend",
+  );
+  const [managedProjectId, setManagedProjectId] = useState<number | null>(
+    null,
+  );
+  const [projects, setProjects] = useState<ManagedProject[]>([]);
+  const [projectLoadError, setProjectLoadError] = useState<string | null>(
+    null,
+  );
   const [requirements, setRequirements] = useState([emptyRequirement()]);
   const [submitting, setSubmitting] = useState(false);
+
+  const eligibleProjects = projects.filter(
+    (p) => p.status === "authorized" && p.device_active,
+  );
 
   useEffect(() => {
     const token = getToken();
@@ -49,14 +67,30 @@ function ConsolePageContent() {
       router.push("/login");
       return;
     }
-    listAgentTasks(token)
-      .then(setTasks)
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "Failed to load tasks."),
-      )
-      .finally(() => setLoading(false));
+    let cancelled = false;
+    Promise.all([
+      listAgentTasks(token).then((t) => {
+        if (!cancelled) setTasks(t);
+      }),
+      listProjects(token)
+        .then((all) => {
+          if (!cancelled) setProjects(all);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled)
+            setProjectLoadError(
+              err instanceof Error ? err.message : "Failed to load projects.",
+            );
+        }),
+    ]).catch(() => {
+      // Individual handlers above catch their own errors.
+    }).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
-
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     const token = getToken();
@@ -67,14 +101,36 @@ function ConsolePageContent() {
     setSubmitting(true);
     setError(null);
     try {
+      let effectiveProjectRoot = projectRoot;
+      let effectiveManagedProjectId: number | undefined;
+      if (executionMode === "device") {
+        if (!managedProjectId) {
+          setError(
+            "Select an authorized project with an active connected device.",
+          );
+          setSubmitting(false);
+          return;
+        }
+        const selected = eligibleProjects.find(
+          (p) => p.id === managedProjectId,
+        );
+        if (!selected) {
+          setError("Selected project is not authorized or has no active device.");
+          setSubmitting(false);
+          return;
+        }
+        effectiveProjectRoot = selected.local_path;
+        effectiveManagedProjectId = selected.id;
+      }
       const created = await createAgentTask(token, {
         title,
         description,
-        project_root: projectRoot,
+        project_root: effectiveProjectRoot,
         requirements: requirements.map((r) => ({
           ...r,
           checks: r.checks.filter((c) => c.description && c.method),
         })),
+        managed_project_id: effectiveManagedProjectId,
       });
       router.push(`/console/${created.id}`);
     } catch (err: unknown) {
@@ -140,14 +196,85 @@ function ConsolePageContent() {
             />
           </div>
           <div>
-            <label className="text-sm font-medium">Authorized project root</label>
-            <input
-              value={projectRoot}
-              onChange={(e) => setProjectRoot(e.target.value)}
-              required
-              placeholder="/authorized/projects/my-project"
-              className="mt-1 w-full rounded border px-2 py-1.5 text-sm"
-            />
+            <label className="text-sm font-medium">Execution mode</label>
+            <div className="mt-1 flex gap-2">
+              <button
+                onClick={() => setExecutionMode("backend")}
+                className={`rounded border px-3 py-1.5 text-sm ${
+                  executionMode === "backend"
+                    ? "bg-black text-white"
+                    : "bg-white text-gray-700"
+                }`}
+              >
+                Backend (AgentExecutor)
+              </button>
+              <button
+                onClick={() => setExecutionMode("device")}
+                className={`rounded border px-3 py-1.5 text-sm ${
+                  executionMode === "device"
+                    ? "bg-black text-white"
+                    : "bg-white text-gray-700"
+                }`}
+              >
+                Local device (CLI)
+              </button>
+            </div>
+            {executionMode === "backend" && (
+              <div className="mt-2">
+                <label className="text-sm font-medium">
+                  Authorized project root
+                </label>
+                <input
+                  value={projectRoot}
+                  onChange={(e) => setProjectRoot(e.target.value)}
+                  required
+                  placeholder="/authorized/projects/my-project"
+                  className="mt-1 w-full rounded border px-2 py-1.5 text-sm"
+                />
+                <p className="mt-1 text-xs text-gray-500">
+                  Root must resolve inside the server-side
+                  VERIFICATION_PROJECT_ROOTS allowlist.
+                </p>
+              </div>
+            )}
+            {executionMode === "device" && (
+              <div className="mt-2 space-y-2">
+                <label className="text-sm font-medium">
+                  Authorized project with connected device
+                </label>
+                {projectLoadError && (
+                  <p className="text-xs text-red-700">{projectLoadError}</p>
+                )}
+                {eligibleProjects.length === 0 && (
+                  <p className="text-xs text-gray-500">
+                    No authorized projects with an active connected
+                    device. Register a device, sync a project, and
+                    authorize it from the CLI first.
+                  </p>
+                )}
+                <select
+                  value={managedProjectId ?? ""}
+                  onChange={(e) =>
+                    setManagedProjectId(
+                      e.target.value ? Number(e.target.value) : null,
+                    )
+                  }
+                  disabled={eligibleProjects.length === 0}
+                  className="mt-1 w-full rounded border px-2 py-1.5 text-sm"
+                >
+                  <option value="">Select a project</option>
+                  {eligibleProjects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} (#{p.id}) — {p.local_path}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-xs text-gray-500">
+                  Execution is delegated to the connected device through
+                  the delivery queue. The cloud never reads local files.
+                </p>
+              </div>
+            )}
           </div>
           {requirements.map((req, i) => (
             <div key={i} className="space-y-2 rounded bg-gray-50 p-3">

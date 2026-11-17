@@ -29,6 +29,7 @@ EXCLUDED_DIRS = frozenset(
         ".hg",
         ".svn",
         "node_modules",
+        ".next",
         ".venv",
         "venv",
         "vendor",
