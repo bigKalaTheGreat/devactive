@@ -33,13 +33,15 @@ import {
 } from "@/lib/api/verification";
 import {
   assignTask,
-  listDeliveryExecutions,
   listProjectDeliveries,
-  listProjects,
   type Delivery,
-  type ExecutionReport,
   type ManagedProject,
 } from "@/lib/api/deliveries";
+import {
+  discoverTaskDeliveriesWithReports,
+  type DeliveryWithReports,
+  type DiscoveryWithReportsResult,
+} from "@/lib/api/delivery-discovery";
 
 type Tab =
   | "overview"
@@ -454,53 +456,78 @@ function DeliverSection({ taskId }: { taskId: number }) {
   const [projects, setProjects] = useState<ManagedProject[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [reports, setReports] = useState<ExecutionReport[]>([]);
-  const [reportsError, setReportsError] = useState<string | null>(null);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const [discoveryLoading, setDiscoveryLoading] = useState(true);
+  const [deliveriesWithReports, setDeliveriesWithReports] =
+    useState<DeliveryWithReports[]>([]);
   const inflight = useRef(false);
 
   useEffect(() => {
     const t = getToken();
     if (!t) return;
-    listProjects(t)
-      .then((all) => {
-        setProjects(all);
-        const first = all.find(
-          (p) => p.status === "authorized" && p.device_active,
-        );
-        setSelectedId(first ? first.id : null);
-        setPhase({ kind: "pick" });
-      })
-      .catch((err: unknown) => {
-        setLoadError(
-          err instanceof Error ? err.message : "Failed to load projects.",
-        );
-        setPhase({ kind: "pick" });
-      });
-  }, []);
-
-  const reportsKey =
-    (phase.kind === "success" || phase.kind === "pending")
-      ? `${phase.delivery.managed_project_id}:${phase.delivery.id}`
-      : "";
-  useEffect(() => {
-    const t = getToken();
-    if (!t || !reportsKey) return;
-    const [projectId, deliveryId] = reportsKey.split(":").map(Number);
     let cancelled = false;
-    listDeliveryExecutions(t, projectId, deliveryId)
-      .then((r) => {
-        if (!cancelled) setReports(r);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled)
-          setReportsError(
-            err instanceof Error ? err.message : "Failed to load execution reports.",
-          );
-      });
+    (async () => {
+      try {
+        const result: DiscoveryWithReportsResult =
+          await discoverTaskDeliveriesWithReports(t, taskId);
+        if (cancelled) return;
+        setProjects(result.projects);
+        setDiscoveryError(result.error);
+        setDeliveriesWithReports(result.deliveriesWithReports);
+        setSelectedId(
+          result.deliveriesWithReports[0]?.delivery.managed_project_id ?? null,
+        );
+
+        if (result.deliveriesWithReports.length > 0) {
+          setPhase({
+            kind: "pending",
+            delivery: result.deliveriesWithReports[0].delivery,
+          });
+        } else {
+          setPhase({ kind: "pick" });
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setLoadError(
+          err instanceof Error ? err.message : "Failed to load deliveries.",
+        );
+        setPhase({ kind: "pick" });
+      } finally {
+        if (!cancelled) setDiscoveryLoading(false);
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, [reportsKey, taskId]);
+  }, [taskId]);
+
+  async function refreshTaskDeliveries() {
+    const t = getToken();
+    if (!t) return;
+    try {
+      const result: DiscoveryWithReportsResult =
+        await discoverTaskDeliveriesWithReports(t, taskId);
+      setProjects(result.projects);
+      setDiscoveryError(result.error);
+      const byId = new Map(
+        deliveriesWithReports.map((d) => [d.delivery.id, d]),
+      );
+      const merged = result.deliveriesWithReports.map((dwr) => {
+        const existing = byId.get(dwr.delivery.id);
+        return {
+          delivery: dwr.delivery,
+          reports: existing?.reports.length ? existing.reports : dwr.reports,
+          error: existing?.error ?? dwr.error,
+        };
+      });
+      setDeliveriesWithReports(merged);
+      if (merged.length > 0 && phase.kind !== "success") {
+        setPhase({ kind: "pending", delivery: merged[0].delivery });
+      }
+    } catch {
+      // Read-only refresh failures must not mask a successful assignment.
+    }
+  }
 
   const eligible = projects.filter(
     (p) => p.status === "authorized" && p.device_active,
@@ -516,6 +543,7 @@ function DeliverSection({ taskId }: { taskId: number }) {
     try {
       const delivery = await assignTask(t, selected.id, taskId);
       setPhase({ kind: "success", delivery });
+      await refreshTaskDeliveries();
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Assignment failed.";
@@ -549,6 +577,16 @@ function DeliverSection({ taskId }: { taskId: number }) {
         active registered device. The device picks it up with{" "}
         <code>devactive tasks poll</code>.
       </p>
+      {discoveryLoading && phase.kind === "pick" && (
+        <p className="text-sm text-gray-500">
+          Discovering existing deliveries…
+        </p>
+      )}
+      {discoveryError && phase.kind === "pick" && (
+        <p role="alert" className="rounded bg-red-50 p-3 text-sm text-red-700">
+          {discoveryError}
+        </p>
+      )}
       {loadError && (
         <p role="alert" className="rounded bg-red-50 p-3 text-sm text-red-700">
           {loadError}
@@ -658,49 +696,84 @@ function DeliverSection({ taskId }: { taskId: number }) {
           </p>
         </div>
       )}
-      {(phase.kind === "success" || phase.kind === "pending") && (
+      {deliveriesWithReports.length > 0 && (
         <div className="mt-4 rounded border p-3 text-sm">
           <h3 className="font-medium mb-2">Execution reports</h3>
-          {reportsError && (
-            <p className="text-xs text-red-700">{reportsError}</p>
-          )}
-          {reports.length === 0 && (
-            <p className="text-xs text-gray-500">
-              No execution reports yet. The device runs the task with{" "}
-              <code>devactive tasks exec</code> and submits results with{" "}
-              <code>devactive tasks report</code>.
+          {discoveryError && (
+            <p className="text-xs text-red-700 mb-2">
+              {discoveryError}
             </p>
           )}
-          {reports.map((r) => (
-            <div key={r.id} className="mt-2 rounded border p-2 text-xs">
-              <p className="font-medium">
-                Report #{r.id} — {r.status}
+          {deliveriesWithReports.map((dwr) => (
+            <div
+              key={dwr.delivery.id}
+              className="mt-3 rounded border p-2 text-xs"
+            >
+              <div className="flex flex-wrap justify-between items-start gap-2 mb-1">
+                <span className="font-medium">
+                  Delivery #{dwr.delivery.id}
+                </span>
+                <span className="text-xs font-medium">
+                  {dwr.delivery.status}
+                </span>
+              </div>
+              <p className="text-[10px] text-gray-500 mb-1">
+                Project #{dwr.delivery.managed_project_id} · Device #{dwr.delivery.device_id}
               </p>
-              <p className="text-[10px] text-gray-500 truncate">
-                {r.summary ?? "(no summary)"}
-              </p>
-              <p className="text-[10px] text-gray-500">
-                {r.exit_code != null ? `exit ${r.exit_code} · ` : ""}
-                {r.duration_s != null
-                  ? `${r.duration_s.toFixed(2)}s`
-                  : ""}
-                {r.changed_files?.length
-                  ? ` · changed: ${r.changed_files.join(", ")}`
-                  : ""}
-              </p>
-              {r.output_excerpt && (
-                <p className="mt-1 text-[10px] text-gray-700 truncate">
-                  {r.output_excerpt}
+              {dwr.error && (
+                <p className="text-xs text-red-700 mb-1">
+                  Failed to load reports: {dwr.error}
                 </p>
               )}
-              {r.failure_reason && (
-                <p className="mt-1 text-[10px] text-red-700 truncate">
-                  {r.failure_reason}
+              {dwr.reports.length === 0 && !dwr.error && (
+                <p className="text-xs text-gray-500 mb-1">
+                  No execution reports yet for this delivery.
                 </p>
               )}
+              {dwr.reports.map((r) => (
+                <div
+                  key={r.id}
+                  className="mt-2 rounded border p-2 text-xs bg-gray-50"
+                >
+                  <p className="font-medium">
+                    Report #{r.id} — {r.status}
+                  </p>
+                  <p className="text-[10px] text-gray-500 truncate">
+                    {r.summary ?? "(no summary)"}
+                  </p>
+                  <p className="text-[10px] text-gray-500">
+                    {r.exit_code != null ? `exit ${r.exit_code} · ` : ""}
+                    {r.duration_s != null
+                      ? `${r.duration_s.toFixed(2)}s`
+                      : ""}
+                    {r.changed_files?.length
+                      ? ` · changed: ${r.changed_files.join(", ")}`
+                      : ""}
+                  </p>
+                  {r.output_excerpt && (
+                    <p className="mt-1 text-[10px] text-gray-700 truncate">
+                      {r.output_excerpt}
+                    </p>
+                  )}
+                  {r.failure_reason && (
+                    <p className="mt-1 text-[10px] text-red-700 truncate">
+                      {r.failure_reason}
+                    </p>
+                  )}
+                </div>
+              ))}
             </div>
           ))}
         </div>
+      )}
+      {deliveriesWithReports.length === 0 &&
+        phase.kind === "pick" &&
+        !discoveryLoading &&
+        !discoveryError && (
+        <p className="text-xs text-gray-500">
+          No deliveries found for this task. Use &quot;Assign to project&quot;
+          to deliver it to a registered device.
+        </p>
       )}
     </div>
   );
