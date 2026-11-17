@@ -141,12 +141,16 @@ export function sparkCompatibleModelError(model: string): string | null {
 
 /**
  * Fail-closed App Check policy: cloud inference requires App Check, so a
- * missing site key is an error rather than a silent downgrade.
+ * missing site key is an error rather than a silent downgrade. Local
+ * debug mode (`NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG=true`) relaxes the site
+ * key requirement because the Firebase SDK substitutes a debug token instead
+ * of a reCAPTCHA token. Debug mode is never enabled in production.
  */
 export function appCheckRequirement(config: {
   appCheckSiteKey: string | null;
+  appCheckDebug: boolean;
 }): { error: string | null } {
-  if (!config.appCheckSiteKey) {
+  if (!config.appCheckSiteKey && !config.appCheckDebug) {
     return {
       error:
         `App Check is not configured: ${APPCHECK_SITE_KEY_ENV} is missing. ` +

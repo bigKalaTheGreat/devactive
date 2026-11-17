@@ -8,6 +8,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { appCheckRequirement } from "./config.ts";
 
 const FULL_ENV = {
   NEXT_PUBLIC_FIREBASE_API_KEY: "test-api-key",
@@ -121,6 +122,7 @@ describe("app check policy", () => {
 
     const requirement = config.appCheckRequirement({
       appCheckSiteKey: null,
+      appCheckDebug: false,
     });
     assert.ok(requirement.error);
     assert.match(
@@ -141,6 +143,43 @@ describe("app check policy", () => {
     assert.equal(
       config.APPCHECK_SITE_KEY_ENV,
       "NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY",
+    );
+  });
+
+  it("permits a missing site key when local debug mode is enabled", () => {
+    assert.equal(
+      appCheckRequirement({
+        appCheckSiteKey: null,
+        appCheckDebug: true,
+      }).error,
+      null,
+      "debug mode must relax the site-key requirement",
+    );
+  });
+
+  it("rejects a missing site key when debug mode is disabled", () => {
+    const result = appCheckRequirement({
+      appCheckSiteKey: null,
+      appCheckDebug: false,
+    });
+    assert.ok(result.error);
+    assert.match(result.error, /NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY/);
+    assert.match(result.error, /App Check/);
+  });
+
+  it("treats appCheckRequirement as driven by the resolved boolean", () => {
+    assert.equal(
+      appCheckRequirement({
+        appCheckSiteKey: null,
+        appCheckDebug: true,
+      }).error,
+      null,
+    );
+    assert.ok(
+      appCheckRequirement({
+        appCheckSiteKey: null,
+        appCheckDebug: false,
+      }).error,
     );
   });
 });

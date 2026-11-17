@@ -87,6 +87,68 @@ describe("fail-closed app check", () => {
     assert.ok(app.includes("FIREBASE_APPCHECK_DEBUG_TOKEN"));
     assert.ok(app.includes('process.env.NODE_ENV !== "production"'));
   });
+
+  it("assigns the Firebase debug token before initializeAppCheck()", () => {
+    const tokenIndex = app.indexOf("FIREBASE_APPCHECK_DEBUG_TOKEN = true");
+    const initIndex = app.indexOf("appCheck = initializeAppCheck(");
+    assert.ok(tokenIndex !== -1, "debug token assignment is missing");
+    assert.ok(initIndex !== -1, "initializeAppCheck call is missing");
+    assert.ok(
+      tokenIndex < initIndex,
+      "the debug token must be assigned before initializeAppCheck() so the SDK reads it",
+    );
+  });
+
+  it("only assigns the debug token outside production builds", () => {
+    const debugBlock = app.slice(
+      app.indexOf("config.appCheckDebug"),
+      app.indexOf("isTokenAutoRefreshEnabled: true;", app.indexOf("CustomProvider")),
+    );
+    assert.ok(
+      /process\.env\.NODE_ENV\s*!==\s*"production"/.test(debugBlock),
+      "debug token assignment must be gated by a non-production check",
+    );
+  });
+
+  it("uses CustomProvider (not reCAPTCHA) in debug mode", () => {
+    const debugBlock = app.slice(
+      app.indexOf("config.appCheckDebug &&"),
+      app.indexOf("} else {"),
+    );
+    assert.ok(debugBlock.includes("new CustomProvider("));
+    assert.ok(
+      !debugBlock.includes("new ReCaptchaV3Provider("),
+      "debug mode must not construct a reCAPTCHA V3 provider",
+    );
+  });
+
+  it("does not load the reCAPTCHA script in debug mode", () => {
+    const debugBlock = app.slice(
+      app.indexOf("config.appCheckDebug &&"),
+      app.indexOf("} else {"),
+    );
+    assert.ok(
+      !/ReCaptchaV3Provider|grecaptcha/.test(debugBlock),
+      "debug mode must not reference reCAPTCHA initialization",
+    );
+  });
+
+  it("uses ReCaptchaV3Provider with the configured site key in production", () => {
+    const prodBlock = app.slice(
+      app.indexOf("} else {"),
+      app.indexOf("} catch (error) {"),
+    );
+    assert.ok(prodBlock.includes("new ReCaptchaV3Provider("));
+    assert.ok(prodBlock.includes("config.appCheckSiteKey"));
+  });
+
+  it("requires a site key in production when debug is disabled", () => {
+    const config = read("lib/firebase/config.ts");
+    assert.ok(config.includes("!config.appCheckSiteKey && !config.appCheckDebug"));
+    assert.ok(
+      config.includes("Cloud inference requires App Check."),
+    );
+  });
 });
 
 describe("browser capability detection", () => {

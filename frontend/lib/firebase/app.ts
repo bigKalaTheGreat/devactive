@@ -12,6 +12,7 @@
 import { initializeApp, getApps, type FirebaseApp } from "firebase/app";
 import {
   initializeAppCheck,
+  CustomProvider,
   ReCaptchaV3Provider,
   type AppCheck,
 } from "firebase/app-check";
@@ -81,16 +82,33 @@ export function getAppCheckStatus(): {
       typeof self !== "undefined" &&
       process.env.NODE_ENV !== "production"
     ) {
-      // Debug provider for localhost development only. The printed debug
-      // token must be registered in the Firebase console, and this flag
-      // must stay disabled in production builds.
+      // Set the Firebase App Check debug token BEFORE initializeAppCheck().
+      // initializeAppCheck() calls initializeDebugMode(), which reads
+      // self.FIREBASE_APPCHECK_DEBUG_TOKEN before activating any provider.
+      // In debug mode the SDK exchanges the debug token directly and never
+      // calls the custom provider's getToken(), so reCAPTCHA is never loaded
+      // and no site key is required.
+      // Debug mode is restricted to non-production builds.
       (self as unknown as Record<string, unknown>).FIREBASE_APPCHECK_DEBUG_TOKEN = true;
-    }
 
-    appCheck = initializeAppCheck(getFirebaseApp(), {
-      provider: new ReCaptchaV3Provider(config.appCheckSiteKey as string),
-      isTokenAutoRefreshEnabled: true,
-    });
+      appCheck = initializeAppCheck(getFirebaseApp(), {
+        provider: new CustomProvider({
+          getToken: async (): Promise<{
+            token: string;
+            expireTimeMillis: number;
+          }> => ({
+            token: "",
+            expireTimeMillis: 0,
+          }),
+        }),
+        isTokenAutoRefreshEnabled: true,
+      });
+    } else {
+      appCheck = initializeAppCheck(getFirebaseApp(), {
+        provider: new ReCaptchaV3Provider(config.appCheckSiteKey as string),
+        isTokenAutoRefreshEnabled: true,
+      });
+    }
   } catch (error) {
     appCheckError =
       error instanceof Error ? error.message : String(error);
