@@ -238,6 +238,7 @@ def _report_shape(report) -> dict:
         "output_excerpt": report.output_excerpt,
         "failure_reason": report.failure_reason,
         "idempotency_key": report.idempotency_key,
+        "findings": report.findings,
         "created_at": report.created_at.isoformat(),
     }
 

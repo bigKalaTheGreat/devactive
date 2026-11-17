@@ -1034,6 +1034,14 @@ class ExecutionReport(Base):
         String(64), nullable=False
     )
 
+    # Optional device-reported structured investigation findings
+    # (Stage 3.6I). Device-reported evidence, never verification
+    # proof. Backward compatible: NULL for reports submitted before
+    # this column existed or by clients that do not send findings.
+    findings: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

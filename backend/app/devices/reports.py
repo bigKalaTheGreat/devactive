@@ -5,10 +5,18 @@ proof. All identity (owner, device, project) is derived from the
 authenticated device and its delivery row — never from client
 fields. Retries sharing an idempotency key return the original
 row; conflicting reuse is rejected. History is append-only.
+
+Stage 3.6I adds an optional, structured ``findings`` field to
+execution reports: device-reported investigation findings (top-level
+project structure, detected technologies, entry points, test suites,
+and similar structured metadata). Findings are device-reported
+evidence, never verification proof, and are persisted exactly as
+reported (redacted, bounded) without any independent evaluation.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 
@@ -41,6 +49,38 @@ MAX_REASON = 2000
 MAX_FILES = 200
 MAX_FILE_LEN = 512
 MAX_KEY_LEN = 64
+
+# ---------------------------------------------------------------------------
+# Findings schema (Stage 3.6I)
+# ---------------------------------------------------------------------------
+
+FINDINGS_SCHEMA_VERSION = "1"
+
+MAX_FINDINGS = 50
+MAX_FINDING_ID_LEN = 128
+MAX_FINDING_CATEGORY_LEN = 100
+MAX_FINDING_TITLE_LEN = 200
+MAX_FINDING_DESCRIPTION_LEN = 2000
+MAX_FINDING_METHOD_LEN = 100
+MAX_FINDING_PATH_LEN = 512
+MAX_FINDING_EXCERPT_LEN = 2000
+MAX_FINDINGS_PAYLOAD_BYTES = 50000
+
+FINDING_REQUIRED_FIELDS = frozenset(
+    {
+        "id",
+        "category",
+        "title",
+        "description",
+        "method",
+        "paths",
+        "collected_at",
+    }
+)
+
+FINDING_OPTIONAL_FIELDS = frozenset({"excerpt", "line_start", "line_end"})
+
+FINDING_ALLOWED_FIELDS = FINDING_REQUIRED_FIELDS | FINDING_OPTIONAL_FIELDS
 
 
 def _utcnow() -> datetime:
@@ -97,6 +137,175 @@ def _coerce_files(raw: object) -> list[str]:
     return cleaned
 
 
+def _validate_target_ref(raw: object) -> str:
+    """Validate a single project-relative path target.
+
+    Rejects absolute paths, parent-directory escapes, empty values,
+    and overlong paths. Mirrors the backend verification runner's
+    ``validate_target`` so device-reported findings can never steer
+    outside the project root.
+    """
+    if not isinstance(raw, str):
+        raise DeliveryError("finding path must be a string.")
+    text = raw.strip()
+    if not text:
+        raise DeliveryError("finding path must not be empty.")
+    if len(text) > MAX_FINDING_PATH_LEN:
+        raise DeliveryError("finding path is too long.")
+    if text.startswith("/"):
+        raise DeliveryError("finding path must be project-relative.")
+    parts = text.replace("\\", "/").split("/")
+    if ".." in parts:
+        raise DeliveryError("finding path must not traverse upwards.")
+    return text
+
+
+def _coerce_collected_at(raw: object) -> str:
+    """Coerce and validate an ISO-8601 collection timestamp."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise DeliveryError("finding collected_at is required.")
+    text = raw.strip()
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        raise DeliveryError("finding collected_at must be ISO-8601.")
+    return text
+
+
+def _validate_finding(raw: object, index: int) -> dict:
+    """Validate one device-reported finding.
+
+    Returns a redacted, coerced finding dict. Raises
+    ``DeliveryError`` on any malformed or unsafe finding.
+    """
+    prefix = f"finding[{index}]"
+    if not isinstance(raw, dict):
+        raise DeliveryError(f"{prefix} must be an object.")
+    unknown = set(raw) - FINDING_ALLOWED_FIELDS
+    if unknown:
+        raise DeliveryError(
+            f"{prefix} has unknown fields: {sorted(unknown)}."
+        )
+    missing = FINDING_REQUIRED_FIELDS - set(raw)
+    if missing:
+        raise DeliveryError(
+            f"{prefix} missing required fields: {sorted(missing)}."
+        )
+
+    finding_id = raw["id"]
+    if not isinstance(finding_id, str) or not finding_id.strip():
+        raise DeliveryError(f"{prefix}.id must be a non-empty string.")
+    if len(finding_id) > MAX_FINDING_ID_LEN:
+        raise DeliveryError(f"{prefix}.id is too long.")
+
+    category = raw["category"]
+    if not isinstance(category, str) or not category.strip():
+        raise DeliveryError(f"{prefix}.category must be a non-empty string.")
+    if len(category) > MAX_FINDING_CATEGORY_LEN:
+        raise DeliveryError(f"{prefix}.category is too long.")
+
+    title = raw["title"]
+    if not isinstance(title, str) or not title.strip():
+        raise DeliveryError(f"{prefix}.title must be a non-empty string.")
+    if len(title) > MAX_FINDING_TITLE_LEN:
+        raise DeliveryError(f"{prefix}.title is too long.")
+
+    description = raw["description"]
+    if not isinstance(description, str) or not description.strip():
+        raise DeliveryError(
+            f"{prefix}.description must be a non-empty string."
+        )
+    if len(description) > MAX_FINDING_DESCRIPTION_LEN:
+        raise DeliveryError(f"{prefix}.description is too long.")
+
+    method = raw["method"]
+    if not isinstance(method, str) or not method.strip():
+        raise DeliveryError(f"{prefix}.method must be a non-empty string.")
+    if len(method) > MAX_FINDING_METHOD_LEN:
+        raise DeliveryError(f"{prefix}.method is too long.")
+
+    paths_raw = raw["paths"]
+    if not isinstance(paths_raw, list):
+        raise DeliveryError(f"{prefix}.paths must be a list.")
+    paths = [_validate_target_ref(p) for p in paths_raw]
+
+    excerpt = raw.get("excerpt")
+    if excerpt is not None:
+        if not isinstance(excerpt, str):
+            raise DeliveryError(f"{prefix}.excerpt must be a string.")
+        if len(excerpt) > MAX_FINDING_EXCERPT_LEN:
+            raise DeliveryError(f"{prefix}.excerpt is too long.")
+        excerpt = _redact(excerpt)
+
+    line_start = raw.get("line_start")
+    if line_start is not None:
+        if not isinstance(line_start, int) or isinstance(line_start, bool):
+            raise DeliveryError(f"{prefix}.line_start must be an integer.")
+        if line_start < 1:
+            raise DeliveryError(f"{prefix}.line_start must be >= 1.")
+
+    line_end = raw.get("line_end")
+    if line_end is not None:
+        if not isinstance(line_end, int) or isinstance(line_end, bool):
+            raise DeliveryError(f"{prefix}.line_end must be an integer.")
+        if line_start is not None and line_end < line_start:
+            raise DeliveryError(
+                f"{prefix}.line_end must be >= line_start."
+            )
+
+    collected_at = _coerce_collected_at(raw["collected_at"])
+
+    return {
+        "id": finding_id.strip(),
+        "category": category.strip(),
+        "title": _redact(title.strip()),
+        "description": _redact(description.strip()),
+        "method": method.strip(),
+        "paths": paths,
+        "excerpt": excerpt,
+        "line_start": line_start,
+        "line_end": line_end,
+        "collected_at": collected_at,
+    }
+
+
+def _validate_findings_payload(raw: object) -> list | None:
+    """Validate the optional ``findings`` payload.
+
+    Returns a list of validated findings, or ``None`` when findings
+    are absent (backward compatible with clients that do not send
+    findings). Rejects malformed schema versions, oversized payloads,
+    and unsafe finding content.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise DeliveryError("findings must be an object.")
+    schema_version = raw.get("schema_version")
+    if schema_version != FINDINGS_SCHEMA_VERSION:
+        raise DeliveryError(
+            f"unsupported findings schema_version {schema_version!r}; "
+            f"expected {FINDINGS_SCHEMA_VERSION!r}."
+        )
+    findings_raw = raw.get("findings")
+    if findings_raw is None:
+        return None
+    if not isinstance(findings_raw, list):
+        raise DeliveryError("findings must be a list.")
+    if len(findings_raw) > MAX_FINDINGS:
+        raise DeliveryError(
+            f"findings exceeds {MAX_FINDINGS} entries."
+        )
+    findings = [
+        _validate_finding(item, index)
+        for index, item in enumerate(findings_raw)
+    ]
+    serialized = json.dumps(findings, default=str)
+    if len(serialized.encode("utf-8")) > MAX_FINDINGS_PAYLOAD_BYTES:
+        raise DeliveryError("findings payload is too large.")
+    return findings
+
+
 def _validate_payload(payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise DeliveryError("Invalid execution report.")
@@ -125,6 +334,7 @@ def _validate_payload(payload: dict) -> dict:
     duration = payload.get("duration_s")
     if duration is not None and not isinstance(duration, (int, float)):
         raise DeliveryError("duration_s must be a number.")
+    findings = _validate_findings_payload(payload.get("findings"))
     return {
         "status": status,
         "idempotency_key": key.strip(),
@@ -136,6 +346,7 @@ def _validate_payload(payload: dict) -> dict:
         "changed_files": _coerce_files(payload.get("changed_files")),
         "started_at": payload.get("started_at"),
         "completed_at": payload.get("completed_at"),
+        "findings": findings,
     }
 
 
@@ -148,6 +359,7 @@ def _matches(row: ExecutionReport, fields: dict) -> bool:
         and (row.output_excerpt or None) == fields["output_excerpt"]
         and (row.failure_reason or None) == fields["failure_reason"]
         and list(row.changed_files or []) == fields["changed_files"]
+        and (row.findings or None) == fields["findings"]
     )
 
 
@@ -204,6 +416,7 @@ async def submit_report(
         output_excerpt=fields["output_excerpt"],
         failure_reason=fields["failure_reason"],
         idempotency_key=fields["idempotency_key"],
+        findings=fields["findings"],
     )
     db.add(row)
     try:
