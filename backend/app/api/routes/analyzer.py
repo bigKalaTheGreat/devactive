@@ -21,6 +21,7 @@ router = APIRouter(prefix="/analyzer", tags=["Analyzer"])
 logger = logging.getLogger(__name__)
 
 MAX_CODE_CHARS = 12000
+MAX_ANALYSIS_CHARS = 12000
 
 
 class AnalyzeRequest(BaseModel):
@@ -31,6 +32,20 @@ class AnalyzeRequest(BaseModel):
 
 class AnalyzeResponse(BaseModel):
     analysis_text: str
+    provider: str
+    model_name: str
+    latency_ms: int
+
+
+class AssistRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=MAX_CODE_CHARS + 1)
+    language: str = Field(min_length=1)
+    analysis_text: str = Field(min_length=1, max_length=MAX_ANALYSIS_CHARS + 1)
+    instruction: str = Field(min_length=1)
+
+
+class AssistResponse(BaseModel):
+    assistance_text: str
     provider: str
     model_name: str
     latency_ms: int
@@ -51,6 +66,30 @@ def build_analysis_prompt(code: str, language: str, instruction: str) -> str:
         "```\n"
         f"{code}\n"
         "```"
+    )
+
+
+def build_assist_prompt(code: str, language: str, analysis_text: str, instruction: str) -> str:
+    lang = language.strip() or "plaintext"
+    return (
+        "You are a code analysis assistant helping a user understand and "
+        "improve their code. Be concise and specific.\n"
+        "\n"
+        f"Original code ({lang}):\n"
+        "```\n"
+        f"{code}\n"
+        "```\n"
+        "\n"
+        "Previous analysis:\n"
+        f"{analysis_text}\n"
+        "\n"
+        "User request:\n"
+        f"{instruction}\n"
+        "\n"
+        "Provide a helpful response. If you suggest code changes, clearly mark "
+        "them as proposed corrections and explain what they do. Do not claim "
+        "that any changes have been applied to the user's project files, and "
+        "do not claim the correction has been tested or independently verified."
     )
 
 
@@ -132,6 +171,73 @@ async def analyze_code(
     # Submitted code and results are never persisted.
     return AnalyzeResponse(
         analysis_text=analysis_text.strip(),
+        provider=provider_name,
+        model_name=model_name,
+        latency_ms=max(0, latency_ms),
+    )
+
+
+@router.post("/assist", response_model=AssistResponse)
+async def assist_code(
+    payload: AssistRequest,
+    current_user: BaseUser = Depends(get_current_user),
+):
+    """Provide interactive assistance (correction, explanation, follow-up)
+    for a prior analyzer result.
+
+    Uses the configured AI provider directly — the chat orchestrator, RAG,
+    and tools are not involved. Neither the submitted code nor the result
+    is persisted.
+    """
+    _ = current_user
+
+    code = payload.code.strip()
+    language = payload.language.strip()
+    analysis_text = payload.analysis_text.strip()
+    instruction = payload.instruction.strip()
+
+    if not code:
+        raise HTTPException(status_code=422, detail="Code must not be empty.")
+    if not language:
+        raise HTTPException(status_code=422, detail="Language must not be empty.")
+    if not analysis_text:
+        raise HTTPException(status_code=422, detail="Analysis text must not be empty.")
+    if not instruction:
+        raise HTTPException(
+            status_code=422, detail="Instruction must not be empty."
+        )
+    if len(payload.code) > MAX_CODE_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Code exceeds the {MAX_CODE_CHARS} character limit.",
+        )
+
+    prompt = build_assist_prompt(code, language, analysis_text, instruction)
+
+    started = time.perf_counter()
+    try:
+        assistance_text = await ai_service.provider.generate(prompt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Analyzer assist provider call failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="Assistance failed: the configured AI provider returned an error.",
+        )
+    latency_ms = int((time.perf_counter() - started) * 1000)
+
+    if not isinstance(assistance_text, str) or not assistance_text.strip():
+        raise HTTPException(
+            status_code=502,
+            detail="Assistance failed: the configured AI provider returned an empty response.",
+        )
+
+    provider_name, model_name = _provider_identity()
+
+    # Submitted code and results are never persisted.
+    return AssistResponse(
+        assistance_text=assistance_text.strip(),
         provider=provider_name,
         model_name=model_name,
         latency_ms=max(0, latency_ms),

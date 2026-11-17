@@ -12,9 +12,11 @@ import assert from "node:assert/strict";
 import {
   ORIGIN_UNCONFIRMED,
   buildAnalysisPrompt,
+  buildAssistPrompt,
   classifyAnalyzerError,
   parseInferenceSource,
   runHybridAnalysis,
+  assistHybridAnalysis,
   type HybridModelDeps,
   type RawModelResponse,
 } from "./hybrid-analysis.ts";
@@ -226,5 +228,180 @@ describe("classifyAnalyzerError", () => {
       assert.notEqual(classified.code, "baseten");
       assert.notEqual(classified.code, "gemini");
     }
+  });
+});
+
+describe("buildAssistPrompt", () => {
+  const ASSIST_INPUT = {
+    code: "def add(a, b):\n    return a + b\n",
+    language: "python",
+    analysisText: "No bugs found.",
+    instruction: "Correct this finding.",
+  };
+
+  it("builds an assistance prompt containing code, language, analysis, and instruction", () => {
+    const prompt = buildAssistPrompt(ASSIST_INPUT);
+    assert.match(prompt, /python/);
+    assert.match(prompt, /Correct this finding\./);
+    assert.match(prompt, /def add/);
+    assert.match(prompt, /No bugs found\./);
+    assert.match(prompt, /Previous analysis/);
+    assert.match(prompt, /User request/);
+  });
+
+  it("instructs the model not to claim corrections were applied", () => {
+    const prompt = buildAssistPrompt(ASSIST_INPUT);
+    assert.match(prompt, /proposed correction/i);
+    assert.match(prompt, /project files/i);
+  });
+
+  it("falls back to safe defaults for blank fields", () => {
+    const prompt = buildAssistPrompt({
+      code: "x",
+      language: "   ",
+      analysisText: "  ",
+      instruction: "  ",
+    });
+    assert.match(prompt, /plaintext/);
+    assert.match(prompt, /Help me improve this code\./);
+  });
+});
+
+describe("assistHybridAnalysis", () => {
+  const ASSIST_INPUT = {
+    code: "def add(a, b):\n    return a + b\n",
+    language: "python",
+    analysisText: "No bugs found.",
+    instruction: "Correct this finding.",
+  };
+
+  function depsWith(
+    overrides: Partial<HybridModelDeps> & {
+      generate: HybridModelDeps["generate"];
+    },
+  ): HybridModelDeps & { calls: { ensure: number; generate: number } } {
+    const calls = { ensure: 0, generate: 0 };
+    return {
+      calls,
+      isSupported: () => true,
+      ensureModel: async () => {
+        calls.ensure += 1;
+      },
+      now: () => 0,
+      ...overrides,
+      generate: async (prompt: string) => {
+        calls.generate += 1;
+        return overrides.generate(prompt);
+      },
+    };
+  }
+
+  it("returns a successful assistance result with genuine origin", async () => {
+    const response: RawModelResponse = {
+      text: "Proposed fix: validate inputs before adding.",
+      inferenceSource: "on_device",
+      modelName: null,
+    };
+    const deps = depsWith({ generate: async () => response });
+    const result = await assistHybridAnalysis(deps, ASSIST_INPUT);
+
+    if (!result.ok) assert.fail("expected success");
+    assert.equal(result.assistanceText, "Proposed fix: validate inputs before adding.");
+    assert.equal(result.inferenceOrigin, "ON_DEVICE");
+    assert.equal(deps.calls.generate, 1);
+  });
+
+  it("passes genuine IN_CLOUD origin for assistance responses", async () => {
+    const deps = depsWith({
+      generate: async () => ({
+        text: "Alternative approach: use a library.",
+        inferenceSource: "in_cloud",
+        modelName: "gemini-3.5-flash-lite",
+      }),
+    });
+    const result = await assistHybridAnalysis(deps, ASSIST_INPUT);
+
+    if (!result.ok) assert.fail("expected success");
+    assert.equal(result.inferenceOrigin, "IN_CLOUD");
+    assert.equal(result.modelName, "gemini-3.5-flash-lite");
+  });
+
+  it("shows UNCONFIRMED when no genuine origin is present", async () => {
+    const deps = depsWith({
+      generate: async () => ({ text: "Fine.", inferenceSource: undefined }),
+    });
+    const result = await assistHybridAnalysis(deps, ASSIST_INPUT);
+
+    if (!result.ok) assert.fail("expected success");
+    assert.equal(result.inferenceOrigin, ORIGIN_UNCONFIRMED);
+  });
+
+  it("rejects empty code without calling the model", async () => {
+    const deps = depsWith({
+      generate: async () => ({ text: "x", inferenceSource: "on_device" }),
+    });
+    const result = await assistHybridAnalysis(deps, {
+      ...ASSIST_INPUT,
+      code: "   ",
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(deps.calls.generate, 0);
+  });
+
+  it("rejects empty analysis text without calling the model", async () => {
+    const deps = depsWith({
+      generate: async () => ({ text: "x", inferenceSource: "on_device" }),
+    });
+    const result = await assistHybridAnalysis(deps, {
+      ...ASSIST_INPUT,
+      analysisText: "   ",
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(deps.calls.generate, 0);
+  });
+
+  it("rejects empty instruction without calling the model", async () => {
+    const deps = depsWith({
+      generate: async () => ({ text: "x", inferenceSource: "on_device" }),
+    });
+    const result = await assistHybridAnalysis(deps, {
+      ...ASSIST_INPUT,
+      instruction: "   ",
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(deps.calls.generate, 0);
+  });
+
+  it("does not silently fall back: an assistance generation failure is terminal", async () => {
+    const deps = depsWith({
+      generate: async () => {
+        throw new Error("quota exceeded (429)");
+      },
+    });
+    const result = await assistHybridAnalysis(deps, ASSIST_INPUT);
+
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.code, "quota");
+    }
+  });
+
+  it("surfaces App Check failures explicitly during assistance", async () => {
+    const deps = depsWith({
+      ensureModel: async () => {
+        throw new Error("Firebase App Check token is invalid");
+      },
+      generate: async () => ({ text: "x", inferenceSource: "in_cloud" }),
+    });
+    const result = await assistHybridAnalysis(deps, ASSIST_INPUT);
+
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.code, "app-check");
+    }
+    assert.equal(deps.calls.generate, 0);
   });
 });

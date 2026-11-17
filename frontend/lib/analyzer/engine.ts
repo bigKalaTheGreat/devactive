@@ -70,6 +70,67 @@ export async function runEngineAnalysis(
   );
 }
 
+/** Input for interactive assistance (correction, explanation, follow-up). */
+export interface EngineAssistInput {
+  code: string;
+  language: string;
+  analysisText: string;
+  instruction: string;
+}
+
+/** Successful assistance result. */
+export interface EngineAssistSuccess {
+  ok: true;
+  assistanceText: string;
+  provider?: string | null;
+  modelName?: string | null;
+  latencyMs: number;
+  /** Genuine Firebase inference origin (Firebase results only). */
+  inferenceOrigin?: ReportedOrigin | null;
+}
+
+/** Failed assistance result. */
+export interface EngineAssistFailure {
+  ok: false;
+  code: string;
+  message: string;
+  latencyMs: number;
+}
+
+export type EngineAssistResult =
+  | EngineAssistSuccess
+  | EngineAssistFailure;
+
+/** Dependencies for engine assistance dispatch. */
+export interface EngineAssistDeps {
+  /** Invoked only when the backend engine is selected. */
+  backend: (input: EngineAssistInput) => Promise<EngineAssistResult>;
+  /** Invoked only when the Firebase engine is selected. */
+  firebase: (input: EngineAssistInput) => Promise<EngineAssistResult>;
+}
+
+/**
+ * Run one assistance request on exactly one engine, using the same engine
+ * that produced the original analysis. Strictly isolated — no fallback.
+ */
+export async function runEngineAssistance(
+  engine: AnalyzerEngine,
+  input: EngineAssistInput,
+  deps: EngineAssistDeps,
+): Promise<{ engine: AnalyzerEngine; result: EngineAssistResult }> {
+  if (engine === "backend") {
+    const result = await deps.backend(input);
+    return { engine: "backend", result };
+  }
+  if (engine === "firebase") {
+    const result = await deps.firebase(input);
+    return { engine: "firebase", result };
+  }
+  throw new Error(
+    `Unknown analyzer engine: ${String(engine)}. No assistance was run.`,
+  );
+}
+
 /**
  * Display label for a genuine Firebase inference origin.
  *

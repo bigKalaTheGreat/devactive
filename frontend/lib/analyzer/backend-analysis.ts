@@ -38,6 +38,43 @@ export type BackendAnalysisResult =
   | BackendAnalysisSuccess
   | BackendAnalysisFailure;
 
+/** Request for interactive assistance via the backend analyzer. */
+export interface BackendAssistInput {
+  code: string;
+  language: string;
+  analysisText: string;
+  instruction: string;
+}
+
+/** Response from the backend analyzer assistance endpoint. */
+export interface BackendAssistResponse {
+  assistance_text: string;
+  provider: string;
+  model_name: string;
+  latency_ms: number;
+}
+
+/** Successful assistance result from the backend. */
+export interface BackendAssistSuccess {
+  ok: true;
+  assistanceText: string;
+  provider: string;
+  modelName: string;
+  latencyMs: number;
+}
+
+/** Failed assistance result from the backend. */
+export interface BackendAssistFailure {
+  ok: false;
+  code: string;
+  message: string;
+  latencyMs: number;
+}
+
+export type BackendAssistResult =
+  | BackendAssistSuccess
+  | BackendAssistFailure;
+
 /** Minimal shape of the client used to reach the backend. */
 export type BackendClient = (
   endpoint: string,
@@ -138,6 +175,104 @@ export async function analyzeViaBackend(
   return {
     ok: true,
     analysisText: response.analysis_text,
+    provider: response.provider,
+    modelName: response.model_name,
+    latencyMs: response.latency_ms,
+  };
+}
+
+/**
+ * Run one interactive assistance request through the DevActive backend
+ * (POST /analyzer/assist). Throws nothing: all failures are returned
+ * as data so the UI can render them explicitly.
+ */
+export async function assistViaBackend(
+  token: string | null,
+  input: BackendAssistInput,
+  client: BackendClient,
+): Promise<BackendAssistResult> {
+  if (!token) {
+    return {
+      ok: false,
+      code: "unauthenticated",
+      message: "You are not signed in. Please log in and try again.",
+      latencyMs: 0,
+    };
+  }
+  if (!input.code.trim()) {
+    return {
+      ok: false,
+      code: "empty-code",
+      message: "Paste source code before requesting assistance.",
+      latencyMs: 0,
+    };
+  }
+  if (!input.language.trim()) {
+    return {
+      ok: false,
+      code: "empty-language",
+      message: "Select a language before requesting assistance.",
+      latencyMs: 0,
+    };
+  }
+  if (!input.analysisText.trim()) {
+    return {
+      ok: false,
+      code: "empty-analysis",
+      message: "An analysis is required before requesting assistance.",
+      latencyMs: 0,
+    };
+  }
+  if (!input.instruction.trim()) {
+    return {
+      ok: false,
+      code: "empty-instruction",
+      message: "Enter an instruction before requesting assistance.",
+      latencyMs: 0,
+    };
+  }
+
+  let response: BackendAssistResponse;
+  try {
+    response = (await client("/analyzer/assist", {
+      method: "POST",
+      token,
+      body: JSON.stringify(input),
+    })) as unknown as BackendAssistResponse;
+  } catch (error) {
+    const status = statusOf(error);
+    if (status === 401) {
+      return {
+        ok: false,
+        code: "unauthenticated",
+        message: "Your session has expired. Please log in and try again.",
+        latencyMs: 0,
+      };
+    }
+    if (status !== null) {
+      const detail = messageOf(error);
+      return {
+        ok: false,
+        code: `http-${status}`,
+        message:
+          detail.trim().length > 0
+            ? detail
+            : `Assistance failed with status ${status}.`,
+        latencyMs: 0,
+      };
+    }
+    return {
+      ok: false,
+      code: "network",
+      message:
+        "A network error prevented the assistance request. Check connectivity and try again.",
+      latencyMs: 0,
+    };
+  }
+
+  return {
+    ok: true,
+    assistanceText: response.assistance_text,
     provider: response.provider,
     modelName: response.model_name,
     latencyMs: response.latency_ms,

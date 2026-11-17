@@ -287,3 +287,157 @@ async def test_analyze_empty_output_is_safe(monkeypatch):
         assert resp.status_code == 502
     finally:
         await delete_test_user(user.id)
+
+
+async def post_assist(token: str | None, payload: dict):
+    transport = ASGITransport(app=app)
+    headers = auth_headers(token) if token else {}
+    async with AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        return await client.post(
+            "/analyzer/assist", json=payload, headers=headers
+        )
+
+
+def valid_assist_payload(**overrides) -> dict:
+    payload = {
+        "code": "def add(a, b):\n    return a + b\n",
+        "language": "python",
+        "analysis_text": "The function looks correct.",
+        "instruction": "Correct this finding.",
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_requires_authentication(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    resp = await post_assist(None, valid_assist_payload())
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_rejects_empty_code(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist(token, valid_assist_payload(code="   "))
+        assert resp.status_code == 422
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_rejects_empty_analysis(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist(
+            token, valid_assist_payload(analysis_text="   ")
+        )
+        assert resp.status_code == 422
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_rejects_empty_instruction(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist(
+            token, valid_assist_payload(instruction=" ")
+        )
+        assert resp.status_code == 422
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_success(monkeypatch):
+    provider = FakeSuccessProvider(
+        "Proposed fix: use `return a + b` with input validation."
+    )
+    install_provider(monkeypatch, provider)
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist(token, valid_assist_payload())
+    finally:
+        await delete_test_user(user.id)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["assistance_text"] == (
+        "Proposed fix: use `return a + b` with input validation."
+    )
+    assert isinstance(body["provider"], str) and body["provider"]
+    assert isinstance(body["model_name"], str) and body["model_name"]
+    assert isinstance(body["latency_ms"], int) and body["latency_ms"] >= 0
+
+    # Exactly one direct provider call carrying the submitted material.
+    assert provider.calls == 1
+    prompt = provider.prompts[0]
+    assert "def add" in prompt
+    assert "python" in prompt
+    assert "Correct this finding." in prompt
+    assert "Previous analysis" in prompt
+    # The assist prompt must mention that changes are proposed, not applied.
+    assert "proposed correction" in prompt.lower()
+    assert "project files" in prompt.lower()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_does_not_use_orchestrator(monkeypatch):
+    """Prove the assist endpoint does not route through generate_response."""
+    install_provider(monkeypatch, FakeSuccessProvider())
+
+    orchestrator_calls = 0
+
+    async def _must_not_run(*args, **kwargs):
+        nonlocal orchestrator_calls
+        orchestrator_calls += 1
+        raise AssertionError(
+            "ai_service.generate_response must not be used by /analyzer/assist"
+        )
+
+    monkeypatch.setattr(ai_service, "generate_response", _must_not_run)
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist(token, valid_assist_payload())
+    finally:
+        await delete_test_user(user.id)
+
+    assert resp.status_code == 200
+    assert orchestrator_calls == 0
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_provider_failure_is_safe(monkeypatch):
+    install_provider(monkeypatch, FakeFailingProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist(token, valid_assist_payload())
+        assert resp.status_code == 502
+        assert "failed" in resp.json()["detail"].lower()
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_empty_output_is_safe(monkeypatch):
+    install_provider(monkeypatch, FakeEmptyProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist(token, valid_assist_payload())
+        assert resp.status_code == 502
+    finally:
+        await delete_test_user(user.id)

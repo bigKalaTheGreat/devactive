@@ -364,3 +364,195 @@ export async function runHybridAnalysis(
     };
   }
 }
+
+/**
+ * Build the single-turn prompt sent to the hybrid model for an assistance
+ * request (correction, explanation, follow-up). The prompt preserves the
+ * original code and prior analysis as context so the response is grounded
+ * in the actual submission and findings.
+ */
+export function buildAssistPrompt(input: {
+  code: string;
+  language: string;
+  analysisText: string;
+  instruction: string;
+}): string {
+  const language = input.language.trim() || "plaintext";
+  const instruction = input.instruction.trim() || "Help me improve this code.";
+  const analysisText = input.analysisText.trim() || "No prior analysis available.";
+  const code =
+    input.code.length > MAX_CODE_CHARS
+      ? input.code.slice(0, MAX_CODE_CHARS) + "\n…[truncated]"
+      : input.code;
+
+  return [
+    "You are a code analysis assistant helping a user understand and " +
+      "improve their code. Be concise and specific.",
+    "",
+    `Original code (${language}):`,
+    "```",
+    code,
+    "```",
+    "",
+    "Previous analysis:",
+    analysisText,
+    "",
+    "User request:",
+    instruction,
+    "",
+    "Provide a helpful response. If you suggest code changes, clearly mark " +
+      "them as proposed corrections and explain what they do. Do not claim " +
+      "that any changes have been applied to the user's project files, and " +
+      "do not claim the correction has been tested or independently verified.",
+  ].join("\n");
+}
+
+/**
+ * Result of an interactive assistance request through the hybrid model.
+ */
+export interface HybridAssistSuccess {
+  ok: true;
+  assistanceText: string;
+  inferenceOrigin: ReportedOrigin;
+  modelName: string | null;
+  latencyMs: number;
+  onDevice: OnDeviceCapability;
+  deviceModelReady: boolean;
+}
+
+export interface HybridAssistFailure {
+  ok: false;
+  code: AnalyzerErrorCode;
+  message: string;
+  latencyMs: number;
+}
+
+export type HybridAssistResult =
+  | HybridAssistSuccess
+  | HybridAssistFailure;
+
+/**
+ * Run one assistance request through the injected hybrid model dependency.
+ * Preserves the original code and analysis as context, and reports the
+ * genuine inference origin. Throws nothing: all failures are returned
+ * as data so the UI can render them explicitly.
+ */
+export async function assistHybridAnalysis(
+  deps: HybridModelDeps,
+  input: {
+    code: string;
+    language: string;
+    analysisText: string;
+    instruction: string;
+  },
+  onProgress?: (fraction: number) => void,
+): Promise<HybridAssistResult> {
+  const started = deps.now();
+
+  if (!input.code.trim()) {
+    return {
+      ok: false,
+      code: "unknown",
+      message: "Paste source code before requesting assistance.",
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+  if (!input.analysisText.trim()) {
+    return {
+      ok: false,
+      code: "unknown",
+      message: "An analysis is required before requesting assistance.",
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+  if (!input.instruction.trim()) {
+    return {
+      ok: false,
+      code: "unknown",
+      message: "Enter an instruction before requesting assistance.",
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+
+  let supported = false;
+  try {
+    supported = await deps.isSupported();
+  } catch {
+    supported = false;
+  }
+  if (!supported) {
+    return {
+      ok: false,
+      code: "unsupported-browser",
+      message:
+        "This browser cannot run the Firebase AI Logic Web SDK, so the " +
+        "Firebase Hybrid engine is unavailable here. The DevActive Backend " +
+        "engine remains available and is never selected automatically.",
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+
+  let onDevice: OnDeviceCapability = "unknown";
+  if (deps.onDeviceCapability) {
+    try {
+      onDevice = await deps.onDeviceCapability();
+    } catch {
+      onDevice = "unknown";
+    }
+  }
+
+  let preparation: DeviceModelPreparation | void;
+  try {
+    preparation = await deps.ensureModel(onProgress);
+  } catch (error) {
+    const classified = classifyAnalyzerError(error);
+    return {
+      ok: false,
+      code:
+        classified.code === "unknown"
+          ? "model-unavailable"
+          : classified.code,
+      message: classified.message,
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+
+  const deviceModelReady = preparation?.deviceModelReady ?? false;
+  if (preparation?.onDevice) {
+    onDevice = preparation.onDevice;
+  }
+
+  try {
+    const response = await deps.generate(buildAssistPrompt(input));
+    const origin = parseInferenceSource(response.inferenceSource);
+    const assistanceText = response.text.trim();
+
+    if (!assistanceText) {
+      return {
+        ok: false,
+        code: "unknown",
+        message:
+          "The model returned an empty response. No other provider was used.",
+        latencyMs: Math.max(0, deps.now() - started),
+      };
+    }
+
+    return {
+      ok: true,
+      assistanceText,
+      inferenceOrigin: origin ?? ORIGIN_UNCONFIRMED,
+      modelName: response.modelName ?? null,
+      latencyMs: Math.max(0, deps.now() - started),
+      onDevice,
+      deviceModelReady,
+    };
+  } catch (error) {
+    const classified = classifyAnalyzerError(error);
+    return {
+      ok: false,
+      code: classified.code,
+      message: classified.message,
+      latencyMs: Math.max(0, deps.now() - started),
+    };
+  }
+}

@@ -16,9 +16,11 @@ import {
   ENGINE_LABELS,
   originBadgeText,
   runEngineAnalysis,
+  runEngineAssistance,
   type AnalyzerEngine,
   type EngineAnalyzeInput,
-  type EngineDeps,
+  type EngineAssistInput,
+  type EngineAssistResult,
   type EngineDispatchResult,
 } from "./engine.ts";
 import {
@@ -309,3 +311,142 @@ describe("unknown engine values", () => {
     assert.equal(counts.firebase, 0);
   });
 });
+
+describe("engine assistance dispatch", () => {
+  const ASSIST_INPUT: EngineAssistInput = {
+    code: "def add(a, b):\n    return a + b\n",
+    language: "python",
+    analysisText: "No bugs found.",
+    instruction: "Correct this finding.",
+  };
+
+  const ASSIST_RESULT: EngineAssistResult = {
+    ok: true,
+    assistanceText: "Proposed fix: validate inputs.",
+    provider: "baseten",
+    modelName: "meta-models/muse-spark-open-1026",
+    latencyMs: 567,
+  };
+
+  function countingAssistDeps(
+    overrides: Partial<EngineAssistDeps> = {},
+  ): {
+    deps: EngineAssistDeps;
+    counts: { backend: number; firebase: number };
+  } {
+    const counts = { backend: 0, firebase: 0 };
+    const deps: EngineAssistDeps = {
+      backend: async (input) => {
+        counts.backend += 1;
+        if (!overrides.backend) {
+          throw new Error("backend assistance dependency invoked unexpectedly");
+        }
+        return overrides.backend(input);
+      },
+      firebase: async (input) => {
+        counts.firebase += 1;
+        if (!overrides.firebase) {
+          throw new Error("firebase assistance dependency invoked unexpectedly");
+        }
+        return overrides.firebase(input);
+      },
+    };
+    return { deps, counts };
+  }
+
+  it("runs backend assistance without invoking the Firebase engine", async () => {
+    const { deps, counts } = countingAssistDeps({
+      backend: async () => ASSIST_RESULT,
+    });
+
+    const out = await runEngineAssistance("backend", ASSIST_INPUT, deps);
+
+    assert.equal(out.engine, "backend");
+    assert.equal(counts.backend, 1);
+    assert.equal(counts.firebase, 0);
+    assert.equal(out.result.ok, true);
+    if (out.result.ok) {
+      assert.equal(out.result.assistanceText, "Proposed fix: validate inputs.");
+      assert.equal(out.result.provider, "baseten");
+      assert.equal(out.result.latencyMs, 567);
+    }
+  });
+
+  it("runs Firebase assistance without invoking the backend engine", async () => {
+    const { deps, counts } = countingAssistDeps({
+      firebase: async () => ASSIST_RESULT,
+    });
+
+    const out = await runEngineAssistance("firebase", ASSIST_INPUT, deps);
+
+    assert.equal(out.engine, "firebase");
+    assert.equal(counts.firebase, 1);
+    assert.equal(counts.backend, 0);
+    assert.equal(out.result.ok, true);
+    if (out.result.ok) {
+      assert.equal(out.result.assistanceText, "Proposed fix: validate inputs.");
+    }
+  });
+
+  it("returns backend assistance failure untouched without invoking Firebase", async () => {
+    const failure: EngineAssistResult = {
+      ok: false,
+      code: "unauthenticated",
+      message: "Not signed in.",
+      latencyMs: 0,
+    };
+    const { deps, counts } = countingAssistDeps({
+      backend: async () => failure,
+    });
+
+    const out = await runEngineAssistance("backend", ASSIST_INPUT, deps);
+
+    assert.equal(out.engine, "backend");
+    assert.equal(counts.firebase, 0);
+    assert.equal(out.result.ok, false);
+    if (!out.result.ok) {
+      assert.equal(out.result.code, "unauthenticated");
+    }
+  });
+
+  it("returns Firebase assistance failure untouched without invoking backend", async () => {
+    const failure: EngineAssistResult = {
+      ok: false,
+      code: "quota",
+      message: "Quota exhausted.",
+      latencyMs: 0,
+    };
+    const { deps, counts } = countingAssistDeps({
+      firebase: async () => failure,
+    });
+
+    const out = await runEngineAssistance("firebase", ASSIST_INPUT, deps);
+
+    assert.equal(out.engine, "firebase");
+    assert.equal(counts.backend, 0);
+    assert.equal(out.result.ok, false);
+    if (!out.result.ok) {
+      assert.equal(out.result.code, "quota");
+    }
+  });
+
+  it("throws for unknown assistance engine without invoking either", async () => {
+    const { deps, counts } = countingAssistDeps();
+
+    await assert.rejects(
+      runEngineAssistance(
+        "gemini" as unknown as AnalyzerEngine,
+        ASSIST_INPUT,
+        deps,
+      ),
+      /Unknown analyzer engine/,
+    );
+    assert.equal(counts.backend, 0);
+    assert.equal(counts.firebase, 0);
+  });
+});
+
+interface EngineAssistDeps {
+  backend: (input: EngineAssistInput) => Promise<EngineAssistResult>;
+  firebase: (input: EngineAssistInput) => Promise<EngineAssistResult>;
+}

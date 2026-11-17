@@ -17,15 +17,21 @@
 import { useState } from "react";
 import { apiClient } from "@/lib/api/client";
 import { getToken } from "@/lib/auth/storage";
-import { analyzeViaBackend } from "@/lib/analyzer/backend-analysis";
-import { runHybridAnalysis } from "@/lib/analyzer/hybrid-analysis";
+import { analyzeViaBackend, assistViaBackend } from "@/lib/analyzer/backend-analysis";
+import {
+  runHybridAnalysis,
+  assistHybridAnalysis,
+} from "@/lib/analyzer/hybrid-analysis";
 import {
   DEFAULT_ENGINE,
   ENGINE_LABELS,
   originBadgeClass,
   originBadgeText,
   runEngineAnalysis,
+  runEngineAssistance,
   type AnalyzerEngine,
+  type EngineAssistInput,
+  type EngineAssistResult,
   type EngineDispatchResult,
 } from "@/lib/analyzer/engine";
 import {
@@ -55,6 +61,12 @@ export default function HybridAnalyzer() {
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [result, setResult] = useState<EngineDispatchResult | null>(null);
+  const [assistance, setAssistance] = useState<{
+    engine: AnalyzerEngine;
+    result: EngineAssistResult;
+  } | null>(null);
+  const [assistanceRunning, setAssistanceRunning] = useState(false);
+  const [assistanceInstruction, setAssistanceInstruction] = useState("");
 
   async function handleRun() {
     if (running) return;
@@ -100,6 +112,79 @@ export default function HybridAnalyzer() {
       );
     } finally {
       setRunning(false);
+      setProgress(null);
+    }
+  }
+
+  async function handleAssistance(action: string) {
+    if (assistanceRunning || !result) return;
+    const analysis = result.result;
+    if (analysis.ok === false) return;
+
+    const baseInstruction = result.engine === "firebase"
+      ? (analysis as { analysisText: string }).analysisText
+      : (analysis as { analysisText: string }).analysisText;
+
+    let instruction: string;
+    switch (action) {
+      case "correct-finding":
+        instruction =
+          "Correct this finding. Show the corrected code snippet and explain what was wrong and how the fix addresses it.";
+        break;
+      case "correct-function":
+        instruction =
+          "Show the complete corrected function based on the findings above. Include the full function code with the fix applied.";
+        break;
+      case "explain-why":
+        instruction =
+          "Explain why the proposed correction works. Describe the root cause of the issue and how the fix resolves it.";
+        break;
+      case "alternative":
+        instruction =
+          "Suggest alternative solutions to address the findings above. Show alternative code approaches and explain the trade-offs of each.";
+        break;
+      default:
+        instruction = assistanceInstruction.trim() || action;
+        break;
+    }
+
+    const assistInput: EngineAssistInput = {
+      code,
+      language,
+      analysisText: baseInstruction,
+      instruction,
+    };
+
+    setAssistanceRunning(true);
+    setAssistance(null);
+    try {
+      const outcome = await runEngineAssistance(result.engine, assistInput, {
+        backend: (inp) =>
+          assistViaBackend(getToken(), inp, (endpoint, options) =>
+            apiClient(endpoint, options),
+          ),
+        firebase: (inp) =>
+          assistHybridAnalysis(
+            {
+              isSupported: isHybridInferenceSupported,
+              ensureModel: ensureHybridModel,
+              generate: generateHybridAnalysis,
+              onDeviceCapability: getOnDeviceCapability,
+              now: () => Date.now(),
+            },
+            inp,
+            (fraction) => setProgress(fraction),
+          ),
+      });
+      setAssistance(outcome);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setAssistance({
+        engine: result.engine,
+        result: { ok: false, code: "unknown", message, latencyMs: 0 },
+      });
+    } finally {
+      setAssistanceRunning(false);
       setProgress(null);
     }
   }
@@ -305,6 +390,139 @@ export default function HybridAnalyzer() {
                 {ENGINE_LABELS[result.engine]} failed ({result.result.code}).
               </p>
               <p className="mt-1">{result.result.message}</p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {result && result.result.ok && (
+        <section className="flex flex-col gap-3 rounded-xl border border-gray-200 bg-white px-4 py-4">
+          <h2 className="text-sm font-semibold text-gray-900">
+            Request assistance
+          </h2>
+          <p className="text-xs text-gray-500">
+            Choose an action or ask a follow-up about the findings above.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => handleAssistance("correct-finding")}
+              disabled={assistanceRunning}
+              className="shrink-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-900 transition hover:bg-gray-50 disabled:opacity-40"
+            >
+              Correct this finding
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAssistance("correct-function")}
+              disabled={assistanceRunning}
+              className="shrink-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-900 transition hover:bg-gray-50 disabled:opacity-40"
+            >
+              Show corrected function
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAssistance("explain-why")}
+              disabled={assistanceRunning}
+              className="shrink-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-900 transition hover:bg-gray-50 disabled:opacity-40"
+            >
+              Explain why
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAssistance("alternative")}
+              disabled={assistanceRunning}
+              className="shrink-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-900 transition hover:bg-gray-50 disabled:opacity-40"
+            >
+              Suggest alternatives
+            </button>
+          </div>
+          <div className="flex flex-col gap-2">
+            <label className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-gray-900">
+                Or ask a follow-up question
+              </span>
+              <input
+                value={assistanceInstruction}
+                onChange={(event) =>
+                  setAssistanceInstruction(event.target.value)
+                }
+                placeholder="Ask about the findings or corrections…"
+                disabled={assistanceRunning}
+                className="rounded-xl border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900 outline-none focus:border-gray-500 focus:ring-2 focus:ring-gray-200 disabled:bg-gray-50"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => handleAssistance(assistanceInstruction)}
+              disabled={
+                assistanceRunning || !assistanceInstruction.trim()
+              }
+              className="shrink-0 self-start rounded-lg bg-black px-5 py-2.5 text-sm font-medium text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {assistanceRunning ? "Generating…" : "Ask"}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {assistance && (
+        <section className="flex flex-col gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-4">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span
+              className="rounded-full border border-blue-300 bg-blue-100 px-2.5 py-1 font-medium text-blue-900"
+            >
+              Proposed correction — {ENGINE_LABELS[assistance.engine]}
+            </span>
+            {assistance.engine === "backend" && assistance.result.ok && (
+              <>
+                <span className="text-blue-600">
+                  Provider: {assistance.result.provider}
+                </span>
+                {assistance.result.modelName && (
+                  <span className="text-blue-600">
+                    Model: {assistance.result.modelName}
+                  </span>
+                )}
+                <span className="text-blue-600">
+                  {(assistance.result.latencyMs / 1000).toFixed(1)}s
+                </span>
+              </>
+            )}
+            {assistance.engine === "firebase" && assistance.result.ok && (
+              <>
+                <span
+                  className={originBadgeClass(
+                    assistance.result.inferenceOrigin ?? "UNCONFIRMED",
+                  )}
+                >
+                  {originBadgeText(
+                    assistance.result.inferenceOrigin ?? "UNCONFIRMED",
+                  )}
+                </span>
+                {assistance.result.modelName && (
+                  <span className="text-blue-600">
+                    Model: {assistance.result.modelName}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+          <p className="text-xs text-blue-700">
+            This is a proposed correction generated by the AI model. It has
+            not been applied to your project files, tested, or independently
+            verified. Review it before using.
+          </p>
+          {assistance.result.ok ? (
+            <p className="whitespace-pre-wrap text-sm text-gray-900">
+              {assistance.result.assistanceText}
+            </p>
+          ) : (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+              <p className="font-medium">
+                Assistance failed ({assistance.result.code}).
+              </p>
+              <p className="mt-1">{assistance.result.message}</p>
             </div>
           )}
         </section>
