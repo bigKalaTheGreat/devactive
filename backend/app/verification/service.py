@@ -35,6 +35,7 @@ from app.verification.policy import (
     VERIFICATION_POLICY_VERSION,
     validate_requirement_class,
 )
+from app.verification.evaluation import _validate_snapshot_shape
 from app.verification.runner import VALID_STATUSES as VALID_RESULT_STATUSES
 
 
@@ -337,6 +338,121 @@ class VerificationService:
         db.add(result)
         await db.flush()
         return result
+
+    async def create_run_with_snapshot(
+        self,
+        db: AsyncSession,
+        *,
+        task: VerificationTask,
+        project_root: str,
+        criteria: list[AcceptanceCriterion],
+        checks: list[VerificationCheck],
+    ) -> VerificationRun:
+        """Create a verification run and immutable snapshot without
+        auto-evaluating checks.
+
+        Used by the device-local verification flow: the CLI collects
+        read-only evidence from the actual project and submits check
+        results separately, then triggers evaluation. The backend never
+        inspects the local filesystem for device-mode runs.
+        """
+        run = await self.create_run(
+            db, task=task, project_root=project_root
+        )
+        await self.save_snapshot(
+            db, run=run, criteria=criteria, checks=checks
+        )
+        await db.commit()
+        await db.refresh(run)
+        return run
+
+    async def save_validated_results(
+        self,
+        db: AsyncSession,
+        *,
+        run: VerificationRun,
+        task: VerificationTask,
+        snapshot: dict[str, Any],
+        results: list[dict[str, Any]],
+    ) -> list[CheckResult]:
+        """Validate and persist CLI-submitted check results.
+
+        Fail closed: every submitted result must match an existing
+        snapshot check (check_id, criterion_id, method), statuses must
+        be valid, duplicates are rejected, and evidence associations
+        (run_id, task_id, criterion_id, check_id, method) must agree
+        with the immutable snapshot. Any violation raises
+        ValueError and nothing is committed.
+        """
+        criteria, checks = _validate_snapshot_shape(snapshot)
+
+        check_index: dict[int, dict[str, Any]] = {}
+        for check in checks:
+            if check["id"] in check_index:
+                raise EvidenceIntegrityError(
+                    f"Duplicate snapshot check id {check['id']!r}."
+                )
+            check_index[check["id"]] = check
+
+        seen_check_ids: set[int] = set()
+        saved: list[CheckResult] = []
+
+        for result_data in results:
+            if not isinstance(result_data, dict):
+                raise ValueError("Each result must be a JSON object.")
+            check_id = result_data.get("check_id")
+            if check_id not in check_index:
+                raise ValueError(
+                    f"Check {check_id!r} is not in the run snapshot."
+                )
+            if check_id in seen_check_ids:
+                raise ValueError(
+                    f"Duplicate result for check {check_id!r}."
+                )
+            seen_check_ids.add(check_id)
+
+            check = check_index[check_id]
+            status = result_data.get("status")
+            if status not in VALID_RESULT_STATUSES:
+                raise ValueError(
+                    f"Invalid check result status '{status}'. "
+                    f"Valid: {sorted(VALID_RESULT_STATUSES)}"
+                )
+
+            evidence = result_data.get("evidence") or {}
+            if not isinstance(evidence, dict):
+                raise ValueError(
+                    f"Evidence for check {check_id!r} must be an object."
+                )
+            expected = {
+                "run_id": run.id,
+                "task_id": task.id,
+                "criterion_id": check["criterion_id"],
+                "check_id": check_id,
+                "method": check["method"],
+            }
+            for key, want in expected.items():
+                if key in evidence and evidence[key] != want:
+                    raise ValueError(
+                        f"Evidence {key} {evidence[key]!r} disagrees "
+                        f"with snapshot value {want!r} for check "
+                        f"{check_id!r}."
+                    )
+
+            result = await self.save_result(
+                db,
+                run_id=run.id,
+                task_id=task.id,
+                criterion_id=check["criterion_id"],
+                check_id=check_id,
+                status=status,
+                message=result_data.get("message"),
+                evidence=evidence,
+            )
+            saved.append(result)
+
+        await db.commit()
+        return saved
 
     async def list_runs(
         self, db: AsyncSession, task_id: int

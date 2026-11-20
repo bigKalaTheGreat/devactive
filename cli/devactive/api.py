@@ -242,6 +242,123 @@ def request_proposal(
     return body
 
 
+def request_repair_proposal(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    delivery_id: int,
+    plan: dict,
+    investigation_findings: list[dict] | None = None,
+    evidence_items: list[dict] | None = None,
+) -> dict:
+    """Request a supervised repair proposal from a validated plan.
+
+    Sends a serialized ``EngineeringPlan`` (plus investigation findings
+    and evidence items) to the backend, which converts it via
+    ``repair_plan_to_proposal`` into a CLI-compatible supervised
+    proposal. No files are written — only proposal generation.
+    """
+    body = _request(
+        "POST",
+        api_url.rstrip("/")
+        + f"/devices/me/deliveries/{delivery_id}/repair-proposal",
+        body={
+            "plan": plan,
+            "investigation_findings": investigation_findings or [],
+            "evidence_items": evidence_items or [],
+        },
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body
+
+
+def request_verification_run(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    delivery_id: int,
+) -> dict:
+    """Create a verification run and immutable snapshot for a delivery.
+
+    Device-authenticated. Returns the run id plus approved criteria and
+    checks for the CLI to evaluate locally. No local filesystem access
+    happens on the backend.
+    """
+    body = _request(
+        "POST",
+        api_url.rstrip("/")
+        + f"/devices/me/deliveries/{delivery_id}/verify",
+        body={},
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body
+
+
+def submit_check_results(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    delivery_id: int,
+    run_id: int,
+    results: list[dict],
+) -> dict:
+    """Submit CLI-collected check results for a verification run.
+
+    Device-authenticated. Results are validated against the run's
+    immutable snapshot before persistence.
+    """
+    body = _request(
+        "POST",
+        api_url.rstrip("/")
+        + f"/devices/me/deliveries/{delivery_id}/verify/results",
+        body={"run_id": run_id, "results": results},
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body
+
+
+def evaluate_verification_run(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    delivery_id: int,
+    run_id: int,
+) -> dict:
+    """Trigger the existing evaluation engine for a delivery's run.
+
+    Device-authenticated. Evaluates the run against its immutable
+    snapshot using the versioned eval-1 policy.
+    """
+    body = _request(
+        "POST",
+        api_url.rstrip("/")
+        + f"/devices/me/deliveries/{delivery_id}/verify/evaluate",
+        body={"run_id": run_id},
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body
+
+
 def submit_execution(
     api_url: str,
     device_uuid: str,
@@ -308,3 +425,38 @@ def revoke_self(api_url: str, device_uuid: str, secret: str) -> None:
             "X-Device-Secret": secret,
         },
     )
+
+
+def investigate_reason(
+    api_url: str,
+    device_uuid: str,
+    secret: str,
+    managed_project_id: int,
+    objective: str,
+    evidence: list[dict],
+    iteration: int,
+) -> dict:
+    """Send bounded local evidence to the backend for AI reasoning.
+
+    Returns the backend response: either additional inspection requests
+    or terminal findings. Never sends file contents beyond bounded,
+    redacted excerpts.
+    """
+    url = api_url.rstrip("/") + "/devices/me/investigate"
+    body = _request(
+        "POST",
+        url,
+        body={
+            "managed_project_id": managed_project_id,
+            "objective": objective,
+            "evidence": evidence,
+            "iteration": iteration,
+        },
+        headers={
+            "X-Device-UUID": device_uuid,
+            "X-Device-Secret": secret,
+        },
+    )
+    if not isinstance(body, dict):
+        raise ApiError("server returned an invalid response.")
+    return body

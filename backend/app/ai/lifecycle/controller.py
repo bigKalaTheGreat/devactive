@@ -263,6 +263,25 @@ class LifecycleController:
                 approver_username=owner_username,
                 basis="Approved by task owner at submission.",
             )
+
+        if execution_mode == "device":
+            # Re-fetch criteria to capture their final (approved) status.
+            approved_criteria = await verification_service.get_criteria(
+                db, verification_task.id
+            )
+            experience.investigation = {
+                "requirements": [
+                    {
+                        "description": c.description,
+                        "status": c.status,
+                        "authority": c.authority,
+                        "source_type": c.source_type,
+                    }
+                    for c in approved_criteria
+                    if c.authority == "authoritative"
+                ],
+            }
+
         experience.verification_task_id = verification_task.id
         experience.status = "attempted"
         await db.commit()
@@ -322,6 +341,7 @@ class LifecycleController:
         from app.ai.investigation.engine import InvestigationEngine
 
         if _device_mode(experience):
+            investigation = experience.investigation or {}
             bundle = {
                 "project_root": experience.project_root,
                 "entries": [],
@@ -329,6 +349,7 @@ class LifecycleController:
                 "engine_results": [],
                 "engine_error": None,
                 "device_local": True,
+                "requirements": investigation.get("requirements") or [],
             }
             experience.investigation_summary = (
                 f"Local project {experience.project_root}: directory "
@@ -502,7 +523,15 @@ class LifecycleController:
         investigation = experience.investigation or {}
         reqs = investigation.get("requirements") or []
         if isinstance(reqs, list):
-            return [str(r)[:500] for r in reqs if r]
+            out: list[str] = []
+            for r in reqs:
+                if isinstance(r, dict):
+                    desc = r.get("description", "")
+                    if desc:
+                        out.append(str(desc)[:500])
+                elif r:
+                    out.append(str(r)[:500])
+            return out
         return []
 
     # ----------------------------------------------------------

@@ -88,6 +88,9 @@ _REPORT_DEFAULTS = {
     "steps": [],
     "proposal": None,
     "apply": None,
+    "verification_run_id": None,
+    "evaluation_id": None,
+    "verification_decision": None,
 }
 
 
@@ -108,6 +111,9 @@ def _blank_record(delivery_id: int, project_id: int) -> dict:
         "steps": [],
         "proposal": None,
         "apply": None,
+        "verification_run_id": None,
+        "evaluation_id": None,
+        "verification_decision": None,
     }
 
 
@@ -738,6 +744,222 @@ def run_bundle(*, root: str, bundle: dict, record: dict) -> dict:
 
 
 # =========================================================
+# Standalone investigation (Stage 1)
+# =========================================================
+
+INVESTIGATION_MAX_ITERATIONS = 10
+INVESTIGATION_MAX_PROVIDER_CALLS = 10
+
+
+def collect_initial_evidence(root: str) -> list[dict]:
+    """Collect generic, read-only initial evidence from the project root.
+
+    Runs ``review_structure`` at ``.`` and ``inspect_dependency`` at ``.``.
+    Returns evidence dicts with relative paths, bounded excerpts, and
+    provenance. Never modifies the filesystem.
+    """
+    evidence: list[dict] = []
+    evidence_id = 1
+
+    steps = [
+        {
+            "id": "step-1",
+            "kind": "review_structure",
+            "path": ".",
+            "depends_on": [],
+        },
+        {
+            "id": "step-2",
+            "kind": "inspect_dependency",
+            "path": ".",
+            "depends_on": ["step-1"],
+        },
+    ]
+
+    for step in steps:
+        try:
+            detail = _STEP_RUNNERS[step["kind"]](root, step)
+        except ExecutionError as exc:
+            evidence.append(
+                {
+                    "id": str(evidence_id),
+                    "action": step["kind"],
+                    "path": step.get("path") or ".",
+                    "method": f"{step['kind']}_inspection",
+                    "excerpt": "",
+                    "collected_at": __import__("datetime").datetime.now(
+                        __import__("datetime").timezone.utc
+                    ).isoformat(),
+                    "truncated": False,
+                    "redacted": False,
+                    "status": "failed",
+                    "failure_reason": str(exc),
+                }
+            )
+            evidence_id += 1
+            continue
+
+        body = detail.get("summary", "")
+        if detail.get("preview"):
+            body = body + "\n" + detail["preview"]
+        redacted_body = redact_secrets(body)
+        truncated = bool(detail.get("truncated"))
+
+        evidence.append(
+            {
+                "id": str(evidence_id),
+                "action": step["kind"],
+                "path": step.get("path") or ".",
+                "method": f"{step['kind']}_inspection",
+                "excerpt": redacted_body[:STEP_OUTPUT_LIMIT],
+                "collected_at": __import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc
+                ).isoformat(),
+                "truncated": truncated,
+                "redacted": "***" in redacted_body,
+                "status": "success",
+            }
+        )
+        evidence_id += 1
+
+    return evidence
+
+
+def _is_safe_relative_path(raw: object) -> bool:
+    """Return True if ``raw`` is a safe relative path (no traversal)."""
+    if raw is None:
+        return True
+    text = str(raw).strip()
+    if not text:
+        return True
+    if len(text) > MAX_STEP_PATH_LEN:
+        return False
+    if "\x00" in text:
+        return False
+    if re.match(r"^[A-Za-z]:", text):
+        return False
+    normalized = text.replace("\\", "/")
+    if normalized.startswith("/"):
+        return False
+    if any(part == ".." for part in normalized.split("/")):
+        return False
+    return True
+
+
+def validate_inspection_request(
+    request: dict,
+    collected_ids: set[str],
+    root: str,
+    scan_roots: list[str],
+    remaining_budget: float,
+) -> tuple[bool, str | None]:
+    """Validate a backend-requested inspection before local execution.
+
+    Returns ``(permitted, reason)``. When ``permitted`` is False,
+    ``reason`` explains why.
+    """
+    kind = request.get("kind")
+    if kind not in INSTRUCTION_KINDS:
+        return False, f"unsupported inspection kind: {kind!r}"
+
+    path = request.get("path")
+    if not _is_safe_relative_path(path):
+        return False, f"unsafe inspection path: {path!r}"
+
+    # Confinement: resolve inside root
+    if path is not None:
+        try:
+            resolved = os.path.realpath(os.path.join(root, str(path)))
+        except OSError:
+            return False, f"cannot resolve inspection path: {path!r}"
+        if resolved != root and not resolved.startswith(root + os.sep):
+            return False, f"inspection path escapes project root: {path!r}"
+
+    # Dependencies must reference collected evidence
+    depends_on = request.get("depends_on", [])
+    if not isinstance(depends_on, list):
+        return False, "depends_on must be a list"
+    for dep in depends_on:
+        if not isinstance(dep, str) or dep not in collected_ids:
+            return False, f"unsatisfied or unknown dependency: {dep!r}"
+
+    # Budget
+    cost = request.get("cost", {})
+    if not isinstance(cost, dict):
+        return False, "cost must be an object"
+    time_s = cost.get("time_s", 0)
+    max_bytes = cost.get("max_bytes", MAX_FILE_READ_BYTES)
+    if not isinstance(time_s, (int, float)) or time_s <= 0:
+        return False, "cost.time_s must be positive"
+    if time_s > remaining_budget:
+        return False, "insufficient time budget remaining"
+    if not isinstance(max_bytes, (int, float)) or max_bytes <= 0:
+        return False, "cost.max_bytes must be positive"
+    if max_bytes > MAX_FILE_READ_BYTES:
+        return False, f"max_bytes exceeds {MAX_FILE_READ_BYTES}"
+
+    # Scan-root confinement (root already validated, but double-check)
+    try:
+        resolve_project_root(
+            registered_local_path=root, scan_roots=scan_roots
+        )
+    except ExecutionError:
+        return False, "project root is not within configured scan roots"
+
+    return True, None
+
+
+def execute_inspection_request(
+    request: dict, root: str
+) -> tuple[dict | None, str | None]:
+    """Execute one validated inspection request locally.
+
+    Returns ``(evidence_dict, None)`` on success, or
+    ``(None, error_reason)`` on failure. Failed inspections are
+    never converted into successful observations.
+    """
+    kind = request.get("kind")
+    path = request.get("path")
+    evidence_id = request.get("evidence_id", "0")
+
+    try:
+        step = {
+            "id": str(evidence_id),
+            "kind": kind,
+            "path": path,
+            "depends_on": request.get("depends_on", []),
+        }
+        detail = _STEP_RUNNERS[kind](root, step)
+    except ExecutionError as exc:
+        return None, str(exc)
+    except KeyError:
+        return None, f"no runner for inspection kind: {kind!r}"
+    except OSError as exc:
+        return None, f"filesystem error: {exc}"
+
+    body = detail.get("summary", "")
+    if detail.get("preview"):
+        body = body + "\n" + detail["preview"]
+    redacted_body = redact_secrets(body)
+    truncated = bool(detail.get("truncated"))
+
+    evidence = {
+        "id": str(evidence_id),
+        "action": kind,
+        "path": path or ".",
+        "method": f"{kind}_inspection",
+        "excerpt": redacted_body[:STEP_OUTPUT_LIMIT],
+        "collected_at": __import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ).isoformat(),
+        "truncated": truncated,
+        "redacted": "***" in redacted_body,
+        "status": "success",
+    }
+    return evidence, None
+
+
+# =========================================================
 # Confined source application (Stage 3.6H)
 # =========================================================
 
@@ -1098,3 +1320,68 @@ def write_file_confined(target: str, data: bytes, mode: int) -> None:
     finally:
         os.close(fd)
     os.chmod(target, mode)
+
+
+# -------------------------------------------------------------------
+# Repair proposal journal storage (Stage 7C.3)
+# -------------------------------------------------------------------
+
+
+def store_repair_proposal(
+    delivery_id: int,
+    project_id: int,
+    proposal: dict,
+) -> dict:
+    """Store a backend-generated repair proposal in the journal as accepted.
+
+    The proposal must already be validated (via
+    ``repair_plan_to_proposal``). This function wraps it in the journal
+    record with ``accepted=True`` so that ``cmd_tasks_apply`` can
+    process it through the existing supervised apply flow — including
+    preflight, source-hash checks, backup, rollback, and post-write
+    validation.
+
+    No files are written here. Approval is recorded in the journal; the
+    actual apply happens separately via ``devactive tasks apply``.
+
+    Args:
+        delivery_id: The delivery this proposal belongs to.
+        project_id: The managed project ID.
+        proposal: A proposal dict from ``repair_plan_to_proposal``
+            (``summary`` + ``files`` keys).
+
+    Returns:
+        The updated journal record.
+    """
+    record = load_record(delivery_id) or _blank_record(delivery_id, project_id)
+    record["proposal"] = {
+        "summary": proposal.get("summary", ""),
+        "files": proposal.get("files", []),
+        "accepted": True,
+    }
+    save_record(record)
+    return record
+
+
+def store_verification_result(
+    delivery_id: int,
+    project_id: int,
+    run_id: int,
+    evaluation_id: int | None,
+    decision: str | None,
+) -> dict:
+    """Persist verification run and evaluation ids on the journal record.
+
+    Links a completed verification run to the delivery's journal
+    record without touching the proposal or apply state. Existing
+    records keep their current fields; only the verification fields
+    are added or updated.
+    """
+    record = load_record(delivery_id) or _blank_record(delivery_id, project_id)
+    record["verification_run_id"] = int(run_id)
+    record["evaluation_id"] = (
+        int(evaluation_id) if evaluation_id is not None else None
+    )
+    record["verification_decision"] = decision
+    save_record(record)
+    return record

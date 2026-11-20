@@ -53,7 +53,16 @@ def make_experience(**over):
         "id": 42,
         "title": "Fix login",
         "plan": plan,
-        "investigation": {"requirements": ["Login must succeed."]},
+        "investigation": {
+            "requirements": [
+                {
+                    "description": "Login must succeed.",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                }
+            ]
+        },
     }
     base.update(over)
     return SimpleNamespace(**base)
@@ -125,7 +134,16 @@ def test_oversized_and_malformed_rejected():
     assert instruction_envelope(exp)["status"] == "unavailable"
 
     exp = make_experience()
-    exp.investigation = {"requirements": ["x" * 501]}
+    exp.investigation = {
+        "requirements": [
+            {
+                "description": "x" * 501,
+                "status": "approved",
+                "authority": "authoritative",
+                "source_type": "user_requirement",
+            }
+        ]
+    }
     assert instruction_envelope(exp)["status"] == "unavailable"
 
     exp = make_experience()
@@ -193,3 +211,313 @@ def test_delivery_shape_carries_instructions():
     legacy = _shape(delivery, {"title": "t", "description": "d"})
     assert legacy["instructions"] is None
     assert legacy["title"] == "t"
+
+
+# -------------------------------------------------------------------
+# Initial inspection bundle (device mode, no remediation plan yet)
+# -------------------------------------------------------------------
+
+
+def make_device_experience(**over):
+    """Device-mode experience without a plan but with approved requirements."""
+    base = {
+        "id": 99,
+        "title": "Fix the login bug",
+        "plan": None,
+        "investigation": {
+            "requirements": [
+                {
+                    "description": "entry point exists",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+                {
+                    "description": "api_key=SECRET must be redacted",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+            ]
+        },
+        "evidence": {"execution_mode": "device"},
+    }
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def test_device_mode_initial_inspection_bundle_is_ready():
+    env = instruction_envelope(make_device_experience())
+    assert env["status"] == "ready", env.get("reason")
+    bundle = env["bundle"]
+    assert bundle["schema_version"] == "1"
+    assert bundle["experience_id"] == 99
+    assert bundle["objective"] == "Fix the login bug"
+    assert bundle["requirements"] == [
+        "entry point exists",
+        "api_key=*** must be redacted",
+    ]
+
+
+def test_device_initial_bundle_has_valid_supported_steps():
+    env = instruction_envelope(make_device_experience())
+    assert env["status"] == "ready"
+    steps = env["bundle"]["steps"]
+    assert len(steps) == 2
+    assert [s["id"] for s in steps] == ["step-1", "step-2"]
+    assert [s["order"] for s in steps] == [1, 2]
+    assert steps[0]["kind"] == "review_structure"
+    assert steps[0]["path"] == "."
+    assert steps[0]["depends_on"] == []
+    assert steps[1]["kind"] == "inspect_dependency"
+    assert steps[1]["path"] == "."
+    assert steps[1]["depends_on"] == ["step-1"]
+    assert all(s["expected_outcome"] for s in steps)
+    assert all(s["detail"] for s in steps)
+
+
+def test_device_initial_bundle_works_when_plan_is_none():
+    exp = make_device_experience(plan=None)
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"] is not None
+
+
+def test_device_initial_bundle_renders_stored_requirements():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "approved requirement",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+                {
+                    "description": "another approved requirement",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == [
+        "approved requirement",
+        "another approved requirement",
+    ]
+
+
+def test_cloud_task_without_plan_still_unavailable():
+    exp = SimpleNamespace(
+        id=7,
+        title="Cloud task",
+        plan=None,
+        investigation=None,
+        evidence={"execution_mode": "backend"},
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "unavailable"
+    assert env["bundle"] is None
+    assert "No task plan is linked to this task." in env["reason"]
+
+
+def test_device_initial_bundle_redacts_secrets_in_objective():
+    exp = make_device_experience(title="Fix api_key=LEAKED bug")
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert "LEAKED" not in env["bundle"]["objective"]
+    assert "***" in env["bundle"]["objective"]
+
+
+def test_device_initial_bundle_empty_requirements_still_ready():
+    exp = make_device_experience(investigation={"requirements": []})
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == []
+    assert len(env["bundle"]["steps"]) == 2
+
+
+def test_device_initial_bundle_excludes_unapproved_authoritative():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "awaiting owner approval",
+                    "status": "proposed",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                }
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == []
+
+
+def test_device_initial_bundle_includes_approved_authoritative():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "entry point exists",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                }
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == ["entry point exists"]
+
+
+def test_device_initial_bundle_excludes_proposed():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "proposed criterion",
+                    "status": "proposed",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                }
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == []
+
+
+def test_device_initial_bundle_excludes_superseded():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "superseded criterion",
+                    "status": "superseded",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                }
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == []
+
+
+def test_device_initial_bundle_excludes_rejected():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "rejected criterion",
+                    "status": "rejected",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                }
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == []
+
+
+def test_device_initial_bundle_mixed_statuses_only_approved():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "approved one",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+                {
+                    "description": "proposed one",
+                    "status": "proposed",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+                {
+                    "description": "superseded one",
+                    "status": "superseded",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == ["approved one"]
+
+
+def test_device_initial_bundle_excludes_legacy_string_entries():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                "legacy string requirement",
+                "another legacy string",
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == []
+
+
+def test_device_initial_bundle_excludes_missing_status_metadata():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                {
+                    "description": "no status field",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                }
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == []
+
+
+def test_device_initial_bundle_excludes_non_dict_entries():
+    exp = make_device_experience(
+        investigation={
+            "requirements": [
+                42,
+                None,
+                "bare string",
+                {
+                    "description": "approved dict entry",
+                    "status": "approved",
+                    "authority": "authoritative",
+                    "source_type": "user_requirement",
+                },
+            ]
+        }
+    )
+    env = instruction_envelope(exp)
+    assert env["status"] == "ready"
+    assert env["bundle"]["requirements"] == ["approved dict entry"]
+
+
+def test_render_bundle_device_mode_no_plan_returns_ready():
+    from app.devices.instructions import render_bundle
+
+    exp = make_device_experience()
+    bundle = render_bundle(exp)
+    assert bundle.schema_version == "1"
+    assert len(bundle.steps) == 2
+    assert bundle.steps[0].kind == "review_structure"
+    assert bundle.steps[1].kind == "inspect_dependency"

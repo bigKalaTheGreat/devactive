@@ -16,6 +16,8 @@ boundary (no approve/supersede/policy symbols may be referenced).
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -142,6 +144,60 @@ class CorrectionController:
             unresolved, evaluation
         )
         await db.flush()
+
+        # Reject duplicate repairs: if the same correction targets (or
+        # fingerprints) were already attempted for this experience, fail
+        # closed rather than re-executing an identical repair.
+        if await self._is_duplicate_repair(
+            db, experience.id, record.id, record.correction_plan
+        ):
+            return await self._finish(
+                db,
+                record,
+                "duplicate_repair",
+                "This repair plan was already attempted and did not "
+                "resolve the issue. Repeating identical repairs is not "
+                "permitted.",
+            )
+
+        # Require fresh, explicit human approval bound to the exact
+        # correction plan. Any plan change invalidates prior approval.
+        plan_fingerprint = self._compute_plan_fingerprint(
+            record.correction_plan
+        )
+        record.correction_plan = {
+            **record.correction_plan,
+            "plan_fingerprint": plan_fingerprint,
+        }
+        await db.flush()
+
+        if not await self._has_valid_approval(
+            db, experience.id, owner_id, plan_fingerprint
+        ):
+            # Auto-request a review so a reviewer can approve it. This is
+            # not automatic execution: the review must still be decided
+            # by a reviewer who differs from the requester.
+            from app.ai.lifecycle.reviews import review_service
+
+            await review_service.request_review(
+                db,
+                experience=experience,
+                requester_id=owner_id,
+                evaluation_id=evaluation.id,
+                comment=(
+                    "Correction approval required for plan fingerprint "
+                    f"{plan_fingerprint[:12]}."
+                ),
+                evidence_refs={"plan_fingerprint": plan_fingerprint},
+            )
+            return await self._finish(
+                db,
+                record,
+                "approval_required",
+                "Correction requires explicit human approval bound to "
+                "this plan before execution.",
+            )
+
         try:
             correction_attempt = (
                 await lifecycle_controller.execute_attempt(
@@ -161,6 +217,17 @@ class CorrectionController:
                 f"Correction execution failed: {exc}",
             )
         record.correction_attempt_id = correction_attempt.id
+        # Record attempted fingerprints for future duplicate detection.
+        # Fingerprints are only available when the repair pipeline
+        # supplies them; criterion-target matching covers the common case.
+        if correction_attempt.details:
+            fps = correction_attempt.details.get("attempted_fingerprints", [])
+            if isinstance(fps, list) and fps:
+                plan = record.correction_plan or {}
+                existing = set(plan.get("attempted_fingerprints", []))
+                plan["attempted_fingerprints"] = list(existing | set(fps))
+                record.correction_plan = plan
+                await db.flush()
         await lifecycle_controller.generate_memo(
             db,
             experience=experience,
@@ -243,6 +310,121 @@ class CorrectionController:
             .order_by(CriterionEvaluation.id.asc())
         )
         return list(result.scalars().all())
+
+    async def _is_duplicate_repair(
+        self,
+        db: AsyncSession,
+        experience_id: int,
+        current_run_id: int,
+        correction_plan: dict,
+    ) -> bool:
+        """Return True if this repair plan was already attempted.
+
+        A plan is a duplicate when it targets the same criteria with the
+        same outcomes, or when it shares step fingerprints with a
+        previous attempt. The current run is excluded so a plan is never
+        compared against itself. Fail closed: any database error
+        propagates.
+        """
+        result = await db.execute(
+            select(CorrectionRun).where(
+                CorrectionRun.experience_id == experience_id,
+                CorrectionRun.id != current_run_id,
+                CorrectionRun.correction_plan.is_not(None),
+                CorrectionRun.correction_attempt_id.is_not(None),
+            )
+        )
+        previous = result.scalars().all()
+
+        current_key = self._plan_target_key(correction_plan)
+        current_fps = set(correction_plan.get("attempted_fingerprints", []))
+
+        for run in previous:
+            prev_plan = run.correction_plan or {}
+            if not isinstance(prev_plan, dict):
+                continue
+            prev_key = self._plan_target_key(prev_plan)
+            if current_key and current_key == prev_key:
+                return True
+            prev_fps = set(prev_plan.get("attempted_fingerprints", []))
+            if current_fps and current_fps & prev_fps:
+                return True
+
+        return False
+
+    @staticmethod
+    def _plan_target_key(correction_plan: dict) -> str:
+        """Build a stable key from correction plan targets for duplicate
+        detection.
+
+        The key is based on criterion IDs, outcomes, and mandatory
+        flags — the values that define what a correction is trying to
+        fix. Two plans targeting the same criteria are duplicates.
+        """
+        targets = correction_plan.get("targets") or []
+        if not targets:
+            return ""
+        parts = []
+        for t in targets:
+            parts.append(
+                f"{t.get('criterion_id')}:{t.get('outcome')}:{t.get('mandatory')}"
+            )
+        return "|".join(sorted(parts))
+
+    @staticmethod
+    def _compute_plan_fingerprint(correction_plan: dict) -> str:
+        """Deterministic SHA-256 fingerprint of a correction plan.
+
+        Any change to targets, outcomes, mandatory flags, or strategy
+        changes the fingerprint, invalidating any prior approval.
+        Target order is normalized so equivalent plans match.
+        """
+        plan = dict(correction_plan)
+        targets = plan.get("targets") or []
+        normalized_targets = sorted(
+            targets,
+            key=lambda t: json.dumps(t, sort_keys=True, separators=(",", ":")),
+        )
+        plan["targets"] = normalized_targets
+        canonical = json.dumps(
+            plan, sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    async def _has_valid_approval(
+        self,
+        db: AsyncSession,
+        experience_id: int,
+        requester_id: int,
+        plan_fingerprint: str,
+    ) -> bool:
+        """Return True if an approved HumanReview binds this plan
+        fingerprint.
+
+        The approving reviewer must differ from the requester (enforced
+        by decide_review and re-checked here for defense in depth).
+        Only status == "approved" and decision == "approved" count.
+        Stale, mismatched, revoked, or unauthorized approvals never
+        satisfy this check.
+        """
+        from app.database.models import HumanReview
+
+        result = await db.execute(
+            select(HumanReview).where(
+                HumanReview.experience_id == experience_id,
+                HumanReview.status == "approved",
+                HumanReview.decision == "approved",
+            )
+        )
+        for review in result.scalars().all():
+            if review.reviewer_user_id == requester_id:
+                continue
+            refs = review.evidence_refs or {}
+            if not isinstance(refs, dict):
+                continue
+            if refs.get("plan_fingerprint") == plan_fingerprint:
+                return True
+        return False
 
     @staticmethod
     def _build_plan(unresolved, evaluation) -> dict[str, Any]:

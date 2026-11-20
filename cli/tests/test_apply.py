@@ -313,3 +313,201 @@ def test_report_pending_keeps_result(proj, monkeypatch, capsys):
     assert submitted == []
     assert journal()["apply"]["state"] == "applied"
     assert journal()["reported"] is False
+
+
+# -------------------------------------------------------------------
+# Repair proposal compatibility tests (Stage 7C.3)
+# -------------------------------------------------------------------
+
+
+def _rp_entry_for_replace(local, rel, original_text, proposed_text,
+                          plan_id="plan-abc", step_order=1,
+                          step_fingerprint="fp-abc",
+                          evidence_ids=None, root_cause="Root cause.",
+                          modification_type="replace"):
+    """Build a CLI proposal entry in the repair_plan_to_proposal format."""
+    target = local / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(original_text)
+    os.chmod(target, 0o640)
+    return {
+        "path": rel,
+        "op": modification_type,
+        "create": False,
+        "original_sha256": sha(original_text),
+        "proposed_sha256": sha(proposed_text),
+        "original_content": original_text,
+        "proposed_content": proposed_text,
+        # Integrity binding from repair_plan_to_proposal
+        "plan_id": plan_id,
+        "step_fingerprint": step_fingerprint,
+        "step_order": step_order,
+        "evidence": evidence_ids or ["ev-1"],
+        "root_cause": root_cause,
+        "modification_type": modification_type,
+    }
+
+
+def _rp_entry_for_create(local, rel, proposed_text,
+                         plan_id="plan-abc", step_order=1,
+                         step_fingerprint="fp-abc",
+                         evidence_ids=None, root_cause="Root cause."):
+    """Build a CLI proposal entry for a new file (create op)."""
+    target = local / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return {
+        "path": rel,
+        "op": "create",
+        "create": True,
+        "original_sha256": sha(""),
+        "proposed_sha256": sha(proposed_text),
+        "original_content": "",
+        "proposed_content": proposed_text,
+        "plan_id": plan_id,
+        "step_fingerprint": step_fingerprint,
+        "step_order": step_order,
+        "evidence": evidence_ids or ["ev-1"],
+        "root_cause": root_cause,
+        "modification_type": "write",
+    }
+
+
+def test_repair_proposal_successful_apply(proj, monkeypatch, capsys):
+    """A repair-plan proposal is applied via the existing supervised
+    apply flow."""
+    submitted = []
+    drive(monkeypatch, proj, submitted)
+    e = _rp_entry_for_replace(proj, "src/app.py", "orig-app\n", "new-app\n")
+    seed_record([e], accepted=True)
+    digest = exec_mod.proposal_digest(
+        journal()["proposal"]["files"]
+    )
+    responses = iter([
+        f"APPLY 5 {digest}",      # main confirmation
+        "REPLACE 5 src/app.py",   # operation-specific confirmation
+    ])
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": next(responses),
+    )
+    assert cli_module.main(["tasks", "apply", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "applied 1 file(s)" in out
+    assert (proj / "src" / "app.py").read_text() == "new-app\n"
+    data = journal()
+    assert data["apply"]["state"] == "applied"
+    assert submitted and submitted[0]["status"] == "completed"
+
+
+def test_repair_proposal_unapproved_rejected(proj, monkeypatch, capsys):
+    """A proposal that is not accepted is refused."""
+    submitted = []
+    drive(monkeypatch, proj, submitted)
+    e = _rp_entry_for_replace(proj, "src/app.py", "orig-app\n", "new-app\n")
+    seed_record([e], accepted=False)
+    assert cli_module.main(["tasks", "apply", "5"]) == 1
+    assert "no accepted proposal" in capsys.readouterr().err
+    assert submitted == []
+    assert (proj / "src" / "app.py").read_text() == "orig-app.py\n"
+
+
+def test_repair_proposal_altered_content_rejected(proj, monkeypatch, capsys):
+    """Proposal content altered after creation is rejected."""
+    submitted = []
+    drive(monkeypatch, proj, submitted)
+    e = _rp_entry_for_replace(proj, "src/app.py", "orig-app\n", "new-app\n")
+    # Tamper with proposed content (hash no longer matches)
+    e["proposed_content"] = "tampered\n"
+    seed_record([e], accepted=True)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": (_ for _ in ()).throw(
+            AssertionError("must not prompt")),
+    )
+    assert cli_module.main(["tasks", "apply", "5"]) == 1
+    assert "stored proposed content does not match its hash" in \
+        capsys.readouterr().err
+    assert submitted == []
+    assert (proj / "src" / "app.py").read_text() == "orig-app.py\n"
+
+
+def test_repair_proposal_stale_source_rejected(proj, monkeypatch, capsys):
+    """A source file changed after the proposal is rejected."""
+    submitted = []
+    drive(monkeypatch, proj, submitted)
+    e = _rp_entry_for_replace(proj, "src/app.py", "orig-app\n", "new-app\n")
+    # Tamper with the file on disk after proposal
+    (proj / "src" / "app.py").write_text("stale-app\n")
+    seed_record([e], accepted=True)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": (_ for _ in ()).throw(
+            AssertionError("must not prompt")),
+    )
+    assert cli_module.main(["tasks", "apply", "5"]) == 1
+    assert "changed since the proposal" in capsys.readouterr().err
+    assert submitted == []
+    assert (proj / "src" / "app.py").read_text() == "stale-app\n"
+
+
+def test_repair_proposal_new_file_collision_rejected(
+    proj, monkeypatch, capsys
+):
+    """A create proposal for an existing file is rejected."""
+    submitted = []
+    drive(monkeypatch, proj, submitted)
+    # File already exists
+    (proj / "src").mkdir(parents=True, exist_ok=True)
+    (proj / "src" / "new.py").write_text("existing\n")
+    e = _rp_entry_for_create(proj, "src/new.py", "new-content\n")
+    seed_record([e], accepted=True)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": (_ for _ in ()).throw(
+            AssertionError("must not prompt")),
+    )
+    assert cli_module.main(["tasks", "apply", "5"]) == 1
+    assert "already exists" in capsys.readouterr().err
+    assert submitted == []
+    assert (proj / "src" / "new.py").read_text() == "existing\n"
+
+
+def test_repair_proposal_integrity_fields_preserved(
+    proj, monkeypatch, capsys
+):
+    """Proposal entries from repair_plan_to_proposal carry all
+    integrity binding fields through the apply flow."""
+    submitted = []
+    drive(monkeypatch, proj, submitted)
+    e = _rp_entry_for_replace(
+        proj, "src/app.py", "orig-app\n", "new-app\n",
+        plan_id="plan-42",
+        step_fingerprint="fp-42",
+        step_order=3,
+        evidence_ids=["ev-a", "ev-b"],
+        root_cause="Off-by-one error.",
+        modification_type="replace",
+    )
+    seed_record([e], accepted=True)
+    digest = exec_mod.proposal_digest(
+        journal()["proposal"]["files"]
+    )
+    responses = iter([
+        f"APPLY 5 {digest}",      # main confirmation
+        "REPLACE 5 src/app.py",   # operation-specific confirmation
+    ])
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": next(responses),
+    )
+    assert cli_module.main(["tasks", "apply", "5"]) == 0
+    # Integrity fields are preserved in the journal record
+    data = journal()
+    assert data["apply"]["state"] == "applied"
+    stored = data["proposal"]["files"][0]
+    assert stored["plan_id"] == "plan-42"
+    assert stored["step_fingerprint"] == "fp-42"
+    assert stored["step_order"] == 3
+    assert stored["evidence"] == ["ev-a", "ev-b"]
+    assert stored["root_cause"] == "Off-by-one error."
+    assert stored["modification_type"] == "replace"

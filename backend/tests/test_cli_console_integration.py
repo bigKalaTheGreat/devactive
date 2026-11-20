@@ -354,6 +354,83 @@ async def test_local_task_delivery_and_claim():
         await delete_test_user(user.id)
 
 
+@pytest.mark.asyncio
+async def test_device_delivery_has_initial_instruction_bundle():
+    await engine.dispose()
+    user = await create_test_user()
+    token = await get_auth_token(user.email)
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            reg, project = await setup_device_and_project(client, token)
+            headers = device_headers(
+                reg["device_uuid"], reg["device_secret"]
+            )
+            payload = {
+                "title": "Inspect the local project",
+                "description": "Inspect structure and dependencies.",
+                "project_root": project["local_path"],
+                "requirements": [
+                    {
+                        "description": "entry point exists",
+                        "source_type": "user_requirement",
+                        "authority": "authoritative",
+                        "requirement_class": "existence",
+                    },
+                    {
+                        "description": "agent suggestion must not ship",
+                        "source_type": "agent_suggestion",
+                        "authority": "agent_proposed",
+                    },
+                ],
+                "managed_project_id": project["id"],
+            }
+            created = await client.post(
+                "/agent-tasks",
+                json=payload,
+                headers=auth_headers(token),
+            )
+            assert created.status_code == 201, created.text
+            task_id = created.json()["id"]
+
+            investigated = await client.post(
+                f"/agent-tasks/{task_id}/investigate",
+                headers=auth_headers(token),
+            )
+            assert investigated.status_code == 200, investigated.text
+            reqs = investigated.json()["requirements"]
+            assert len(reqs) == 1
+            assert reqs[0]["description"] == "entry point exists"
+            assert reqs[0]["status"] == "approved"
+            assert reqs[0]["authority"] == "authoritative"
+
+            delivery = await client.post(
+                f"/projects/{project['id']}/deliveries",
+                json={"experience_id": task_id},
+                headers=auth_headers(token),
+            )
+            assert delivery.status_code == 201, delivery.text
+            delivery_id = delivery.json()["id"]
+            claimed = await client.get(
+                f"/devices/me/deliveries/{delivery_id}", headers=headers
+            )
+            assert claimed.status_code == 200, claimed.text
+            instructions = claimed.json()["instructions"]
+            assert instructions["status"] == "ready"
+            assert instructions["bundle"]["requirements"] == [
+                "entry point exists"
+            ]
+            assert [
+                step["kind"]
+                for step in instructions["bundle"]["steps"]
+            ] == ["review_structure", "inspect_dependency"]
+    finally:
+        settings.verification_project_roots = "/home/gamp/calculator"
+        await delete_test_user(user.id)
+
+
 # -------------------------------------------------------------------
 # Device revocation blocks subsequent execution/reporting
 # -------------------------------------------------------------------

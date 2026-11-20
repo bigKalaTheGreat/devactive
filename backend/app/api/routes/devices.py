@@ -188,3 +188,39 @@ async def rotate_device(
     body = _shape(device)
     body["device_secret"] = raw_secret
     return body
+
+
+class InvestigateReasonRequest(BaseModel):
+    managed_project_id: int = Field(gt=0)
+    objective: str = Field(min_length=1, max_length=2000)
+    evidence: list[dict] = Field(default_factory=list, max_length=100)
+    iteration: int = Field(default=0, ge=0)
+
+
+@router.post("/me/investigate", response_model=dict)
+async def device_investigate_reason(
+    payload: InvestigateReasonRequest,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    """Reason over bounded local evidence for a standalone investigation.
+
+    Device-authenticated. Binds the request to the authenticated device
+    and the specified managed project. Verifies the device is active and
+    the project is authorized. Never accesses the CLI machine's
+    filesystem; reasons only over the evidence submitted by the CLI.
+    """
+    try:
+        result = await device_service.investigate_reason(
+            db,
+            device=device,
+            managed_project_id=payload.managed_project_id,
+            objective=payload.objective,
+            evidence=payload.evidence,
+            iteration=payload.iteration,
+        )
+    except device_service.DeviceForbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except device_service.InvestigationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return result

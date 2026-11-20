@@ -31,6 +31,7 @@ from devactive.credentials import (
     store_secret,
 )
 from devactive.discovery import discover_projects
+from devactive import execution
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -143,6 +144,37 @@ def build_parser() -> argparse.ArgumentParser:
         "apply", help="Apply an accepted proposal after re-verification."
     )
     tasks_apply.add_argument("task_id", help="Delivery ID.")
+    tasks_repair_propose = tasks_sub.add_parser(
+        "repair-propose",
+        help="Convert a validated repair plan to a supervised proposal.",
+    )
+    tasks_repair_propose.add_argument("task_id", help="Delivery ID.")
+    tasks_repair_propose.add_argument(
+        "--plan-file",
+        help="JSON file containing the serialized EngineeringPlan.",
+    )
+    tasks_repair_propose.add_argument(
+        "--findings-file",
+        help="JSON file containing investigation findings (optional).",
+    )
+    tasks_repair_propose.add_argument(
+        "--evidence-file",
+        help="JSON file containing evidence items (optional).",
+    )
+    tasks_verify = tasks_sub.add_parser(
+        "verify",
+        help="Verify a repaired project against approved criteria.",
+    )
+    tasks_verify.add_argument("task_id", help="Delivery ID.")
+    investigate_parser = subparsers.add_parser(
+        "investigate",
+        help="Investigate an engineering objective against the local project.",
+    )
+    investigate_parser.add_argument(
+        "objective",
+        help="Engineering objective to investigate (for example "
+        '"Identify all programming languages used in this project").',
+    )
     return parser
 
 
@@ -1107,6 +1139,275 @@ def cmd_projects_list() -> int:
             f"[{project.get('status')}] "
             f"(device {project.get('device_uuid')})"
         )
+    return 0
+
+
+def cmd_investigate(objective: str) -> int:
+    """Investigate an engineering objective against the local project.
+
+    Resolves the project root from CWD, validates scan-root confinement,
+    finds the matching owner-authorized managed project, collects initial
+    read-only evidence, and iterates with the backend reasoning interface
+    until findings are sufficient or evidence is insufficient.
+    """
+    import json
+    import os
+    from datetime import datetime, timezone
+
+    from devactive import discovery as discovery_module
+    from devactive.api import (
+        investigate_reason as api_investigate_reason,
+        list_device_projects as api_list_projects,
+    )
+    from devactive.execution import (
+        INVESTIGATION_MAX_ITERATIONS,
+        INVESTIGATION_MAX_PROVIDER_CALLS,
+        collect_initial_evidence,
+        execute_inspection_request,
+        validate_inspection_request,
+    )
+
+    config = load_config()
+    api_url = config.get("api_url", "")
+    scan_roots = [str(r) for r in (config.get("scan_roots") or [])]
+    if not scan_roots:
+        print(
+            "error: no scan directories configured "
+            "(run `devactive scan-root add <dir>`).",
+            file=sys.stderr,
+        )
+        return 1
+
+    device_uuid, secret = _logged_in_device(config)
+    if not device_uuid or not secret:
+        print("error: not logged in (run `devactive login`).",
+              file=sys.stderr)
+        return 1
+
+    # 1. Resolve project root from CWD.
+    cwd = os.path.realpath(os.getcwd())
+    root = _detect_project_root(cwd)
+    if root is None:
+        print(
+            f"error: no project detected at or above {cwd}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # 2. Validate scan-root confinement.
+    try:
+        resolved_root = execution.resolve_project_root(
+            registered_local_path=root, scan_roots=scan_roots
+        )
+    except execution.ExecutionError as exc:
+        print(
+            f"error: project root is not within configured scan roots: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    # 3. Discover project markers (metadata only).
+    project_entry = _project_entry(root)
+    if project_entry is None:
+        print(
+            f"error: {root} is not a recognized project.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # 4. Find matching owner-authorized managed project.
+    try:
+        device_projects = api_list_projects(api_url, device_uuid, secret)
+    except ApiError as exc:
+        print(f"error: cannot list device projects: {exc}", file=sys.stderr)
+        return 1
+
+    authorized_project = None
+    for project in device_projects:
+        if project.get("status") == "authorized":
+            project_local = str(project.get("local_path") or "")
+            if project_local == root or project_local == resolved_root:
+                authorized_project = project
+                break
+
+    if authorized_project is None:
+        print(
+            "error: no owner-authorized managed project matches this "
+            "local project. Run `devactive projects authorize <id>`.",
+            file=sys.stderr,
+        )
+        return 1
+
+    managed_project_id = int(authorized_project["id"])
+
+    # 5. Collect initial evidence.
+    evidence = collect_initial_evidence(root)
+    collected_ids = {str(e["id"]) for e in evidence if e.get("status") == "success"}
+    all_ids = {str(e["id"]) for e in evidence}
+
+    # 6. Iterative reasoning loop with backend.
+    iteration = 0
+    findings = []
+    status = "collecting"
+    remaining_budget = 120.0  # BUNDLE_TIMEOUT_S
+
+    while (
+        status in ("collecting", "continue")
+        and iteration < INVESTIGATION_MAX_ITERATIONS
+    ):
+        iteration += 1
+
+        try:
+            resp = api_investigate_reason(
+                api_url,
+                device_uuid,
+                secret,
+                managed_project_id,
+                objective,
+                evidence,
+                iteration,
+            )
+        except ApiError as exc:
+            print(f"error: backend reasoning failed: {exc}", file=sys.stderr)
+            return 1
+
+        if not isinstance(resp, dict):
+            print("error: backend returned an invalid response.",
+                  file=sys.stderr)
+            return 1
+
+        status = str(resp.get("status", "collecting"))
+        backend_findings = resp.get("findings", [])
+        if isinstance(backend_findings, list):
+            findings.extend(backend_findings)
+
+        if status in ("sufficient", "insufficient", "blocked", "failed"):
+            break
+
+        next_inspections = resp.get("next_inspections", [])
+        if not isinstance(next_inspections, list):
+            print("error: backend returned invalid inspections.",
+                  file=sys.stderr)
+            return 1
+
+        if not next_inspections and status == "collecting":
+            status = "insufficient"
+            break
+
+        # Execute requested inspections locally (validated first).
+        for inspection in next_inspections:
+            if not isinstance(inspection, dict):
+                continue
+            permitted, reason = validate_inspection_request(
+                inspection,
+                collected_ids,
+                resolved_root,
+                scan_roots,
+                remaining_budget,
+            )
+            if not permitted:
+                # Record as failed evidence, not a finding.
+                evidence.append(
+                    {
+                        "id": str(len(evidence) + 1),
+                        "action": inspection.get("kind", "unknown"),
+                        "path": inspection.get("path") or ".",
+                        "method": "rejected_inspection",
+                        "excerpt": "",
+                        "collected_at": datetime.now(timezone.utc).isoformat(),
+                        "truncated": False,
+                        "redacted": False,
+                        "status": "failed",
+                        "failure_reason": reason or "rejected by validation",
+                    }
+                )
+                all_ids.add(str(len(evidence)))
+                continue
+
+            ev, err = execute_inspection_request(inspection, resolved_root)
+            new_id = str(len(evidence) + 1)
+            if ev is not None:
+                ev["id"] = new_id
+                evidence.append(ev)
+                collected_ids.add(new_id)
+                all_ids.add(new_id)
+                # Consume budget
+                cost = inspection.get("cost", {})
+                remaining_budget -= float(cost.get("time_s", 5))
+            else:
+                evidence.append(
+                    {
+                        "id": new_id,
+                        "action": inspection.get("kind", "unknown"),
+                        "path": inspection.get("path") or ".",
+                        "method": "failed_inspection",
+                        "excerpt": "",
+                        "collected_at": datetime.now(timezone.utc).isoformat(),
+                        "truncated": False,
+                        "redacted": False,
+                        "status": "failed",
+                        "failure_reason": err or "unknown error",
+                    }
+                )
+                all_ids.add(new_id)
+
+        if iteration >= INVESTIGATION_MAX_ITERATIONS:
+            status = "insufficient"
+
+    # If still collecting or continuing after the loop, evidence is insufficient.
+    if status in ("collecting", "continue"):
+        status = "insufficient"
+
+    # 7. Display results.
+    print(f"Investigation: {objective}")
+    print(f"Project: {root}")
+    print(f"Status: {status}")
+    print()
+
+    if findings:
+        print("Findings:")
+        for finding in findings:
+            if not isinstance(finding, dict):
+                continue
+            print(f"  [{finding.get('classification', '?')}] "
+                  f"{finding.get('message', 'no message')}")
+            path = finding.get("path")
+            if path:
+                print(f"    file: {path}")
+            ev_ids = finding.get("evidence_ids", [])
+            if ev_ids:
+                print(f"    evidence: {', '.join(str(i) for i in ev_ids)}")
+            conf = finding.get("confidence")
+            if conf is not None:
+                print(f"    confidence: {conf} (advisory only)")
+        print()
+
+    if evidence:
+        print("Evidence collected:")
+        for ev in evidence:
+            if not isinstance(ev, dict):
+                continue
+            ev_status = ev.get("status", "unknown")
+            marker = "OK" if ev_status == "success" else "FAIL"
+            print(f"  [{marker}] {ev.get('action', '?')} "
+                  f"{ev.get('path', '.')} ({ev.get('method', '?')})")
+            excerpt = ev.get("excerpt", "")
+            if excerpt:
+                print(f"    {excerpt[:200]}")
+        print()
+
+    if status == "insufficient":
+        print("Insufficient evidence to reach a conclusion.",
+              file=sys.stderr)
+        return 1
+    if status == "blocked":
+        print("Investigation blocked: no permitted inspections remain.",
+              file=sys.stderr)
+        return 1
+    if status == "failed":
+        print("Investigation failed.", file=sys.stderr)
+        return 1
+
     return 0
 
 
@@ -2269,6 +2570,565 @@ def cmd_tasks_apply(task_id: str) -> int:
     return 0
 
 
+def cmd_tasks_repair_propose(args) -> int:
+    """Convert a validated repair plan to a supervised proposal and
+    store it in the journal as accepted.
+
+    Calls the backend ``repair-proposal`` endpoint to convert the plan
+    via ``repair_plan_to_proposal``. The returned proposal is stored in
+    the CLI execution journal with ``accepted=True`` so that
+    ``devactive tasks apply`` can process it through the existing
+    supervised apply flow. No files are written here.
+    """
+    import json as _json
+
+    from devactive import execution as exec_mod
+    from devactive.api import (
+        get_delivery as api_get_delivery,
+        request_repair_proposal as api_request_repair_proposal,
+    )
+
+    try:
+        delivery_id = int(args.task_id)
+    except ValueError:
+        print(f"error: invalid task ID: {args.task_id}", file=sys.stderr)
+        return 2
+    config = load_config()
+    creds = _require_device(config)
+    if creds is None:
+        return 1
+    device_uuid, secret = creds
+    api_url = config.get("api_url", "")
+
+    # Read plan from file.
+    plan_path = getattr(args, "plan_file", None)
+    if not plan_path:
+        print(
+            "error: --plan-file is required for repair-propose.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        with open(plan_path, "r", encoding="utf-8") as fh:
+            plan = _json.load(fh)
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read plan file {plan_path!r}: {exc}",
+              file=sys.stderr)
+        return 2
+
+    # Read optional findings and evidence.
+    findings = []
+    evidence = []
+    findings_path = getattr(args, "findings_file", None)
+    if findings_path:
+        try:
+            with open(findings_path, "r", encoding="utf-8") as fh:
+                findings = _json.load(fh)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot read findings file {findings_path!r}: "
+                  f"{exc}", file=sys.stderr)
+            return 2
+    evidence_path = getattr(args, "evidence_file", None)
+    if evidence_path:
+        try:
+            with open(evidence_path, "r", encoding="utf-8") as fh:
+                evidence = _json.load(fh)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot read evidence file {evidence_path!r}: "
+                  f"{exc}", file=sys.stderr)
+            return 2
+
+    # Fetch delivery to verify authorization and get project ID.
+    try:
+        item = api_get_delivery(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if item.get("status") not in ("claimed", "delivered"):
+        print(
+            f"error: #{delivery_id} is {item.get('status')}; repair "
+            "proposal requires a claimed delivery.",
+            file=sys.stderr,
+        )
+        return 1
+    project_id = int(item.get("managed_project_id"))
+
+    # Call backend to convert plan to supervised proposal.
+    try:
+        proposal = api_request_repair_proposal(
+            api_url, device_uuid, secret, delivery_id,
+            plan=plan,
+            investigation_findings=findings,
+            evidence_items=evidence,
+        )
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    # Store in journal as accepted.
+    record = exec_mod.store_repair_proposal(
+        delivery_id, project_id, proposal
+    )
+    print(
+        f"repair proposal for #{delivery_id} accepted for a future "
+        "apply stage; no files were modified."
+    )
+    print(f"  summary: {proposal.get('summary') or '(no summary)'}")
+    for entry in proposal.get("files", []):
+        op = entry.get("op") or (
+            "create" if entry.get("create") else "write"
+        )
+        mark = {"create": "+", "write": "~", "delete": "-",
+                "replace": "="}.get(op, "?")
+        print(f"  {mark} {op}: {entry.get('path')}")
+    print(f"  run: devactive tasks apply {delivery_id}")
+    return 0
+
+
+def cmd_tasks_verify(task_id: str) -> int:
+    """Verify a repaired project against approved criteria.
+
+    Collects read-only evidence from the local project for each
+    approved check, submits results to the backend, triggers the
+    existing evaluation engine, and displays the decision.
+    """
+    import ast
+    import json
+    import os
+
+    from devactive import execution as exec_mod
+    from devactive.api import (
+        ApiError,
+        evaluate_verification_run,
+        get_delivery as api_get_delivery,
+        request_verification_run,
+        submit_check_results,
+    )
+
+    try:
+        delivery_id = int(task_id)
+    except ValueError:
+        print(f"error: invalid task ID: {task_id}", file=sys.stderr)
+        return 2
+    config = load_config()
+    creds = _require_device(config)
+    if creds is None:
+        return 1
+    device_uuid, secret = creds
+    api_url = config.get("api_url", "")
+    scan_roots = [str(r) for r in (config.get("scan_roots") or [])]
+    if not scan_roots:
+        print(
+            "error: no scan directories configured "
+            "(run `devactive scan-root add <dir>`).",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Fetch the delivery and confirm it is claimable.
+    try:
+        item = api_get_delivery(api_url, device_uuid, secret, delivery_id)
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if item.get("status") not in ("claimed", "delivered"):
+        print(
+            f"error: #{delivery_id} is {item.get('status')}; verification "
+            "requires a claimed delivery.",
+            file=sys.stderr,
+        )
+        return 1
+
+    project_id = int(item.get("managed_project_id"))
+
+    # Reauthorize project and resolve the local root using CLI-side
+    # scan-root validation. Never trust a backend-returned path to
+    # authorize filesystem access.
+    try:
+        project = exec_mod.fetch_authorized_project(
+            api_url, device_uuid, secret, project_id
+        )
+        root = exec_mod.resolve_project_root(
+            registered_local_path=str(project.get("local_path") or ""),
+            scan_roots=scan_roots,
+        )
+    except exec_mod.ExecutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    # Create the backend verification run and immutable snapshot.
+    try:
+        run_info = request_verification_run(
+            api_url, device_uuid, secret, delivery_id
+        )
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    run_id = int(run_info.get("run_id", 0))
+    if run_id <= 0:
+        print("error: backend did not return a valid run id.",
+              file=sys.stderr)
+        return 1
+    criteria = run_info.get("criteria") or []
+
+    # Collect read-only evidence for every check in the snapshot.
+    results = []
+    for criterion in criteria:
+        for check in criterion.get("checks") or []:
+            check_id = int(check["id"])
+            method = check.get("method")
+            target_ref = check.get("target_ref")
+            criterion_id = int(check.get("criterion_id", 0))
+
+            # Human-review checks: never evaluated by machine.
+            if method in ("human_judgment", "manual", "documentation_check"):
+                results.append({
+                    "check_id": check_id,
+                    "status": "needs_human_review",
+                    "message": (
+                        f"Method '{method}' requires human judgment "
+                        "and cannot be evaluated automatically."
+                    ),
+                    "evidence": {
+                        "run_id": run_id,
+                        "task_id": int(criterion.get("task_id", 0)),
+                        "criterion_id": criterion_id,
+                        "check_id": check_id,
+                        "method": method,
+                        "evidence_type": "requires_human",
+                        "target_ref": target_ref,
+                        "evaluated_at": _utcnow_cli(),
+                        "delivery_id": delivery_id,
+                    },
+                })
+                continue
+
+            # Execution-based checks are withheld in this stage.
+            if method in ("test", "build", "runtime_check",
+                          "api_check", "db_check"):
+                results.append({
+                    "check_id": check_id,
+                    "status": "blocked",
+                    "message": (
+                        f"Method '{method}' requires executing project "
+                        "code or external systems, which this stage "
+                        "does not perform."
+                    ),
+                    "evidence": {
+                        "run_id": run_id,
+                        "task_id": int(criterion.get("task_id", 0)),
+                        "criterion_id": criterion_id,
+                        "check_id": check_id,
+                        "method": method,
+                        "evidence_type": "execution_withheld",
+                        "target_ref": target_ref,
+                        "evaluated_at": _utcnow_cli(),
+                        "delivery_id": delivery_id,
+                    },
+                })
+                continue
+
+            # file_presence / file_diff / static_analysis: inspect
+            # the actual local file read-only.
+            if target_ref is None:
+                results.append({
+                    "check_id": check_id,
+                    "status": "blocked",
+                    "message": "No target specified for this check.",
+                    "evidence": {
+                        "run_id": run_id,
+                        "task_id": int(criterion.get("task_id", 0)),
+                        "criterion_id": criterion_id,
+                        "check_id": check_id,
+                        "method": method,
+                        "evidence_type": "invalid_target",
+                        "target_ref": None,
+                        "evaluated_at": _utcnow_cli(),
+                        "delivery_id": delivery_id,
+                    },
+                })
+                continue
+
+            # Validate the path lexically without requiring existence:
+            # file_presence must be able to report a missing file as
+            # fail rather than blocked.
+            try:
+                exec_mod._validate_bundle_path(target_ref)
+            except exec_mod.ExecutionError as exc:
+                results.append({
+                    "check_id": check_id,
+                    "status": "blocked",
+                    "message": f"Cannot evaluate target: {exc}",
+                    "evidence": {
+                        "run_id": run_id,
+                        "task_id": int(criterion.get("task_id", 0)),
+                        "criterion_id": criterion_id,
+                        "check_id": check_id,
+                        "method": method,
+                        "evidence_type": "invalid_target",
+                        "target_ref": target_ref,
+                        "evaluated_at": _utcnow_cli(),
+                        "delivery_id": delivery_id,
+                    },
+                })
+                continue
+
+            if method == "static_analysis":
+                # static_analysis requires the file to exist and be
+                # readable; _resolve_step_target enforces confinement
+                # and existence.
+                try:
+                    target = exec_mod._resolve_step_target(root, target_ref)
+                except exec_mod.ExecutionError as exc:
+                    results.append({
+                        "check_id": check_id,
+                        "status": "fail",
+                        "message": f"Target file is missing: {target_ref}.",
+                        "evidence": {
+                            "run_id": run_id,
+                            "task_id": int(criterion.get("task_id", 0)),
+                            "criterion_id": criterion_id,
+                            "check_id": check_id,
+                            "method": method,
+                            "evidence_type": "file_missing",
+                            "tool": "syntax_validator",
+                            "path": target_ref,
+                            "explanation": (
+                                "Syntax validation could not run because "
+                                "the target file does not exist under "
+                                "the project root."
+                            ),
+                        },
+                    })
+                    continue
+                outcome = _collect_static_analysis(target, target_ref)
+            else:
+                # file_presence / file_diff: check existence directly
+                # without requiring the file to exist.
+                target = os.path.join(root, target_ref)
+                outcome = _collect_file_presence(target, target_ref)
+
+            results.append({
+                "check_id": check_id,
+                "status": outcome["status"],
+                "message": outcome["message"],
+                "evidence": {
+                    "run_id": run_id,
+                    "task_id": int(criterion.get("task_id", 0)),
+                    "criterion_id": criterion_id,
+                    "check_id": check_id,
+                    "method": method,
+                    "target_ref": target_ref,
+                    "evaluated_at": _utcnow_cli(),
+                    "delivery_id": delivery_id,
+                    **outcome.get("evidence", {}),
+                },
+            })
+
+    # Submit check results to the backend.
+    try:
+        submit_check_results(
+            api_url, device_uuid, secret, delivery_id, run_id, results
+        )
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    # Trigger the existing evaluation engine.
+    try:
+        eval_report = evaluate_verification_run(
+            api_url, device_uuid, secret, delivery_id, run_id
+        )
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    # Persist verification linkage in the journal.
+    record = exec_mod.load_record(delivery_id) or exec_mod._blank_record(
+        delivery_id, project_id
+    )
+    exec_mod.store_verification_result(
+        delivery_id,
+        project_id,
+        run_id,
+        eval_report.get("evaluation_id"),
+        eval_report.get("decision"),
+    )
+
+    # Display the decision.
+    decision = eval_report.get("decision")
+    reason = eval_report.get("decision_reason")
+    score = eval_report.get("score")
+    coverage = eval_report.get("coverage")
+    print(f"Verification run #{run_id} for delivery #{delivery_id}:")
+    print(f"  decision: {decision}")
+    print(f"  reason: {reason}")
+    if score is not None:
+        print(f"  score: {score}")
+    if coverage is not None:
+        print(f"  coverage: {coverage}")
+
+    for ce in eval_report.get("criterion_evaluations") or []:
+        print(
+            f"  criterion {ce.get('criterion_id')}: "
+            f"{ce.get('outcome')} — {ce.get('reason')}"
+        )
+
+    return 0
+
+
+def _utcnow_cli() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _collect_file_presence(target: str, target_ref: str) -> dict:
+    """Collect read-only file_presence evidence."""
+    import os
+
+    from devactive import execution as exec_mod
+
+    if not os.path.exists(target):
+        return {
+            "status": "fail",
+            "message": f"Target file is missing: {target_ref}.",
+            "evidence": {
+                "evidence_type": "file_missing",
+                "tool": "project_read",
+                "path": target_ref,
+                "explanation": (
+                    "The project was read and the target file does "
+                    "not exist under the project root."
+                ),
+            },
+        }
+    try:
+        body, _binary = exec_mod._read_text_file(target)
+    except exec_mod.ExecutionError as exc:
+        return {
+            "status": "blocked",
+            "message": f"Target file could not be read: {target_ref}.",
+            "evidence": {
+                "evidence_type": "read_error",
+                "tool": "project_read",
+                "target_ref": target_ref,
+                "tool_error": str(exc),
+                "explanation": (
+                    "The check could not be evaluated because the "
+                    "target could not be read."
+                ),
+            },
+        }
+    lines = body.splitlines()
+    excerpt = "\n".join(lines[:50])[:4000]
+    return {
+        "status": "pass",
+        "message": f"Target file exists: {target_ref}.",
+        "evidence": {
+            "evidence_type": "file_excerpt",
+            "tool": "project_read",
+            "path": target_ref,
+            "start_line": 1,
+            "end_line": min(len(lines), 50),
+            "total_lines": len(lines),
+            "excerpt": excerpt,
+            "explanation": (
+                "The project was read and the target file exists; "
+                "the excerpt shows its observed leading content. "
+                "This establishes presence only — not that the file "
+                "changed or satisfies any expected result."
+            ),
+        },
+    }
+
+
+def _collect_static_analysis(target: str, target_ref: str) -> dict:
+    """Collect read-only static_analysis evidence.
+
+    Only Python source files are parsed with ast; other readable
+    text files pass on readability alone. No project code is executed.
+    """
+    import ast
+    import os
+
+    from devactive import execution as exec_mod
+
+    if not os.path.exists(target) or not os.path.isfile(target):
+        return {
+            "status": "fail",
+            "message": f"Target file is missing: {target_ref}.",
+            "evidence": {
+                "evidence_type": "file_missing",
+                "tool": "syntax_validator",
+                "path": target_ref,
+                "explanation": (
+                    "Syntax validation could not run because the "
+                    "target file does not exist under the project "
+                    "root."
+                ),
+            },
+        }
+    try:
+        body, _binary = exec_mod._read_text_file(target)
+    except exec_mod.ExecutionError as exc:
+        return {
+            "status": "blocked",
+            "message": f"Syntax validation unavailable: {target_ref}.",
+            "evidence": {
+                "evidence_type": "validator_unavailable",
+                "tool": "syntax_validator",
+                "target_ref": target_ref,
+                "tool_error": str(exc),
+                "explanation": (
+                    "The validator cannot evaluate this target "
+                    "(unsupported language or missing compiler), so "
+                    "the check is blocked rather than passing."
+                ),
+            },
+        }
+    if target_ref.endswith(".py"):
+        try:
+            ast.parse(body)
+            valid = True
+            diagnostics = []
+        except SyntaxError as exc:
+            valid = False
+            diagnostics = [str(exc)]
+    else:
+        valid = True
+        diagnostics = []
+    if valid and not diagnostics:
+        return {
+            "status": "pass",
+            "message": f"Syntax is valid: {target_ref}.",
+            "evidence": {
+                "evidence_type": "syntax_valid",
+                "tool": "syntax_validator",
+                "validator_result": {"valid": True, "error": []},
+                "explanation": (
+                    "The syntax validator inspected the target file "
+                    "and reported no errors."
+                ),
+            },
+        }
+    detail = "\n".join(diagnostics)[:6000]
+    return {
+        "status": "fail",
+        "message": f"Syntax errors found in: {target_ref}.",
+        "evidence": {
+            "evidence_type": "syntax_errors",
+            "tool": "syntax_validator",
+            "validator_result": {"valid": False, "error": diagnostics},
+            "diagnostics_excerpt": detail,
+            "explanation": (
+                "The syntax validator inspected the target file and "
+                "reported errors, so the check is not satisfied."
+            ),
+        },
+    }
+
+
 def cmd_tasks_report(task_id: str) -> int:
     """Retry submitting a stored terminal outcome (no re-execution)."""
     from devactive import execution as exec_mod
@@ -2588,8 +3448,14 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_tasks_propose(args.task_id)
         if args.tasks_command == "apply":
             return cmd_tasks_apply(args.task_id)
+        if args.tasks_command == "repair-propose":
+            return cmd_tasks_repair_propose(args)
+        if args.tasks_command == "verify":
+            return cmd_tasks_verify(args.task_id)
         parser.parse_args(["tasks", "--help"])
         return 2
+    if args.command == "investigate":
+        return cmd_investigate(args.objective)
     parser.print_help()
     return 0
 

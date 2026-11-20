@@ -151,19 +151,42 @@ def _requirement_texts(experience: Any) -> list[str]:
         raise InstructionError("Task requirements are malformed.")
     out: list[str] = []
     for entry in reqs:
-        if not isinstance(entry, str) or not entry.strip():
+        if not isinstance(entry, dict):
+            # Legacy string entries carry no approval metadata and
+            # cannot be proven to represent explicitly approved
+            # requirements. Fail closed: exclude them.
+            continue
+        description = entry.get("description")
+        status = entry.get("status")
+        if not isinstance(description, str) or not description.strip():
             raise InstructionError("Task requirements are malformed.")
-        if len(entry) > MAX_REQUIREMENT_LEN:
+        if status != "approved":
+            continue
+        if len(description) > MAX_REQUIREMENT_LEN:
             raise InstructionError("Task requirement exceeds size limit.")
-        out.append(_redact(entry.strip()))
+        out.append(_redact(description.strip()))
     return out
 
 
 def render_bundle(experience: Any) -> InstructionBundle:
-    """Render validated instructions from the stored task plan."""
+    """Render validated instructions from the stored task plan.
+
+    Falls back to an initial inspection bundle derived from the task
+    objective and approved requirements when no remediation plan exists
+    yet (device-local tasks before investigation findings). Cloud tasks
+    without a plan remain ``unavailable``.
+    """
     plan = getattr(experience, "plan", None)
-    if not isinstance(plan, dict) or not plan:
-        raise InstructionError("No task plan is linked to this task.")
+    if isinstance(plan, dict) and plan:
+        return _render_plan_bundle(experience, plan)
+    evidence = getattr(experience, "evidence", None) or {}
+    if evidence.get("execution_mode") == "device":
+        return _render_initial_inspection_bundle(experience)
+    raise InstructionError("No task plan is linked to this task.")
+
+
+def _render_plan_bundle(experience: Any, plan: dict) -> InstructionBundle:
+    """Render validated instructions from a stored remediation plan."""
     inner = plan.get("plan")
     if not isinstance(inner, dict):
         raise InstructionError("Stored task plan is malformed.")
@@ -222,6 +245,69 @@ def render_bundle(experience: Any) -> InstructionBundle:
         )
     except ValidationError as exc:
         raise InstructionError("Task plan failed validation.") from exc
+
+
+def _render_initial_inspection_bundle(experience: Any) -> InstructionBundle:
+    """Render an initial inspection bundle from objective + requirements.
+
+    Used for device-local tasks before any local findings exist. Does
+    not depend on EngineeringExperience.plan or EngineeringPlanner.
+    """
+    objective = getattr(experience, "title", "") or ""
+    if not isinstance(objective, str) or not objective.strip():
+        raise InstructionError("Task objective is missing.")
+    if len(objective.strip()) > MAX_OBJECTIVE_LEN:
+        raise InstructionError("Task objective exceeds size limit.")
+    objective = _redact(objective.strip())
+
+    requirements = _requirement_texts(experience)
+
+    steps = _initial_inspection_steps(objective, requirements)
+
+    return InstructionBundle(
+        schema_version=SCHEMA_VERSION,
+        experience_id=int(getattr(experience, "id")),
+        objective=objective,
+        steps=steps,
+        requirements=requirements,
+    )
+
+
+def _initial_inspection_steps(
+    objective: str, requirements: list[str]
+) -> list[InstructionStep]:
+    """Build allowlisted inspection steps for initial investigation.
+
+    These steps do not depend on prior findings: they review project
+    structure and scan for dependency manifests at the project root.
+    """
+    detail_root = _redact(
+        f"Initial inspection: review top-level project structure "
+        f"for {objective[:80]}."
+    )
+    detail_deps = _redact(
+        "Initial inspection: scan project root for dependency manifests."
+    )
+    return [
+        InstructionStep(
+            id="step-1",
+            order=1,
+            kind="review_structure",
+            path=".",
+            detail=detail_root,
+            depends_on=[],
+            expected_outcome=_EXPECTED_OUTCOMES["review_structure"],
+        ),
+        InstructionStep(
+            id="step-2",
+            order=2,
+            kind="inspect_dependency",
+            path=".",
+            detail=detail_deps,
+            depends_on=["step-1"],
+            expected_outcome=_EXPECTED_OUTCOMES["inspect_dependency"],
+        ),
+    ]
 
 
 def instruction_envelope(experience: Any) -> dict[str, Any]:

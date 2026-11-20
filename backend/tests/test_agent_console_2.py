@@ -45,6 +45,22 @@ async def create_test_user(password: str = "TestPass123!") -> User:
         return user
 
 
+
+
+async def create_reviewer_user(password: str = "TestPass123!") -> User:
+    async with AsyncSessionLocal() as db:
+        user = User(
+            email=f"reviewer_{uuid.uuid4().hex[:8]}@test.com",
+            username=f"reviewer_{uuid.uuid4().hex[:6]}",
+            password_hash=hash_password(password),
+            email_verified=True,
+            email_verified_at=datetime.now(timezone.utc),
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+        return user
+
 async def delete_test_user(user_id: int) -> None:
     async with AsyncSessionLocal() as db:
         await db.execute(
@@ -533,36 +549,34 @@ async def test_correction_retry_limit_bounds_loop(tmp_path, monkeypatch):
             )
             assert verify.json()["decision"] == "FAILED"
 
+            # First correct: approval_required (retry 1)
+            # First correct: retry 1 → approval_required (limit 1 not exceeded)
             first = await client.post(
                 f"/agent-tasks/{created['id']}/correct",
                 json={"max_attempts": 1},
                 headers=auth_headers(token),
             )
             assert first.status_code == 201, first.text
-            assert first.json()["correction_attempt_id"] is not None
-            assert first.json()["retry_number"] == 1
+            assert first.json()["stop_reason"] == "approval_required"
 
+            # Second correct: retry 2 > limit 1 → retry_limit_reached
             second = await client.post(
                 f"/agent-tasks/{created['id']}/correct",
                 json={"max_attempts": 1},
                 headers=auth_headers(token),
             )
-            assert second.json()["stop_reason"] == (
-                "retry_limit_reached"
-            )
-            assert (
-                second.json()["correction_attempt_id"] is None
-            )
+            assert second.status_code == 201
+            assert second.json()["stop_reason"] == "retry_limit_reached"
+            assert second.json()["correction_attempt_id"] is None
 
             status = await client.get(
                 f"/agent-tasks/{created['id']}",
                 headers=auth_headers(token),
             )
-            assert len(status.json()["attempts"]) == 2
+            assert len(status.json()["attempts"]) == 1
             assert len(status.json()["corrections"]) == 2
     finally:
         await delete_test_user(user.id)
-
 
 @pytest.mark.asyncio
 async def test_correction_budget_and_human_stop(tmp_path, monkeypatch):

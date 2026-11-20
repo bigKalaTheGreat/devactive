@@ -4,19 +4,46 @@ Owner side (JWT): assign console tasks to authorized projects and
 cancel deliveries. Device side (device credentials): poll, claim,
 acknowledge, and inspect deliveries assigned to the authenticated
 device only. No execution happens here.
+
+Repair proposals (Stage 7C.3): device-authenticated endpoints that
+convert a validated evidence-grounded repair plan into a CLI-compatible
+supervised proposal. No file writing happens here — only proposal
+generation. The CLI's supervised apply flow (`devactive tasks apply`)
+performs all authorization, preflight, backup, write, rollback, and
+outcome reporting.
 """
+
+from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.planning.models import EngineeringPlan, PlanStep
+from app.ai.planning.planner import RepairContentValidationError
 from app.database.connection import get_database
+from app.database.models import EngineeringExperience, ManagedProject
 from app.devices import delivery as delivery_service
 from app.devices import proposals as proposals_service
 from app.devices import reports as reports_service
 from app.devices.device_auth import get_current_device
+from app.devices.delivery import (
+    _fresh_device_status,
+    _fresh_project_status,
+)
+from app.devices.service import DEVICE_ACTIVE, PROJECT_AUTHORIZED
+from app.devices.proposals import repair_plan_to_proposal
 from app.security.dependencies import get_current_user
 from app.users.types import BaseUser
+from app.verification.service import verification_service
+from app.verification.evaluation import (
+    DuplicateEvaluationError,
+    EvidenceIntegrityError,
+    MissingSnapshotError,
+    UnknownPolicyError,
+    evaluate_run,
+)
 
 router = APIRouter(tags=["Task Delivery"])
 
@@ -30,6 +57,20 @@ class DeliveryCreateRequest(BaseModel):
 
 class DeliveryCancelRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=2000)
+
+
+class RepairProposalRequest(BaseModel):
+    """Request to convert a validated repair plan into a supervised
+    proposal.
+
+    The plan is serialized ``EngineeringPlan`` output from
+    ``EngineeringPlanner.plan_repair()`` →
+    ``generate_repair_content()`` → ``RepairContentValidator``.
+    """
+
+    plan: dict
+    investigation_findings: list[dict] = Field(default_factory=list)
+    evidence_items: list[dict] = Field(default_factory=list)
 
 
 def _shape(delivery, brief: dict) -> dict:
@@ -297,6 +338,404 @@ async def request_execution_proposal(
         )
     except Exception as exc:
         raise _delivery_error(exc) from exc
+
+
+def _reconstruct_plan(raw: dict) -> EngineeringPlan:
+    """Rebuild an ``EngineeringPlan`` from its serialized dict form.
+
+    The plan travels over HTTP as JSON; this restores the typed
+    dataclass structure (including nested ``PlanStep`` objects) so
+    ``repair_plan_to_proposal`` can validate and convert it.
+    """
+    if not isinstance(raw, dict):
+        raise HTTPException(
+            status_code=400, detail="Plan must be a JSON object."
+        )
+
+    steps_raw = raw.get("steps", [])
+    if not isinstance(steps_raw, list):
+        raise HTTPException(
+            status_code=400, detail="Plan steps must be a list."
+        )
+
+    steps: list[PlanStep] = []
+    for idx, step_raw in enumerate(steps_raw):
+        if not isinstance(step_raw, dict):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Plan step {idx} must be a JSON object.",
+            )
+        steps.append(PlanStep(**step_raw))
+
+    return EngineeringPlan(
+        project_root=raw.get("project_root", ""),
+        objective=raw.get("objective", ""),
+        priority=raw.get("priority", "medium"),
+        steps=steps,
+        warnings=list(raw.get("warnings", [])),
+        confirmed_problem=raw.get("confirmed_problem"),
+        root_cause=raw.get("root_cause"),
+        verification_requirements=list(
+            raw.get("verification_requirements", [])
+        ),
+        requires_human_approval=raw.get("requires_human_approval", True),
+        plan_id=raw.get("plan_id"),
+    )
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/repair-proposal",
+    response_model=dict,
+)
+async def request_repair_proposal(
+    delivery_id: int,
+    payload: RepairProposalRequest,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+) -> dict:
+    """Convert a validated repair plan into a supervised proposal.
+
+    Device-authenticated. Enforces device activation and project
+    authorization before converting. Returns a CLI-compatible proposal
+    dict (``summary`` + ``files``) that can be stored in the CLI
+    execution journal and applied via ``devactive tasks apply``.
+
+    No files are written here — only proposal generation. All file
+    modification, backup, rollback, and post-write validation are
+    performed by the CLI's supervised apply flow.
+    """
+    delivery = await delivery_service.get_device_delivery(
+        db, device=device, delivery_id=delivery_id
+    )
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="Delivery not found.")
+    if await _fresh_device_status(db, device_id=device.id) != DEVICE_ACTIVE:
+        raise HTTPException(status_code=403, detail="Device is revoked.")
+    project_status = await _fresh_project_status(
+        db, project_id=delivery.managed_project_id
+    )
+    if project_status != PROJECT_AUTHORIZED:
+        raise HTTPException(
+            status_code=400, detail="Project is not authorized."
+        )
+
+    try:
+        plan = _reconstruct_plan(payload.plan)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid plan: {exc}"
+        ) from exc
+
+    try:
+        proposal = repair_plan_to_proposal(
+            plan,
+            payload.investigation_findings,
+            payload.evidence_items,
+        )
+    except RepairContentValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "delivery_id": delivery.id,
+        "summary": proposal.get("summary", ""),
+        "files": proposal.get("files", []),
+    }
+
+
+class VerifyResultsRequest(BaseModel):
+    """CLI-submitted check results for one verification run.
+
+    Each result binds a snapshot check to an observed outcome plus
+    structured evidence. Evidence must carry run_id, task_id,
+    criterion_id, check_id, and method matching the immutable snapshot.
+    """
+
+    run_id: int = Field(gt=0)
+    results: list[dict] = Field(default_factory=list)
+
+
+def _shape_check_for_client(check) -> dict:
+    return {
+        "id": check.id,
+        "criterion_id": check.criterion_id,
+        "description": check.description,
+        "method": check.method,
+        "target_ref": check.target_ref,
+        "is_mandatory": check.is_mandatory,
+        "weight": check.weight,
+        "expected_result": check.expected_result,
+        "evidence_required": check.evidence_required,
+    }
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/verify",
+    response_model=dict,
+    status_code=201,
+)
+async def create_delivery_verification_run(
+    delivery_id: int,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+) -> dict:
+    """Create a verification run and immutable snapshot for a delivery.
+
+    Device-authenticated. Does not auto-evaluate checks: the CLI
+    collects read-only local evidence and submits results separately,
+    then triggers evaluation. The backend never inspects the local
+    filesystem for device-mode runs; ``project_root`` is stored as a
+    provenance label only.
+    """
+    delivery = await delivery_service.get_device_delivery(
+        db, device=device, delivery_id=delivery_id
+    )
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="Delivery not found.")
+    if await _fresh_device_status(db, device_id=device.id) != DEVICE_ACTIVE:
+        raise HTTPException(status_code=403, detail="Device is revoked.")
+    project_status = await _fresh_project_status(
+        db, project_id=delivery.managed_project_id
+    )
+    if project_status != PROJECT_AUTHORIZED:
+        raise HTTPException(
+            status_code=400, detail="Project is not authorized."
+        )
+
+    result = await db.execute(
+        select(EngineeringExperience).where(
+            EngineeringExperience.id == delivery.experience_id
+        )
+    )
+    experience = result.scalar_one_or_none()
+    if experience is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    if experience.verification_task_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="This task has no verification ground truth.",
+        )
+
+    task = await verification_service.get_task(
+        db, experience.verification_task_id
+    )
+    if task is None:
+        raise HTTPException(
+            status_code=404, detail="Verification task not found."
+        )
+
+    project_result = await db.execute(
+        select(ManagedProject).where(
+            ManagedProject.id == delivery.managed_project_id
+        )
+    )
+    project = project_result.scalar_one_or_none()
+    project_root = str(project.local_path) if project else ""
+
+    all_criteria = await verification_service.get_criteria(
+        db, task.id
+    )
+    criteria = [
+        c for c in all_criteria if c.status != "superseded"
+    ]
+    checks = await verification_service.get_checks_for_run(db, task.id)
+
+    run = await verification_service.create_run_with_snapshot(
+        db,
+        task=task,
+        project_root=project_root,
+        criteria=criteria,
+        checks=checks,
+    )
+
+    return {
+        "delivery_id": delivery.id,
+        "verification_task_id": task.id,
+        "run_id": run.id,
+        "project_root": run.project_root,
+        "criteria": [
+            {
+                "id": c.id,
+                "description": c.description,
+                "source_type": c.source_type,
+                "source_ref": c.source_ref,
+                "authority": c.authority,
+                "is_mandatory": c.is_mandatory,
+                "requirement_class": c.requirement_class,
+                "weight": c.weight,
+                "status": c.status,
+                "checks": [
+                    _shape_check_for_client(ch)
+                    for ch in checks
+                    if ch.criterion_id == c.id
+                ],
+            }
+            for c in criteria
+        ],
+    }
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/verify/results",
+    response_model=dict,
+)
+async def submit_delivery_verification_results(
+    delivery_id: int,
+    payload: VerifyResultsRequest,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+) -> dict:
+    """Submit CLI-collected check results for a verification run.
+
+    Device-authenticated. Validates every result against the run's
+    immutable snapshot (check IDs, criterion IDs, methods, statuses,
+    evidence associations). Fail closed: any integrity violation
+    rejects the whole batch and persists nothing.
+    """
+    delivery = await delivery_service.get_device_delivery(
+        db, device=device, delivery_id=delivery_id
+    )
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="Delivery not found.")
+
+    result = await db.execute(
+        select(EngineeringExperience).where(
+            EngineeringExperience.id == delivery.experience_id
+        )
+    )
+    experience = result.scalar_one_or_none()
+    if experience is None or experience.verification_task_id is None:
+        raise HTTPException(
+            status_code=404, detail="Verification task not found."
+        )
+
+    task = await verification_service.get_task(
+        db, experience.verification_task_id
+    )
+    if task is None:
+        raise HTTPException(status_code=404, detail="Verification task not found.")
+
+    run = await verification_service.get_run(db, task.id, payload.run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Verification run not found.")
+
+    snapshot_row = await verification_service.get_snapshot(
+        db, task.id, run.id
+    )
+    if snapshot_row is None:
+        raise HTTPException(
+            status_code=422, detail="Run has no checklist snapshot."
+        )
+
+    try:
+        saved = await verification_service.save_validated_results(
+            db,
+            run=run,
+            task=task,
+            snapshot=snapshot_row.snapshot,
+            results=payload.results,
+        )
+    except (ValueError, EvidenceIntegrityError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "run_id": run.id,
+        "results_saved": len(saved),
+    }
+
+
+class VerifyEvaluateRequest(BaseModel):
+    """Request to evaluate a verification run."""
+
+    run_id: int = Field(gt=0)
+
+
+@router.post(
+    "/devices/me/deliveries/{delivery_id}/verify/evaluate",
+    response_model=dict,
+)
+async def evaluate_delivery_verification(
+    delivery_id: int,
+    payload: VerifyEvaluateRequest,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+) -> dict:
+    """Trigger the existing evaluation engine for a delivery's run.
+
+    Device-authenticated. Evaluates the run against its immutable
+    snapshot using the versioned eval-1 policy. Returns the overall
+    decision and per-criterion outcomes.
+    """
+    delivery = await delivery_service.get_device_delivery(
+        db, device=device, delivery_id=delivery_id
+    )
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="Delivery not found.")
+
+    result = await db.execute(
+        select(EngineeringExperience).where(
+            EngineeringExperience.id == delivery.experience_id
+        )
+    )
+    experience = result.scalar_one_or_none()
+    if experience is None or experience.verification_task_id is None:
+        raise HTTPException(
+            status_code=404, detail="Verification task not found."
+        )
+
+    task = await verification_service.get_task(
+        db, experience.verification_task_id
+    )
+    if task is None:
+        raise HTTPException(status_code=404, detail="Verification task not found.")
+
+    run_id = payload.run_id
+    run = await verification_service.get_run(db, task.id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Verification run not found.")
+
+    try:
+        report = await evaluate_run(
+            db, task=task, run_id=run.id
+        )
+    except MissingSnapshotError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except UnknownPolicyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except DuplicateEvaluationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except EvidenceIntegrityError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Evaluation failed due to inconsistent verification "
+                "data. No evaluation was recorded."
+            ),
+        ) from exc
+
+    evaluation = report["evaluation"]
+    return {
+        "run_id": evaluation.run_id,
+        "evaluation_id": evaluation.id,
+        "decision": evaluation.decision,
+        "decision_reason": evaluation.decision_reason,
+        "score": evaluation.score,
+        "coverage": evaluation.coverage,
+        "criterion_evaluations": [
+            {
+                "id": ce.id,
+                "criterion_id": ce.criterion_id,
+                "outcome": ce.outcome,
+                "reason": ce.reason,
+                "mandatory": ce.mandatory,
+                "weight_used": ce.weight_used,
+                "independent_review": ce.independent_review,
+                "supporting_check_ids": ce.supporting_check_ids,
+                "contradictory_check_ids": ce.contradictory_check_ids,
+                "evidence_refs": ce.evidence_refs,
+            }
+            for ce in report["criterion_evaluations"]
+        ],
+    }
 
 
 @router.get(

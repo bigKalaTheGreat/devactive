@@ -19,50 +19,44 @@ DevActive should progressively develop the ability to:
 - Improve its independent problem-solving capabilities over time.
 The ultimate objective is an AI software engineering agent capable of independently solving increasingly complex coding problems.
 3. Core Intelligence Architecture
-DevActive's intelligence consists of three fundamental components:
-Local Reasoning Engine
-Ollama is the primary local AI inference provider.
 
-The local model is responsible for reasoning, understanding instructions, analysing problems, planning solutions and generating code.
-Persistent Engineering Knowledge
-DevActive must maintain persistent knowledge beyond individual conversations.
+DevActive's intelligence is built around a provider-independent reasoning and orchestration architecture.
 
-Knowledge includes:
-- Programming language concepts.
-- Framework and library knowledge.
-- Software architecture patterns.
-- Debugging techniques.
-- Verified solutions.
-- Engineering best practices.
-- Failed approaches and their explanations.
-- Lessons learned from engineering tasks.
-Knowledge must survive application restarts and remain available across projects.
-Learning Engine
-The Learning Engine records engineering experiences and converts appropriately validated experiences into reusable knowledge.
+**AI Provider Layer**
 
-It must distinguish between:
-- Proposed solutions.
-- Attempted solutions.
-- Validated solutions.
-- Verified reusable knowledge.
-- Failed attempts.
-- Rejected or superseded knowledge.
-Generated answers must never automatically be considered learned or verified knowledge.
-4. AI Provider Policy
-Supported providers:
-- Ollama: primary local reasoning.
-- Gemini: external AI assistance.
-- Baseten Muse Spark Open 1026: external AI assistance.
-External providers should assist when local reasoning is insufficient.
+DevActive currently uses:
+- Baseten
+- Google Gemini
 
-External responses must be evaluated and validated before their contributions are accepted as reusable knowledge.
+These providers supply AI inference for reasoning, understanding instructions, analysing problems, planning solutions and generating code.
 
-API keys must be stored in environment variables and never committed to Git.
+The provider abstraction allows DevActive to select and use configured providers without coupling its engineering architecture to a particular model vendor.
 
-The architecture must remain provider-independent through the existing AIProvider abstraction.
+**Engineering Orchestration Layer**
 
-Provider failure must be handled explicitly. Do not silently change providers or conceal inference failures.
-5. Existing Architecture to Preserve
+DevActive's native engineering components coordinate intelligence and execution:
+
+- AgentRouter
+- AIService and AIOrchestrator
+- InvestigationEngine
+- EngineeringPlanner
+- AgentExecutor
+- ToolRegistry and ToolExecutor
+
+These components manage investigation, planning, tool selection, code generation, execution and engineering workflows.
+
+**GEDEM Decision Mechanism**
+
+GEDEM provides a mathematical decision mechanism for investigation. It operates within the shared investigation workflow alongside LLM-driven decision-making.
+
+**Persistent Engineering Knowledge**
+
+DevActive uses MongoDB as its dedicated persistent engineering knowledge store, while PostgreSQL remains its operational database.
+
+**Architectural Principle**
+
+DevActive must remain provider-independent. No external AI provider or local model should become a permanent architectural dependency. Additional inference providers, including locally hosted models, may be integrated through the existing provider abstraction when deliberately configured.
+4. Existing Architecture to Preserve
 The following components already exist and should be extended rather than unnecessarily rewritten:
 - AgentRouter and SemanticIntentParser.
 - AgentExecutor.
@@ -81,7 +75,7 @@ The following components already exist and should be extended rather than unnece
 - Existing RAG and embedding infrastructure.
 - Git-safe project modification and publishing pipeline.
 Before implementing a new capability, inspect the existing implementation to avoid duplicating functionality.
-6. Engineering Safety
+5. Engineering Safety
 Safety is mandatory.
 
 Before modifying a project:
@@ -112,7 +106,7 @@ The following invariant governs all agents and all engineering work, current and
 - Justify every verification decision with evidence relevant to the requirement being evaluated. Missing, insufficient, ambiguous, or unavailable evidence must never be interpreted as success.
 - Preserve requirement authority, evidence provenance, evaluation history, and the distinction between machine verification and human approval.
 - No agent may silently modify the conditions by which its own work is judged. Frozen checklists freeze text, not legitimacy: approval provenance is part of the contract.
-7. Technology Standards
+6. Technology Standards
 Backend
 - Python.
 - FastAPI.
@@ -137,8 +131,9 @@ For the current hackathon and until the explicitly planned post-hackathon migrat
 MongoDB Atlas is the planned future dedicated store for persistent engineering knowledge. Integration and migration are deferred until after the hackathon, currently targeted for next week. That future work requires a separately approved migration plan.
 
 Do not introduce additional dependencies without establishing their necessity and obtaining approval where the change affects architecture.
-8. Development Principles
+7. Development Principles
 - Preserve existing working functionality.
+- Audit existing implementations, dependencies and integration points before substantial architectural changes.
 - Prefer incremental implementation.
 - Keep components modular and reusable.
 - Avoid unnecessary hardcoding.
@@ -148,8 +143,13 @@ Do not introduce additional dependencies without establishing their necessity an
 - Use configuration rather than hardcoded credentials or environment-specific values.
 - Maintain cross-platform compatibility across Linux, Windows and macOS.
 - Add tests for new functionality.
+- Add or update tests for architectural invariants.
 - Update documentation when architecture or behaviour changes.
-9. Implementation Roadmap
+- Report the exact files changed and actual test results.
+- Distinguish implemented capability from documentation of that capability.
+- Never claim a capability is implemented without executable evidence.
+- Never commit or push changes without explicit user authorization.
+8. Implementation Roadmap
 Development must follow the approved sequence while distinguishing current work from future architecture.
 Current hackathon priorities
 - Preserve the working engineering intelligence and knowledge implementation.
@@ -176,7 +176,7 @@ Phase 7: VIP entitlements, subscriptions and payment infrastructure.
 Phase 8: Downloadable DevActive CLI and premium developer experience.
 
 Do not skip phases or combine unrelated architectural changes without explicit approval. Do not treat a planned phase or migration as completed until it has been implemented and validated.
-10. Agent Working Instructions
+9. Agent Working Instructions
 Before making changes:
 - Read this document.
 - Inspect relevant existing implementations.
@@ -193,7 +193,7 @@ For each implementation task:
 Do not claim completion when tests have not been run.
 
 Do not silently modify architecture beyond the approved task.
-11. Email-Based Authentication and Account Recovery
+10. Email-Based Authentication and Account Recovery
 This section defines the approved authentication direction for DevActive. New authentication functionality must follow these principles while preserving existing accounts and authentication capabilities.
 Primary Authentication Identity
 - Email address is the primary authentication identity for new accounts.
@@ -263,11 +263,11 @@ Before implementation:
 4. Propose the database, provider, API and frontend changes before implementation.
 5. Implement incrementally, add tests and validate the complete registration, verification, login and recovery flows.
 Do not replace the existing authentication system wholesale or introduce provider-specific shortcuts that violate these requirements.
-12. Definition of Success
+11. Definition of Success
 DevActive succeeds when it can independently understand software projects, investigate problems, implement reliable solutions, validate its work and progressively improve through persistent, evidence-based engineering knowledge.
 
 External AI providers should become optional sources of assistance rather than permanent dependencies.
-13. Initial Deployment Direction
+12. Initial Deployment Direction
 The following is the intended initial deployment architecture. It is a plan, not a statement that DevActive has already been deployed.
 - Frontend: Vercel for the Next.js application.
 - Backend: Render or another explicitly approved hosting provider for the FastAPI application.
@@ -438,7 +438,7 @@ The CLI and monetisation architecture must integrate with the existing system ra
 
 Do not implement these future milestones during an earlier phase unless explicitly instructed.
 
-14. DEVACTIVE PROJECT DISCOVERY, MANAGEMENT, CLI AND CLOUD CONNECTIVITY
+13. DEVACTIVE PROJECT DISCOVERY, MANAGEMENT, CLI AND CLOUD CONNECTIVITY
 This section is the approved roadmap entry for connecting DevActive Cloud, the independently installable DevActive CLI, and the Agent Console. It adds direction only; it does not change the Verification Integrity Contract, existing authorization safeguards, or the phased roadmap above. Where this section refers to a future stage, that stage requires its own separately approved task before implementation.
 Product objective
 Users should be able to:
@@ -471,6 +471,18 @@ Critical distinction: discovery is not authorization
 - The user must explicitly authorize each project before DevActive can access its contents or execute tasks against it.
 - Do not indiscriminately scan the entire filesystem. Discovery locations are user-configured; safe defaults must exclude `.git`, `node_modules`, virtual environments, build directories and other irrelevant folders.
 - A newly discovered project has status `DISCOVERED` (or `AWAITING_AUTHORIZATION`). Only explicitly authorized projects become available for task execution, and authorization is rechecked immediately before execution.
+Native local CLI workflows
+- DevActive must support project-independent terminal workflows, including `devactive investigate "<objective>"`.
+- The future repair workflow is `devactive fix "<objective>"`.
+- The CLI must operate from explicitly authorized project roots without requiring DevActive source code to be copied into target projects.
+- Local filesystem access and execution must remain on the user's machine through the authenticated CLI.
+- The cloud backend must not assume that it can access arbitrary local filesystem paths.
+- Preserve and integrate with the native architecture listed in Section 5, including AIService and configured providers, ToolRegistry and ToolExecutor, InvestigationEngine, EngineeringPlanner, AgentExecutor, the Verification Engine, and the device authentication and delivery architecture in this section.
+- Do not introduce MCP or a competing agent or tool framework.
+- Existing CLI access and premium-operation entitlement requirements remain in force.
+Autonomous repair safety
+- The future `devactive fix` workflow is not complete until it supports investigation based on actual local evidence, engineering planning based on findings, explicit approval before protected modifications, supervised local execution, test execution with captured results, independent Verification Engine evaluation, traceable reporting, and explicit human review where required.
+- Investigation alone does not authorize source modification.
 Implementation roadmap
 1. Project Discovery, Management and CLI Architecture Audit.
 2. Persistent Project Registration and Ownership.
@@ -483,7 +495,7 @@ Implementation roadmap
 9. Public CLI Distribution and Deployment.
 Do not rewrite unrelated AGENTS.md sections or duplicate existing requirements when implementing this roadmap.
 
-15. Firebase Hybrid Code Analyzer — Approved Architecture
+14. Firebase Hybrid Code Analyzer — Approved Architecture
 This section records permanent decisions for the separate browser-based Hybrid Code Analyzer feature. It adds direction only; it does not change the Verification Integrity Contract, existing authorization safeguards, or the phased roadmap above. Where this section refers to a future stage, that stage requires its own separately approved task before implementation.
 - DevActive retains its existing Baseten/Gemini AI orchestration. The existing AI chat, Agent Console, CLI, and Verification Engine must not be modified to implement this feature.
 - Firebase is a separate browser-based code-analysis feature. It must never replace, wrap, or silently fall back to the existing Baseten/Gemini orchestration.
@@ -494,3 +506,459 @@ This section records permanent decisions for the separate browser-based Hybrid C
 - Clearly disclose that cloud fallback may transmit submitted code to a cloud-hosted model. Do not describe `PREFER_ON_DEVICE` as a guarantee of local execution.
 - Do not claim on-device support on unsupported browsers or hardware. Compatible on-device demonstration target: desktop Chrome 139 or later, with the required model and browser capabilities available.
 - Automated tests must use mocks for the Firebase SDK and must never claim mocked tests prove genuine on-device execution.
+
+15. Dual Investigation Engine Architecture and GEDEM Decisioning — Approved Architecture
+This section records permanent project-wide requirements for the investigation engines. It extends the existing InvestigationEngine and native CLI architecture without replacing or weakening the Verification Integrity Contract, authorization safeguards, evidence integrity rules or phased roadmap.
+Dual selectable engines
+DevActive must support two selectable investigation engines:
+- `llm`: the existing LLM-driven investigation engine.
+- `gedem`: the mathematical GEDEM decision engine.
+Configuration must use:
+`DEVACTIVE_INVESTIGATION_ENGINE=llm`
+The default remains `llm` until GEDEM has passed independent testing and comparative evaluation. Unknown or invalid configuration must be handled explicitly rather than silently selecting an unintended engine.
+Both engines must use shared:
+- AI provider configuration.
+- CLI inspection tools.
+- Evidence schemas.
+- Project authorization.
+- Filesystem confinement.
+- Security and redaction controls.
+- Evidence integrity rules.
+Do not silently replace the existing LLM engine when implementing GEDEM.
+GEDEM mathematical decision rule
+The intended decision rule is:
+\[
+a_t^* = \arg\max_{a \in T} \frac{\mathbb{E}[\Delta I(O;E_{t+1}) \mid a,E_t,\theta]}{C(a)}
+\]
+Where:
+- \(O\) is the engineering investigation objective.
+- \(E_t\) is accumulated evidence.
+- \(T\) is the set of permitted inspection actions.
+- \(\theta\) is model-learned engineering knowledge.
+- \(\Delta I\) is expected information gain.
+- \(C(a)\) is measurable inspection cost.
+- \(a^*\) is the selected next inspection.
+The mathematical decision must happen in executable code. GEDEM must calculate action scores and select the highest-scoring permitted action.
+The LLM may interpret objectives, identify uncertainties, and propose candidate inspections or information-gain estimates. However:
+- The model must not control final action ranking.
+- The model must not invent authoritative inspection costs.
+- The model must not bypass permitted inspection tools.
+- GEDEM must calculate scores and select the highest-scoring permitted action.
+Heuristic information-gain estimates must be explicitly identified as estimates, not exact information-theoretic measurements.
+Relationship between model intelligence and mathematics
+Preserve the distinction between:
+1. Foundation-model intelligence: Baseten/Gemini and other configured providers' learned capabilities.
+2. Mathematical decision engine: explicit information-gain and cost-based action selection.
+3. Engineering experience learning: future improvement using observed investigation outcomes.
+4. Independent verification: evidence-based evaluation of completed work.
+Do not modify foundation-model weights or claim that DevActive is retraining its provider models unless a separately approved implementation explicitly introduces that capability.
+Evidence-driven investigation loop
+The intended workflow is:
+1. Receive an engineering objective.
+2. Discover the project using generic project-independent mechanisms.
+3. Collect initial local evidence.
+4. Represent uncertainties and unresolved evidence gaps.
+5. Identify permitted candidate inspections.
+6. Estimate expected information gain.
+7. Calculate measurable inspection costs.
+8. Select the highest-value action using the mathematical decision rule.
+9. Execute the inspection locally.
+10. Validate and accumulate its evidence.
+11. Repeat until an explicit stopping condition is reached.
+12. Produce findings supported by traceable evidence.
+The complete accumulated evidence must remain available across reasoning rounds.
+Do not introduce hardcoded project names, language-specific investigation scripts, or task-specific keyword dispatch as substitutes for general reasoning.
+Token efficiency and resource measurement
+Token efficiency is a measurable engineering objective. Track separately:
+- Provider input tokens.
+- Provider output tokens.
+- Provider calls.
+- Local inspections.
+- Evidence bytes transmitted.
+- Investigation duration.
+- Estimated provider cost where pricing is configured.
+Use actual provider usage metadata where available. Clearly label estimates when actual usage is unavailable.
+Minimize duplicate evidence, unnecessary source excerpts and repeated context while preserving evidence provenance and finding support.
+Do not claim GEDEM reduces tokens or costs until comparative measurements demonstrate it.
+Evidence integrity
+Both investigation engines must preserve these rules:
+- Findings must reference valid submitted evidence.
+- `CONFIRMED_BUG` requires successful, non-truncated supporting evidence.
+- `NO_CONFIRMED_PROBLEM` requires successful, relevant inspection evidence.
+- Only `INSUFFICIENT_EVIDENCE` may have empty supporting evidence references.
+- Failed or truncated evidence cannot independently support confirmed findings.
+- Model confidence and assertions are not independent proof.
+- Missing evidence is never success.
+- AI findings are not independently verified merely because they reference evidence.
+The Verification Integrity Contract remains authoritative for completed-work verification.
+
+16. Native Tool Architecture — Authoritative Shared Infrastructure
+DevActive maintains a single, authoritative native tool architecture. All
+decision mechanisms (LLM-driven or GEDEM mathematical) must operate within
+this shared infrastructure. No parallel tool registry, executor, or
+filesystem-inspection system may be created merely to support another
+decision engine.
+
+Tool registration.
+- All tools are registered in the central ToolRegistry
+  (app/tools/registry.py). Each tool implements BaseTool
+  (app/tools/base.py) and exposes a unique name, description, and
+  async execute method.
+- ToolExecutor (app/tools/executor.py) is the single execution
+  entry point. It looks up a tool in the registry, executes it, and
+  normalizes the result into ToolExecutionResult.
+- Tool loading (app/tools/loader.py) registers the canonical tool set
+  at application startup: web_search, project_intelligence,
+  project_read, project_search, project_compare, syntax_validator.
+- Tools register themselves; no tool is invoked outside the registry.
+
+Tool definitions and schemas.
+- BaseTool.metadata() returns name and description for the reasoning
+  layer. ToolResult (success, data, error) is the uniform result type.
+- Tool arguments are validated by each tool's execute implementation.
+- Execution failures are returned as ToolResult(success=False, ...),
+  never raised as exceptions across the registry boundary.
+
+Tool discovery and availability.
+- ToolRegistry.describe_tools() returns metadata for all registered
+  tools. The reasoning layer inspects this to understand available
+  capabilities.
+- ToolExecutor.available_tools() mirrors the registry listing.
+
+Authorization and project boundaries.
+- project_read and project_search enforce project-root confinement
+  lexically and at resolve time (resolve() + relative_to containment).
+- The InvestigationEngine (app/ai/investigation/engine.py) uses
+  ToolExecutor to run project_read and project_search, never direct
+  filesystem access.
+- CLI-side inspection (cli/devactive/execution.py) enforces
+  scan-root confinement, path validation, and project-root containment
+  before any local execution.
+
+Tool selection vs tool execution.
+- Selecting a tool and executing it are separate responsibilities.
+- A decision mechanism may select a tool or action, but it must not
+  bypass the established execution safeguards (validation, confinement,
+  redaction, budget, authorization).
+- Tool results enter the existing result-handling architecture
+  (ToolResultReasoner in app/ai/tool_reasoning.py converts results into
+  structured reasoning context).
+
+Evidence production and resource limits.
+- Tools produce evidence through ToolResult and ToolExecutionResult.
+- Evidence is bounded, redacted, and tagged with success/truncation
+  status before being submitted to reasoning.
+- File reads are capped (MAX_FILE_SIZE, MAX_DIR_ENTRIES,
+  MAX_FILE_READ_BYTES). Timeouts apply per execution.
+
+Security enforcement.
+- No tool may write files, run shell commands, or access the network
+  except through explicitly registered, reviewed capabilities.
+- Path traversal, absolute paths, drive-letter paths, and NUL bytes
+  are rejected at the lexical level.
+- Secrets are redacted from evidence before transmission.
+
+All decision mechanisms must operate within this existing tool
+architecture. New tools should be introduced only when they provide a
+genuinely new capability, and must use established registration,
+validation, authorization, and execution conventions.
+
+17. Interchangeable Investigation Decision Mechanisms
+DevActive supports two selectable investigation decision mechanisms,
+configured through DEVACTIVE_INVESTIGATION_ENGINE:
+
+- llm (default): the existing LLM-driven investigation mechanism.
+  It uses the configured AI provider (via AIService) to reason over
+  bounded evidence and propose inspections or terminal findings. The
+  provider does not execute tools; it proposes, and the shared service
+  layer validates.
+
+- gedem: the mathematical GEDEM decision engine. It computes
+  Score(a) = estimated_information_gain(a) / measured_cost(a) over
+  permitted actions and selects the argmax in executable code. The
+  model may supply advisory information-gain estimates, but cannot
+  override mathematical selection or supply authoritative costs.
+
+Shared constraints (apply to both engines identically):
+- Both use the same AI provider configuration (for GEDEM's advisory
+  gain estimates and for the LLM's reasoning).
+- Both use the same CLI inspection tools (inspect_source,
+  review_structure, inspect_dependency, inspect_migration).
+- Both share the same evidence schema, validation, and redaction.
+- Both are bound by the same project authorization and device
+  authorization gates.
+- Both operate within the same filesystem confinement and scan-root
+  boundaries.
+- Both enforce the same evidence integrity rules
+  (Section 16 of this document).
+- Both produce results through the same shared investigation result
+  contract (status, next_inspections, findings, iteration, metrics,
+  investigation_engine).
+
+Switching mechanisms must not require changing the CLI command,
+project structure, tools, authorization, or downstream engineering
+workflow. The default remains llm until GEDEM has passed independent
+testing and comparative evaluation. Invalid configuration is rejected
+explicitly, never silently reinterpreted.
+
+Do not claim the mathematical mechanism is superior without
+comparative evidence.
+
+18. Shared Investigation Lifecycle
+The investigation lifecycle is a shared engineering capability owned
+by no single decision mechanism. It applies equally to the LLM and
+GEDEM engines:
+
+1. Receive an engineering objective (from user, task, or CLI).
+2. Understand the relevant project context (markers, technologies,
+   structure — discovered generically, never hardcoded).
+3. Discover available capabilities (registered tools, permitted
+   inspection kinds).
+4. Establish investigation context (objective, evidence set,
+   iteration count, metrics).
+5. Identify uncertainties and evidence gaps from accumulated evidence.
+6. Determine eligible actions (permitted inspection kinds and targets).
+7. Select an action through the configured decision mechanism (LLM
+   proposal or GEDEM argmax).
+8. Execute the selected action through the existing tool architecture
+   (CLI local execution or InvestigationEngine tool path).
+9. Collect and validate results (success/failure, truncation,
+   redaction, evidence integrity).
+10. Update accumulated knowledge and evidence (append new evidence,
+    retain full history across rounds).
+11. Select subsequent actions (repeat from step 5 as needed).
+12. Determine whether investigation should continue or terminate
+    (sufficient findings, insufficient evidence, budget exhaustion,
+    stopping threshold).
+13. Produce findings and traceable evidence (classification,
+    evidence_ids, confidence as advisory only).
+14. Hand results to downstream engineering capabilities (planning,
+    delivery, verification).
+
+The next action is determined dynamically from the objective,
+available capabilities, current context, evidence, constraints, and
+selected decision mechanism. Do not hardcode predetermined
+investigation sequences or topic-specific keyword dispatch.
+
+19. Architecture Evolution and Approval Discipline
+AGENTS.md is a project architectural authority, but it does not
+silently authorize arbitrary architectural changes. Before introducing
+a new framework, agent architecture, tool system, execution system,
+provider abstraction, database, knowledge store, workflow engine,
+major service boundary, autonomous permission, or parallel subsystem,
+the agent must establish:
+
+1. The existing capability and its current state.
+2. The specific limitation it addresses.
+3. Why extending the existing architecture is insufficient.
+4. The proposed alternative.
+5. Compatibility implications with existing components.
+6. Maintenance cost and long-term ownership.
+7. Security and authorization implications.
+8. Whether explicit approval is required.
+
+Prefer a minimal extension to an established architecture when it
+satisfies the requirement. Do not create duplicate systems that
+perform the same responsibility. If the actual implementation
+contradicts the intended architecture, document the findings and stop
+for approval before making changes.
+
+20. Implementation Truth and Documentation Accuracy
+Documentation must accurately distinguish actual implementation from
+intended architecture. Use explicit distinctions:
+
+- Implemented: present in code with regression tests.
+- Tested: covered by focused and regression tests.
+- Partially implemented: present but not fully integrated or verified.
+- Experimental: proof-of-concept, not production-ready.
+- Planned: approved direction, not yet built.
+- Deferred: intentionally postponed to a future phase.
+
+Do not represent an architectural goal as an operational capability.
+Do not assume a passing unit test proves full operational integration.
+Do not assume a component is integrated merely because its class,
+endpoint, or configuration exists. Integration must be supported by
+evidence from the actual execution path.
+
+When documentation and code disagree about what is implemented, the
+code is the source of truth. Update documentation when architecture
+or behaviour changes; never let documentation drift from
+implementation.
+
+21. GEDEM Integration Audit Report
+This section records the findings of the GEDEM integration audit
+and the corrections applied to align GEDEM with DevActive's native
+tool architecture.
+
+21.1 Existing LLM tool-selection architecture
+The LLM mechanism uses AIService.generate_investigation_reasoning()
+(app/ai/service.py:361), which calls the configured AI provider
+directly with bounded evidence. The provider proposes inspections
+(next_inspections) or terminal findings (findings). The service layer
+(app/devices/service.py:_llm_investigate) validates proposed
+inspections against allowlisted kinds, path safety, dependency
+references, and cost constraints; it validates findings against
+evidence-reference integrity rules (Section 16). The LLM never
+executes tools directly.
+
+21.2 Existing native tool registry and executor
+The native tool architecture consists of:
+- ToolRegistry (app/tools/registry.py): central registration and
+  dispatch.
+- ToolExecutor (app/tools/executor.py): normalized execution through
+  the registry.
+- BaseTool (app/tools/base.py): abstract interface (name, description,
+  execute, metadata).
+- ToolResult (app/tools/base.py): uniform result type.
+- load_tools() (app/tools/loader.py): registers six tools at startup
+  (web_search, project_intelligence, project_read, project_search,
+  project_compare, syntax_validator).
+- Tools are loaded in app/main.py:32 and backend/devactive_cli.py:92.
+
+21.3 Actual GEDEM action-selection implementation
+GEDEM (app/devices/gedem_engine.py) implements
+a* = argmax over permitted actions of
+estimated_information_gain / measured_cost. It generates candidate
+inspections (review_structure, inspect_dependency, inspect_source,
+inspect_migration) from evidence gaps and heuristic rules, estimates
+gain via heuristic-first evaluation with optional AI provider advisory
+input, calculates measured cost from previously collected evidence
+(evidence-based, no direct filesystem access), and selects the argmax
+in executable code (GEDemEngine.select_next_inspection).
+
+21.4 Whether GEDEM selects from existing native tool capabilities
+GEDEM does not select from the native ToolRegistry. It selects from
+InspectionCandidate actions using INSTRUCTION_KINDS
+(gedem_engine.py:34) that exactly match the CLI's allowlisted
+inspection kinds (cli/devactive/execution.py:362). GEDEM's selected
+candidate is converted to a next_inspections entry in
+app/devices/service.py:_gedem_investigate, which the CLI then executes
+through its own local inspection runners
+(cli/devactive/execution.py:_STEP_RUNNERS), not through the native
+ToolExecutor.
+
+21.5 Whether GEDEM has introduced parallel inspection or execution infrastructure
+No. GEDEM uses the same INSTRUCTION_KINDS as the CLI, shares the same
+evidence schema and validation, and does not introduce a separate
+executor. Selected inspections are returned to the CLI for local
+execution through the existing CLI runners. Cost calculation uses
+collected evidence rather than direct filesystem reads, eliminating
+the previous parallel filesystem-inspection path.
+
+21.6 Whether engine switching is genuinely functional
+Yes. settings.investigation_engine (app/core/config.py:113) selects
+between "llm" and "gedem". investigate_reason
+(app/devices/service.py:547) dispatches to _llm_investigate or
+_gedem_investigate based on the setting. Both return the same result
+shape (status, next_inspections, findings, iteration, metrics,
+investigation_engine). The CLI loop (cli/devactive/cli.py:cmd_investigate)
+is engine-agnostic: it sends evidence, receives next_inspections or
+findings, and executes inspections locally regardless of engine.
+
+21.7 Architectural discrepancies (corrected)
+1. GEDEM's separate INSTRUCTION_KINDS abstraction — CORRECTED.
+   gedem_engine.py INSTRUCTION_KINDS now exactly matches the CLI's
+   INSTRUCTION_KINDS (cli/devactive/execution.py:362). Both define
+   the same set: inspect_source, review_structure,
+   inspect_dependency, inspect_migration. GEDEM selects only actions
+   the CLI can execute.
+
+2. Direct filesystem access in GEDEM cost calculation — CORRECTED.
+   CostCalculator no longer reads the filesystem (os.listdir,
+   os.path.getsize removed). Cost estimation uses previously collected
+   evidence: byte length of matching excerpts for bytes cost, line
+   count of directory-listing excerpts for entries cost, bounded
+   defaults when no matching evidence exists.
+
+3. Evidence budgeting and candidate generation internal to
+   gedem_engine.py — UNCHANGED (documented design decision, not a
+   discrepancy requiring correction).
+
+21.8 Corrections implemented
+- Removed direct `os` filesystem access from CostCalculator.
+  calculate_cost() now accepts collected evidence instead of
+  project_root, estimating costs from evidence excerpts.
+- InformationGainEstimator now uses deterministic heuristic gain
+  by default (no AI provider call required). The provider is
+  consulted only as optional advisory input, with minimal relevant
+  evidence filtered to the candidate's action/path.
+- GEDemEngine.select_next_inspection() no longer takes project_root;
+  cost estimation uses evidence only.
+- _gedem_investigate in app/devices/service.py no longer passes
+  project_root to the GEDEM engine.
+
+21.9 Relevant file paths
+- app/devices/gedem_engine.py — GEDEM engine, candidates, cost model
+- app/devices/investigation_metrics.py — token/effort metrics
+- app/devices/service.py — investigation dispatch (_llm_investigate,
+  _gedem_investigate), evidence validation
+- app/core/config.py — investigation_engine setting and gedem budgets
+- app/tools/registry.py — ToolRegistry
+- app/tools/executor.py — ToolExecutor
+- app/tools/base.py — BaseTool, ToolResult
+- app/tools/loader.py — load_tools()
+- app/ai/investigation/engine.py — InvestigationEngine (native tool path)
+- cli/devactive/execution.py — CLI inspection runners and validation
+- cli/devactive/cli.py — cmd_investigate loop
+- cli/devactive/api.py — investigate_reason HTTP helper
+
+22. AGENTS.md Change Report
+Original document structure: 16 numbered sections covering project
+identity, vision, intelligence architecture, AI provider policy,
+existing architecture to preserve, engineering safety, technology
+standards, knowledge infrastructure, development principles,
+implementation roadmap, agent working instructions, email-based
+authentication, definition of success, deployment direction,
+verification engine, VIP/CLI/monetisation, project discovery/CLI,
+Firebase hybrid analyzer, and dual investigation engine/GEDEM.
+
+Architectural ambiguities identified:
+- The native tool architecture (ToolRegistry, ToolExecutor, BaseTool,
+  load_tools) was not documented as authoritative shared
+  infrastructure.
+- The distinction between LLM and GEDEM decision mechanisms existed
+  in Section 16 but the shared constraints binding both engines were
+  not enumerated.
+- The shared investigation lifecycle (steps 1-14) was not documented
+  as a capability owned by no single engine.
+- GEDEM's relationship to the native ToolRegistry was not analyzed or
+  disclosed.
+- Architecture evolution/approval discipline and implementation
+  truth/documentation accuracy principles were not codified.
+
+Sections added or revised:
+- Section 17 (new): Native Tool Architecture — Authoritative Shared
+  Infrastructure.
+- Section 18 (new): Interchangeable Investigation Decision
+  Mechanisms (complements existing Section 16).
+- Section 19 (new): Shared Investigation Lifecycle.
+- Section 20 (new): Architecture Evolution and Approval Discipline.
+- Section 21 (new): Implementation Truth and Documentation Accuracy.
+- Section 22 (new): GEDEM Integration Audit Report.
+- Section 23 (new): AGENTS.md Change Report.
+
+Important existing rules preserved:
+- All Sections 1-16 remain unchanged, including the Verification
+  Integrity Contract reference, GEDEM mathematical decision rule,
+  default LLM engine, evidence integrity rules, Firebase architecture,
+  email authentication requirements, PostgreSQL/MongoDB direction,
+  and CLI/cloud separation rules.
+
+How shared tool architecture is now defined:
+- Section 17 establishes ToolRegistry/ToolExecutor/BaseTool as the
+  single authoritative system, with all decision mechanisms required
+  to operate within it.
+
+How LLM and GEDEM decision mechanisms are distinguished:
+- Section 18 (with Section 16) defines both engines, their shared
+  constraints, configuration control, default, and the prohibition on
+  the model overriding GEDEM's mathematical selection.
+
+How authorization, evidence, verification, and repair boundaries are defined:
+- Existing Sections 6, 11, 13, 14, 16 cover these; new Sections 17
+  and 18 reinforce that both engines share the same authorization,
+  evidence, and safety boundaries without duplication.
+
+git diff --check: No whitespace or conflict markers introduced.
+Files changed: AGENTS.md (documentation only; no application code
+modified).

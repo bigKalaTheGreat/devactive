@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -100,6 +101,48 @@ class Settings(BaseSettings):
     agent_publish_enabled: bool = False
     agent_max_correction_attempts: int = 3
     agent_correction_budget_seconds: int = 1800
+
+    # ------------------------------------------------------------------
+    # Investigation Engine — LLM-driven vs GEDEM mathematical decision
+    # ------------------------------------------------------------------
+    # Controls which engine drives standalone `devactive investigate`.
+    # "llm"   — existing LLM-driven reasoning (provider proposes inspections)
+    # "gedem" — mathematical decision engine (executable code computes
+    #           Score(a) = estimated_information_gain / measured_cost and
+    #           selects argmax)
+    investigation_engine: str = Field(
+        "llm",
+        validation_alias=AliasChoices(
+            "DEVACTIVE_INVESTIGATION_ENGINE",
+            "INVESTIGATION_ENGINE",
+        ),
+    )
+
+    # Maximum expected information gain per inspection (normalized 0-1).
+    gedem_max_info_gain: float = 1.0
+
+    # Cost weights for measured inspection cost factors.
+    gedem_cost_weight_bytes: float = 0.4
+    gedem_cost_weight_entries: float = 0.3
+    gedem_cost_weight_tokens: float = 0.3
+
+    # Stopping thresholds for GEDEM.
+    gedem_min_info_gain_threshold: float = 0.05
+    gedem_max_iterations: int = 10
+    gedem_max_provider_calls: int = 10
+    gedem_max_evidence_items: int = 50
+    gedem_max_evidence_payload_bytes: int = 50_000
+
+    @field_validator("investigation_engine")
+    @classmethod
+    def _validate_investigation_engine(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ("llm", "gedem"):
+            raise ValueError(
+                f"Invalid investigation_engine '{value}'. "
+                "Valid values: 'llm', 'gedem'."
+            )
+        return normalized
 
     model_config = SettingsConfigDict(
         env_file=str(Path(__file__).resolve().parents[2] / ".env"),

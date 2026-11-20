@@ -140,7 +140,7 @@ class ReviewResponse(BaseModel):
     status: str
     decision: str | None
     comment: str | None
-    evidence_refs: list | None
+    evidence_refs: dict | list | None
     created_at: datetime
     decided_at: datetime | None
 

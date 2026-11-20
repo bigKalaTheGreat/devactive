@@ -36,6 +36,7 @@ class ReviewService:
         requester_id: int,
         evaluation_id: int | None = None,
         comment: str | None = None,
+        evidence_refs: dict | None = None,
     ) -> HumanReview:
         existing = await db.execute(
             select(HumanReview)
@@ -56,6 +57,7 @@ class ReviewService:
             requested_by_user_id=requester_id,
             status="pending",
             comment=(comment or "")[:4000] or None,
+            evidence_refs=evidence_refs,
         )
         db.add(review)
         await db.commit()
