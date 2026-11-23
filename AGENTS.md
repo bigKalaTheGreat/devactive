@@ -912,6 +912,16 @@ authentication, definition of success, deployment direction,
 verification engine, VIP/CLI/monetisation, project discovery/CLI,
 Firebase hybrid analyzer, and dual investigation engine/GEDEM.
 
+22. AGENTS.md Change Report
+Original document structure: 16 numbered sections covering project
+identity, vision, intelligence architecture, AI provider policy,
+existing architecture to preserve, engineering safety, technology
+standards, knowledge infrastructure, development principles,
+implementation roadmap, agent working instructions, email-based
+authentication, definition of success, deployment direction,
+verification engine, VIP/CLI/monetisation, project discovery/CLI,
+Firebase hybrid analyzer, and dual investigation engine/GEDEM.
+
 Architectural ambiguities identified:
 - The native tool architecture (ToolRegistry, ToolExecutor, BaseTool,
   load_tools) was not documented as authoritative shared
@@ -934,8 +944,9 @@ Sections added or revised:
 - Section 19 (new): Shared Investigation Lifecycle.
 - Section 20 (new): Architecture Evolution and Approval Discipline.
 - Section 21 (new): Implementation Truth and Documentation Accuracy.
-- Section 22 (new): GEDEM Integration Audit Report.
-- Section 23 (new): AGENTS.md Change Report.
+- Section 21 (new): GEDEM Integration Audit Report.
+- Section 22 (new): AGENTS.md Change Report.
+- Section 23 (new): Progressive Correction Integrity Rules.
 
 Important existing rules preserved:
 - All Sections 1-16 remain unchanged, including the Verification
@@ -962,3 +973,89 @@ How authorization, evidence, verification, and repair boundaries are defined:
 git diff --check: No whitespace or conflict markers introduced.
 Files changed: AGENTS.md (documentation only; no application code
 modified).
+
+23. Progressive Correction Integrity Rules
+DevActive supports progressive correction: when an executed repair
+fails independent verification, a subsequent correction cycle may
+propose a different repair strategy rather than blindly repeating the
+same failed modification. This section establishes permanent integrity
+rules for that lifecycle. It does not change the Verification Integrity
+Contract, existing authorization safeguards, evidence integrity rules,
+attempt limits, or the phased roadmap.
+
+Failed repairs must not be blindly repeated.
+- When a correction executes but independent verification remains
+  unresolved, the next cycle must re-investigate the current project
+  state before proposing a new repair.
+- Unresolved failures should trigger fresh investigation to inform
+  subsequent repair strategies, not repetition of the same modification.
+
+Repair identity represents the actual proposed modification.
+- Repair identity must capture the actual proposed modification
+  (operation type, target path, source hash, proposed content hash),
+  not merely the criterion, filename, or AI-generated explanation.
+- Same-file modifications are not automatically duplicates.
+- Different-file modifications are not automatically new strategies.
+- Materially different changes to the same file may justify a new repair
+  only when repair identity evidence supports it.
+
+Only actually executed repairs count as previous attempts.
+- A repair counts as a previous attempt only when it was actually
+  executed (a correction attempt exists and reached execution).
+- Proposed, pending approval, rejected, blocked, or never-executed
+  repairs must not be treated as failed executions and must not block a
+  new repair strategy on that basis alone.
+
+Execution history, rollback status, and verification outcomes remain distinguishable.
+- CorrectionRun stop reasons (verified, retry_limit_reached,
+  budget_exhausted, human_review_required, cannot_proceed,
+  execution_failed, completed_unresolved, duplicate_repair,
+  approval_required) must remain distinct and interpretable.
+- Rollback status and independent verification outcomes must be
+  preserved and distinguishable; no history row may be overwritten.
+
+Human approval binds to the exact repair proposal.
+- Approval must bind to the exact repair proposal (plan fingerprint).
+- Any material change to the proposed modification invalidates previous
+  approval and requires fresh review by a reviewer different from the
+  requester.
+- Approval does not bypass attempt limits, budgets, or duplicate
+  detection.
+
+Progressive correction respects attempt limits, execution budgets, and terminal conditions.
+- Every correction cycle consumes attempt budget or stops at a terminal
+  condition. Infinite retry is impossible by construction.
+- Attempt limits, execution budgets, and terminal stops must not be
+  weakened or bypassed to obtain a passing result.
+
+All repairs use existing supervised execution safeguards.
+- Repairs must execute through the existing supervised execution path
+  (AgentExecutor through run_supervised, project-root confinement,
+  timeouts, secret redaction, publishing disabled by default).
+- No parallel execution infrastructure may be introduced for repairs.
+
+Repair success is established through independent verification.
+- Repair success must be established by the independent Verification
+  Engine producing a VERIFIED evaluation, not by agent claims or
+  execution output alone.
+- Agent assertions, confidence, or explanations are not proof of
+  successful repair.
+
+Approved requirements, verification criteria, evidence integrity, and
+verification policies must never be weakened.
+- No change to authoritative requirements, criterion meaning,
+  verification policy, thresholds, evidence rules, or evaluation
+  behavior may be made to obtain a passing result.
+- Frozen (approved) criteria remain immutable.
+
+Reuse existing evidence; avoid redundant infrastructure.
+- Reuse existing fingerprints, proposal validation, execution records,
+  and journal evidence where reliable.
+- Do not introduce redundant fingerprinting or duplicate-detection
+  infrastructure parallel to the existing correction lifecycle.
+
+When evidence is insufficient, fail safely.
+- When repair identity or execution evidence is insufficient to
+  determine whether a repair is new, executed, or successful, the
+  cycle must fail safely rather than assume the repair is new,
+  executed, or successful.

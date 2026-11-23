@@ -400,14 +400,28 @@ class LifecycleController:
                 findings[:20]
             )
             for item in investigated:
+                if not hasattr(item, "finding"):
+                    engine_results.append({"raw": str(item)[:2000]})
+                    continue
                 engine_results.append(
                     {
                         "finding": item.finding,
-                        "summary": item.summary,
-                        "severity": item.severity,
+                        "classification": getattr(
+                            item, "classification", None
+                        ),
+                        "confidence": getattr(item, "confidence", None),
+                        "evidence": [
+                            {
+                                "tool": evidence.tool,
+                                "success": bool(evidence.success),
+                                "error": evidence.error,
+                            }
+                            for evidence in getattr(
+                                item, "evidence", []
+                            )
+                            or []
+                        ],
                     }
-                    if hasattr(item, "finding")
-                    else {"raw": str(item)[:2000]}
                 )
         except Exception as exc:
             engine_error = f"{type(exc).__name__}: {exc}"

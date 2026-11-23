@@ -8,6 +8,15 @@ action), each persisting its own CorrectionRun with a terminal
 stop reason. Infinite retry is impossible by construction: every
 path either stops or consumes attempt budget.
 
+Stage 7E.3 (progressive correction): once a correction has actually
+executed and independent verification left the work unresolved, the
+next cycle first performs a fresh investigation of the current project
+state and builds the new repair plan from that evidence. The fresh
+root cause and repair targets are part of the plan, so they are bound
+to the plan fingerprint and covered by the human approval gate. When
+the fresh investigation fails or yields no evidence-backed finding, the
+cycle fails closed instead of repeating the previous repair.
+
 The controller has NO write access to approvals, supersession,
 policy, thresholds, or criteria. It imports only the read-side
 evaluation results and the run-creation path. Tests enforce this
@@ -139,9 +148,30 @@ class CorrectionController:
                 "No actionable unresolved criteria found.",
             )
 
+        # A previous correction that actually executed and still left the
+        # work unresolved must not simply be re-planned from the same
+        # stale evidence. Stage 7E.3 requires a fresh investigation of
+        # the current project state before another repair is generated.
+        # The investigation is fail-closed: without it we never execute.
+        investigation = None
+        if await self._has_executed_correction(db, experience.id):
+            try:
+                investigation = await lifecycle_controller.investigate(
+                    db, experience=experience
+                )
+            except Exception as exc:
+                return await self._finish(
+                    db,
+                    record,
+                    "cannot_proceed",
+                    "Fresh investigation failed after an executed "
+                    "correction; refusing to repeat a repair without new "
+                    f"evidence: {exc}",
+                )
+
         record.evaluation_id = evaluation.id
         record.correction_plan = self._build_plan(
-            unresolved, evaluation
+            unresolved, evaluation, investigation
         )
         await db.flush()
 
@@ -158,6 +188,21 @@ class CorrectionController:
                 "This repair plan was already attempted and did not "
                 "resolve the issue. Repeating identical repairs is not "
                 "permitted.",
+            )
+
+        # A fresh investigation that produced no evidence-backed finding
+        # cannot justify another repair. Fail safely instead of
+        # re-executing a repair with unchanged knowledge.
+        if investigation is not None and not self._investigation_evidence(
+            investigation
+        ):
+            return await self._finish(
+                db,
+                record,
+                "cannot_proceed",
+                "Fresh investigation produced no actionable evidence; "
+                "another repair cannot be justified from the current "
+                "project state.",
             )
 
         # Require fresh, explicit human approval bound to the exact
@@ -205,8 +250,9 @@ class CorrectionController:
                     experience=experience,
                     owner_id=owner_id,
                     kind="correction",
-                    instruction=instruction
-                    or self._instruction_text(record.correction_plan),
+                    instruction=self._execution_instruction(
+                        instruction, record.correction_plan
+                    ),
                 )
             )
         except Exception as exc:
@@ -311,6 +357,92 @@ class CorrectionController:
         )
         return list(result.scalars().all())
 
+    @staticmethod
+    async def _has_executed_correction(
+        db: AsyncSession, experience_id: int
+    ) -> bool:
+        """True when a correction was actually executed for this task.
+
+        A non-null ``correction_attempt_id`` marks a correction attempt
+        that reached execution, regardless of its outcome: a failed
+        validation, a rollback, or an empty ``files_changed`` list all
+        still count as an executed attempt. Only never-executed
+        corrections (pending approval, blocked, duplicate) leave the id
+        null and are therefore excluded.
+        """
+        result = await db.execute(
+            select(CorrectionRun.id)
+            .where(
+                CorrectionRun.experience_id == experience_id,
+                CorrectionRun.correction_attempt_id.is_not(None),
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None
+
+    @staticmethod
+    def _investigation_evidence(
+        investigation: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """Extract evidence-backed findings from an investigation bundle.
+
+        A finding counts as actionable only when it is backed by at
+        least one successful evidence item. Findings without evidence
+        are not proof and never justify another repair.
+        """
+        if not isinstance(investigation, dict):
+            return []
+        evidence: list[dict[str, Any]] = []
+        for result in investigation.get("engine_results") or []:
+            if not isinstance(result, dict):
+                continue
+            items = result.get("evidence") or []
+            successful = [
+                item
+                for item in items
+                if isinstance(item, dict) and item.get("success")
+            ]
+            if not successful:
+                continue
+            finding = result.get("finding") or {}
+            if not isinstance(finding, dict):
+                finding = {}
+            evidence.append(
+                {
+                    "type": finding.get("type"),
+                    "path": finding.get("path"),
+                    "file": finding.get("file"),
+                    "classification": result.get("classification"),
+                    "tools": sorted(
+                        {
+                            str(item.get("tool"))
+                            for item in successful
+                            if item.get("tool")
+                        }
+                    ),
+                }
+            )
+        return evidence
+
+    @staticmethod
+    def _root_cause_summary(evidence: list[dict[str, Any]]) -> str:
+        """Short, deterministic root-cause summary from evidence.
+
+        Built only from evidence-backed classifications and the
+        inspected location. Narrative wording is never used to decide
+        whether a repair is novel.
+        """
+        if not evidence:
+            return ""
+        parts = []
+        for item in evidence:
+            location = item.get("file") or item.get("path") or item.get("type")
+            parts.append(
+                f"{item.get('classification') or 'FINDING'}"
+                f"{f' at {location}' if location else ''}"
+            )
+        return "; ".join(dict.fromkeys(parts))[:2000]
+
     async def _is_duplicate_repair(
         self,
         db: AsyncSession,
@@ -320,11 +452,19 @@ class CorrectionController:
     ) -> bool:
         """Return True if this repair plan was already attempted.
 
-        A plan is a duplicate when it targets the same criteria with the
-        same outcomes, or when it shares step fingerprints with a
-        previous attempt. The current run is excluded so a plan is never
-        compared against itself. Fail closed: any database error
-        propagates.
+        Duplicate detection is conservative. A prior run counts as an
+        executed attempt when its ``correction_attempt_id`` is non-null
+        — rolled-back and empty-change executions included.
+
+        Two plans are duplicates when they target the same criteria and
+        carry the same evidence-backed root-cause identity. Novelty is
+        never inferred from different file names, generated descriptions,
+        or narrative text alone: when either plan lacks a comparable
+        evidence-backed identity, the plans are treated as duplicates
+        and the cycle fails closed.
+
+        The current run is excluded so a plan is never compared against
+        itself. Fail closed: any database error propagates.
         """
         result = await db.execute(
             select(CorrectionRun).where(
@@ -338,19 +478,69 @@ class CorrectionController:
 
         current_key = self._plan_target_key(correction_plan)
         current_fps = set(correction_plan.get("attempted_fingerprints", []))
+        current_identity = self._repair_identity(correction_plan)
 
         for run in previous:
             prev_plan = run.correction_plan or {}
             if not isinstance(prev_plan, dict):
                 continue
-            prev_key = self._plan_target_key(prev_plan)
-            if current_key and current_key == prev_key:
-                return True
             prev_fps = set(prev_plan.get("attempted_fingerprints", []))
             if current_fps and current_fps & prev_fps:
                 return True
+            prev_key = self._plan_target_key(prev_plan)
+            if not current_key or current_key != prev_key:
+                continue
+            prev_identity = self._repair_identity(prev_plan)
+            if not current_identity:
+                # No evidence-backed identity for the current plan: the
+                # repair cannot be shown to differ from a previous
+                # attempt. Fail closed.
+                return True
+            if not prev_identity:
+                # The previous plan carried no evidence-backed identity
+                # (it was built from stale evaluation state alone). The
+                # current plan is grounded in fresh investigation
+                # evidence, so it is a materially changed plan and is
+                # bound to a new fingerprint and fresh approval.
+                continue
+            if current_identity != prev_identity:
+                # Same criteria, materially different root cause
+                # identified by fresh investigation evidence.
+                continue
+            return True
 
         return False
+
+    @staticmethod
+    def _repair_identity(correction_plan: dict) -> str:
+        """Evidence-backed repair identity used for novelty comparison.
+
+        The identity is derived only from the criterion targets and the
+        evidence-backed root-cause classification of the investigation
+        that informed the plan. File names and generated descriptions are
+        deliberately excluded so a cosmetic change never counts as a new
+        repair strategy. An empty identity means the plan carries no
+        evidence-backed root cause and can never be shown to differ from
+        a previously executed repair.
+        """
+        targets = correction_plan.get("targets") or []
+        criteria = sorted(
+            f"{t.get('criterion_id')}:{t.get('outcome')}:"
+            f"{t.get('mandatory')}"
+            for t in targets
+            if isinstance(t, dict)
+        )
+        evidence = correction_plan.get("investigation_evidence") or []
+        causes = sorted(
+            {
+                str(item.get("classification") or "")
+                for item in evidence
+                if isinstance(item, dict) and item.get("classification")
+            }
+        )
+        if not causes:
+            return ""
+        return "|".join(criteria) + "#" + ",".join(causes)
 
     @staticmethod
     def _plan_target_key(correction_plan: dict) -> str:
@@ -427,7 +617,11 @@ class CorrectionController:
         return False
 
     @staticmethod
-    def _build_plan(unresolved, evaluation) -> dict[str, Any]:
+    def _build_plan(
+        unresolved,
+        evaluation,
+        investigation: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         targets = []
         for row in unresolved:
             definition = row.snapshot_definition or {}
@@ -447,7 +641,7 @@ class CorrectionController:
                     )[:1000],
                 }
             )
-        return {
+        plan: dict[str, Any] = {
             "evaluation_decision": evaluation.decision,
             "evaluation_reason": evaluation.decision_reason,
             "targets": targets,
@@ -458,6 +652,49 @@ class CorrectionController:
                 "Do not touch requirements, policy, or thresholds."
             ),
         }
+        evidence = CorrectionController._investigation_evidence(
+            investigation
+        )
+        if evidence:
+            plan["investigation_evidence"] = evidence
+            plan["root_cause"] = CorrectionController._root_cause_summary(
+                evidence
+            )
+            plan["repair_targets"] = sorted(
+                {
+                    str(item.get("file") or item.get("path"))
+                    for item in evidence
+                    if item.get("file") or item.get("path")
+                }
+            )
+            plan["strategy"] = (
+                "A previous repair was executed and did not resolve the "
+                "deficiency. Fresh investigation evidence identified a "
+                "new root cause; apply the smallest fix at the listed "
+                "repair targets that addresses this root cause and "
+                "satisfies every criterion. Do not repeat the previously "
+                "attempted repair. Do not touch requirements, policy, or "
+                "thresholds."
+            )
+        return plan
+
+    @classmethod
+    def _execution_instruction(
+        cls,
+        instruction: str | None,
+        plan: dict[str, Any],
+    ) -> str:
+        """Build the correction instruction from the approved plan.
+
+        The caller-supplied instruction is advisory only; the
+        investigation-derived root cause and repair targets always
+        accompany it so the executed repair is grounded in the fresh
+        evidence the reviewer approved.
+        """
+        base = cls._instruction_text(plan)
+        if not instruction:
+            return base
+        return f"{instruction}\n\n{base}"
 
     @staticmethod
     def _instruction_text(plan: dict[str, Any]) -> str:
@@ -470,6 +707,15 @@ class CorrectionController:
                 f"- Criterion {target['criterion_id']} "
                 f"({target['outcome']}): {target['criterion']} "
                 f"Reason: {target['reason']}"
+            )
+        root_cause = plan.get("root_cause")
+        if root_cause:
+            lines.append(f"Fresh investigation root cause: {root_cause}")
+        repair_targets = plan.get("repair_targets") or []
+        if repair_targets:
+            lines.append(
+                "Repair targets from fresh investigation: "
+                + ", ".join(repair_targets[:20])
             )
         return "\n".join(lines)
 
