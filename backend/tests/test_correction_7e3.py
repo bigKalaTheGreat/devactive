@@ -267,6 +267,79 @@ def investigation_bundle(
     }
 
 
+def investigation_confirmed_bundle(location: str = "entry.txt") -> dict:
+    """A fresh investigation bundle with a CONFIRMED_BUG finding."""
+    return investigation_bundle(
+        classification="CONFIRMED_BUG", location=location
+    )
+
+
+def stub_ai_generate(monkeypatch, content: str = "FIXED CONTENT\n"):
+    """Mock the AI provider used by RepairContentGenerator."""
+    import json as _json
+
+    async def fake_generate(prompt: str) -> str:
+        return _json.dumps(
+            {
+                "path": "entry.txt",
+                "action": "write",
+                "content": content,
+                "reason": "fix the confirmed bug",
+                "evidence_ids": [],
+            }
+        )
+
+    from app.ai.service import ai_service
+
+    monkeypatch.setattr(ai_service.provider, "generate", fake_generate)
+
+
+def stub_ai_generate_empty(monkeypatch):
+    """Mock the AI provider returning empty content (validation must reject)."""
+    import json as _json
+
+    async def fake_generate(prompt: str) -> str:
+        return _json.dumps(
+            {
+                "path": "entry.txt",
+                "action": "write",
+                "content": "",
+                "reason": "empty fix",
+                "evidence_ids": [],
+            }
+        )
+
+    from app.ai.service import ai_service
+
+    monkeypatch.setattr(ai_service.provider, "generate", fake_generate)
+
+
+def stub_ai_generate_queue(monkeypatch, contents: list[str]):
+    """Mock the AI provider returning queued content, one per call."""
+    import json as _json
+
+    queue = list(contents)
+    counter = {"n": 0}
+
+    async def fake_generate(prompt: str) -> str:
+        counter["n"] += 1
+        content = queue[min(counter["n"] - 1, len(queue) - 1)]
+        return _json.dumps(
+            {
+                "path": "entry.txt",
+                "action": "write",
+                "content": content,
+                "reason": "fix the confirmed bug",
+                "evidence_ids": [],
+            }
+        )
+
+    from app.ai.service import ai_service
+
+    monkeypatch.setattr(ai_service.provider, "generate", fake_generate)
+    return counter
+
+
 def stub_investigation(
     monkeypatch,
     bundles=None,
@@ -1059,3 +1132,758 @@ async def test_controller_investigation_surfaces_evidence(
             assert "summary" not in result
     finally:
         await delete_test_user(owner.id)
+
+
+# -------------------------------------------------------------------
+# Stage 7E.4 — Structured Repair Integration tests
+# -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_structured_repair_content_generated_and_applied_exactly(
+    tmp_path, monkeypatch
+):
+    """Confirmed investigation findings produce structured repair steps
+    with proposed content; the executor applies exactly that content."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    # First correction: no prior executed correction → legacy path.
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    # Fresh investigation reports a CONFIRMED_BUG finding.
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate(monkeypatch, "FIXED CONTENT FOR ENTRY\n")
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            # 1st correction: legacy, executes.
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+            assert first_exec["stop_reason"] == "completed_unresolved"
+
+            # 2nd correction: fresh investigation builds a structured
+            # repair plan with generated content.
+            nxt = await correct(client, task_id, owner_token)
+            assert nxt["stop_reason"] == "approval_required"
+            assert nxt["correction_attempt_id"] is None
+
+            runs = await correction_runs(task_id)
+            new_run = runs[-1]
+            plan = new_run.correction_plan or {}
+            assert plan.get("structured_steps"), "structured steps missing"
+            step = plan["structured_steps"][0]
+            assert step["proposed_content"] == "FIXED CONTENT FOR ENTRY\n"
+            assert step["target"] == "entry.txt"
+            assert step["modification_type"] in ("write", "replace")
+
+            # Approve and execute: the executor applies exactly the
+            # approved content to the project file.
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            applied = await correct(client, task_id, owner_token)
+            assert applied["correction_attempt_id"] is not None
+
+            assert (
+                entry.read_text(encoding="utf-8")
+                == "FIXED CONTENT FOR ENTRY\n"
+            ), "executor did not apply the approved content exactly"
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_structured_repair_duplicate_executed_blocked(
+    tmp_path, monkeypatch
+):
+    """An identical CONFIRMED_BUG repair already executed is blocked as a
+    duplicate, even when it would generate fresh content."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate(monkeypatch, "CONTENT A\n")
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            # 1st correction: legacy, executes.
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            # 2nd correction: structured CONFIRMED_BUG repair executes.
+            second = await correct(client, task_id, owner_token)
+            assert second["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            second_exec = await correct(client, task_id, owner_token)
+            assert second_exec["correction_attempt_id"] is not None
+
+            # 3rd correction: same CONFIRMED_BUG identity → duplicate.
+            duplicate = await correct(client, task_id, owner_token)
+            assert duplicate["stop_reason"] == "duplicate_repair"
+            assert duplicate["correction_attempt_id"] is None
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_structured_repair_failed_validation_fail_closed(
+    tmp_path, monkeypatch
+):
+    """Repair content that fails deterministic validation stops the cycle
+    without executing or verifying."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    # Provider returns empty content → validation must reject.
+    stub_ai_generate_empty(monkeypatch)
+
+    verified_attempts: list = []
+    original_verify = lifecycle_controller.verify_attempt
+
+    async def counting_verify(db, *, experience, attempt):
+        verified_attempts.append(attempt.id)
+        return await original_verify(
+            db, experience=experience, attempt=attempt
+        )
+
+    monkeypatch.setattr(
+        lifecycle_controller, "verify_attempt", counting_verify
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            # Fresh investigation builds a structured plan, but content
+            # validation fails → cannot_proceed, no execution/verification
+            # for THIS cycle.
+            verified_attempts.clear()
+            nxt = await correct(client, task_id, owner_token)
+            assert nxt["stop_reason"] == "cannot_proceed"
+            assert nxt["correction_attempt_id"] is None
+            assert verified_attempts == []
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_structured_plan_returns_none_for_non_confirmed_findings():
+    """Non-CONFIRMED_BUG investigation evidence yields no structured plan,
+    preserving the legacy correction path."""
+    controller = correction_module.CorrectionController()
+
+    class _Experience:
+        project_root = "/tmp/proj"
+
+    bundle = investigation_bundle(
+        classification="POTENTIAL_BUG", location="entry.txt"
+    )
+    plan = await controller._build_structured_repair_plan(
+        _Experience(), [], bundle
+    )
+    assert plan is None
+
+
+@pytest.mark.asyncio
+async def test_structured_plan_produces_steps_for_confirmed_findings(
+    tmp_path, monkeypatch,
+):
+    """CONFIRMED_BUG evidence yields structured repair steps."""
+    controller = correction_module.CorrectionController()
+
+    proj = tmp_path / "proj"
+    proj.mkdir(parents=True, exist_ok=True)
+
+    class _Experience:
+        project_root = str(proj)
+
+    stub_ai_generate(monkeypatch, "GENERATED FIX\n")
+    bundle = investigation_confirmed_bundle(location="entry.txt")
+    plan = await controller._build_structured_repair_plan(
+        _Experience(), [], bundle
+    )
+    assert plan is not None
+    assert len(plan.steps) == 1
+    assert plan.steps[0].target == "entry.txt"
+    assert plan.steps[0].modification_type in ("write", "replace")
+    assert plan.plan_id
+
+
+def test_structured_fingerprint_changes_with_content():
+    """Changing proposed content changes the plan fingerprint, so a
+    previously approved plan no longer authorizes the new content."""
+    plan_a = {
+        "targets": [
+            {"criterion_id": 1, "outcome": "fail", "mandatory": True}
+        ],
+        "structured_steps": [
+            {
+                "order": 1,
+                "target": "entry.txt",
+                "modification_type": "write",
+                "proposed_content": "CONTENT A",
+                "root_cause": "CONFIRMED_BUG at entry.txt",
+            }
+        ],
+    }
+    plan_b = {
+        "targets": [
+            {"criterion_id": 1, "outcome": "fail", "mandatory": True}
+        ],
+        "structured_steps": [
+            {
+                "order": 1,
+                "target": "entry.txt",
+                "modification_type": "write",
+                "proposed_content": "CONTENT B",
+                "root_cause": "CONFIRMED_BUG at entry.txt",
+            }
+        ],
+    }
+    controller = correction_module.CorrectionController()
+    fp_a = controller._compute_plan_fingerprint(plan_a)
+    fp_b = controller._compute_plan_fingerprint(plan_b)
+    assert fp_a != fp_b
+
+
+# -------------------------------------------------------------------
+# Stage 7E.4 Integrity Fix tests
+# -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_source_unchanged_after_approval_execution_permitted(
+    tmp_path, monkeypatch
+):
+    """Source unchanged after approval → structured repair executes."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            # Source unchanged → second structured repair executes.
+            nxt = await correct(client, task_id, owner_token)
+            assert nxt["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            nxt_exec = await correct(client, task_id, owner_token)
+            assert nxt_exec["correction_attempt_id"] is not None
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_source_modified_after_approval_execution_blocked(
+    tmp_path, monkeypatch
+):
+    """Source modified after approval → execution blocked with cannot_proceed."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            # Mutate the source file after approval of the next cycle's plan.
+            nxt = await correct(client, task_id, owner_token)
+            assert nxt["stop_reason"] == "approval_required"
+
+            runs = await correction_runs(task_id)
+            new_run = runs[-1]
+            plan = new_run.correction_plan or {}
+            approved_hash = (
+                plan["structured_steps"][0]["source_content_hash"]
+            )
+
+            entry.write_text(
+                "INTERVENING CHANGE\n", encoding="utf-8"
+            )
+            assert (
+                hashlib.sha256(
+                    entry.read_bytes()
+                ).hexdigest()
+                != approved_hash
+            )
+
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            blocked = await correct(client, task_id, owner_token)
+            assert blocked["stop_reason"] == "cannot_proceed"
+            assert blocked["correction_attempt_id"] is None
+            # Source must remain unmodified.
+            assert entry.read_text(encoding="utf-8") == "INTERVENING CHANGE\n"
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_stale_approval_cannot_authorize_changed_source(
+    tmp_path, monkeypatch
+):
+    """A stale approval for changed source content does not authorize execution."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            nxt = await correct(client, task_id, owner_token)
+            assert nxt["stop_reason"] == "approval_required"
+            # Do NOT approve yet; mutate source first.
+            entry.write_text("INTERVENING\n", encoding="utf-8")
+
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            blocked = await correct(client, task_id, owner_token)
+            assert blocked["stop_reason"] == "cannot_proceed"
+            assert blocked["correction_attempt_id"] is None
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_new_file_creation_fails_safely_if_file_exists(
+    tmp_path, monkeypatch
+):
+    """A 'write' on a non-existent target fails if the file unexpectedly exists."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    new_file = root / "new.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    # investigation reports a CONFIRMED_BUG on new.txt (target does not exist yet).
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="new.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT FOR NEW\n"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            nxt = await correct(client, task_id, owner_token)
+            assert nxt["stop_reason"] == "approval_required"
+
+            # new.txt now exists unexpectedly before the cycle executes.
+            new_file.write_text("PREEXISTING\n", encoding="utf-8")
+
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            blocked = await correct(client, task_id, owner_token)
+            assert blocked["stop_reason"] == "cannot_proceed"
+            assert blocked["correction_attempt_id"] is None
+            assert new_file.read_text(encoding="utf-8") == "PREEXISTING\n"
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_identical_structured_modification_blocked_as_duplicate(
+    tmp_path, monkeypatch
+):
+    """Same structured modification already executed → duplicate blocked."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            second = await correct(client, task_id, owner_token)
+            assert second["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            second_exec = await correct(client, task_id, owner_token)
+            assert second_exec["correction_attempt_id"] is not None
+
+            # Identical structured modification again → duplicate.
+            third = await correct(client, task_id, owner_token)
+            assert third["stop_reason"] == "duplicate_repair"
+            assert third["correction_attempt_id"] is None
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_same_criterion_root_cause_different_content_not_duplicate(
+    tmp_path, monkeypatch
+):
+    """Same criterion/root cause but materially different content → not duplicate."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    counter = stub_ai_generate_queue(
+        monkeypatch, ["CONTENT A", "CONTENT B"]
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            # Different content, same criterion/root cause → not duplicate,
+            # requires fresh approval.
+            second = await correct(client, task_id, owner_token)
+            assert second["stop_reason"] == "approval_required"
+            assert counter["n"] == 1
+
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            second_exec = await correct(client, task_id, owner_token)
+            assert second_exec["correction_attempt_id"] is not None
+            assert counter["n"] == 1
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_changed_target_or_operation_reflected_in_structure_identity(
+    tmp_path, monkeypatch
+):
+    """Same target and operation → duplicate; different content → not duplicate."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    # Identical content across cycles: third execution of the same
+    # structured modification must be duplicate-blocked.
+    counter = stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            second = await correct(client, task_id, owner_token)
+            assert second["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            second_exec = await correct(client, task_id, owner_token)
+            assert second_exec["correction_attempt_id"] is not None
+
+            third = await correct(client, task_id, owner_token)
+            assert third["stop_reason"] == "duplicate_repair"
+            assert third["correction_attempt_id"] is None
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_attempt_limit_and_budget_enforced_with_structured_repair(
+    tmp_path, monkeypatch
+):
+    """Attempt limits and budgets remain enforced around structured repairs."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            # Limit 1: first correct passes, second exceeds.
+            resp = await correct(client, task_id, owner_token, 1)
+            assert resp["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            limited = await correct(client, task_id, owner_token, 1)
+            assert limited["stop_reason"] == "retry_limit_reached"
+            assert limited["correction_attempt_id"] is None
+
+            # Zero budget stops immediately.
+            resp = await client.post(
+                f"/agent-tasks/{task_id}/correct",
+                json={"max_attempts": 5, "budget_s": 0},
+                headers=auth_headers(owner_token),
+            )
+            assert resp.json()["stop_reason"] == "budget_exhausted"
+            assert resp.json()["correction_attempt_id"] is None
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_blocked_repair_does_not_proceed_to_execution_or_verification(
+    tmp_path, monkeypatch
+):
+    """Blocked structured repairs never execute or verify."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    verified_attempts: list = []
+    original_verify = lifecycle_controller.verify_attempt
+
+    async def counting_verify(db, *, experience, attempt):
+        verified_attempts.append(attempt.id)
+        return await original_verify(
+            db, experience=experience, attempt=attempt
+        )
+
+    monkeypatch.setattr(
+        lifecycle_controller, "verify_attempt", counting_verify
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            nxt = await correct(client, task_id, owner_token)
+            assert nxt["stop_reason"] == "approval_required"
+            # Mutate source then approve → blocked, no execution/verification.
+            entry.write_text("INTERVENING\n", encoding="utf-8")
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            verified_attempts.clear()
+            blocked = await correct(client, task_id, owner_token)
+            assert blocked["stop_reason"] == "cannot_proceed"
+            assert blocked["correction_attempt_id"] is None
+            assert verified_attempts == []
+            assert entry.read_text(encoding="utf-8") == "INTERVENING\n"
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)

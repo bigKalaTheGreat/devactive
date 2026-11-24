@@ -563,8 +563,16 @@ class LifecycleController:
         execute_factory=None,
         timeout_s: float | None = None,
         publish: bool | None = None,
+        structured_plan: Any = None,
     ) -> ExperienceAttempt:
-        """Execute via the supervised AgentExecutor adapter."""
+        """Execute via the supervised AgentExecutor adapter.
+
+        When a structured repair plan is supplied, the exact approved
+        modifications are applied through
+        ``AgentExecutor.apply_structured_repair`` instead of regenerating
+        a fix from natural language. The AI never reinterprets or
+        substitutes content after approval.
+        """
         from app.ai.agent.router import Intent
 
         if kind not in ("initial", "correction"):
@@ -598,10 +606,19 @@ class LifecycleController:
         if execute_factory is None:
             from app.ai.agent.executor import agent_executor
 
-            def execute_factory():  # type: ignore[misc]
-                return agent_executor.execute(
-                    Intent.PROJECT_FIX, message
-                )
+            if structured_plan is not None:
+
+                def execute_factory():  # type: ignore[misc]
+                    return agent_executor.apply_structured_repair(
+                        structured_plan, project_root=str(root)
+                    )
+
+            else:
+
+                def execute_factory():  # type: ignore[misc]
+                    return agent_executor.execute(
+                        Intent.PROJECT_FIX, message
+                    )
 
         attempt_number = await self._next_attempt_number(
             db, experience.id

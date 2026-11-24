@@ -23,6 +23,7 @@ from app.ai.agent.router import Intent
 from app.ai.agent.intent_parser import ParsedIntent
 from app.ai.investigation import InvestigationEngine
 from app.ai.planning import EngineeringPlanner
+from app.ai.planning.models import EngineeringPlan, PlanStep
 from app.ai.service import ai_service
 from app.ai.tools.calculator import calculator_tool
 from app.ai.tools.project import project_tool
@@ -287,6 +288,166 @@ class AgentExecutor:
             return await self._fix_project(message, user_id=user_id, db=db)
 
         return None
+
+    # =========================================================
+    # STRUCTURED REPAIR APPLICATION (Stage 7E.4)
+    # =========================================================
+
+    async def apply_structured_repair(
+        self,
+        plan: EngineeringPlan,
+        project_root: str,
+    ) -> str:
+        """
+        Apply the exact approved modifications from a structured repair
+        plan without regenerating or reinterpreting content.
+
+        Each modification step (write / replace / delete) targets a file
+        inside the authorized project root. The approved ``proposed
+        content`` is written verbatim. Original file state is captured
+        before any write so changes can be rolled back on failure.
+
+        Returns a result summary listing the applied files.
+        """
+
+        root = Path(project_root).resolve()
+        modification_steps = [
+            step
+            for step in plan.steps
+            if step.modification_type in ("write", "replace", "delete")
+        ]
+
+        if not modification_steps:
+            return (
+                "STRUCTURED REPAIR RESULT\n"
+                "Status: NO_MODIFICATION_STEPS\n"
+                "No modification steps were present in the approved "
+                "repair plan."
+            )
+
+        changes: list[FileChange] = []
+        for step in modification_steps:
+            target = (step.target or "").strip()
+            if not target:
+                raise ValueError(
+                    f"Step {step.order}: modification requires a target path."
+                )
+            target_path = (root / target).resolve()
+            try:
+                target_path.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Step {step.order}: target {target!r} resolves "
+                    "outside the authorized project root."
+                ) from exc
+
+            if step.modification_type == "delete":
+                changes.append(
+                    FileChange(path=target, content="", action="delete")
+                )
+            else:
+                content = step.proposed_content
+                if content is None:
+                    raise ValueError(
+                        f"Step {step.order}: no proposed content for "
+                        f"{target}; approved content is required."
+                    )
+                changes.append(
+                    FileChange(
+                        path=target,
+                        content=content,
+                        action=step.modification_type,
+                    )
+                )
+
+        # Source freshness: verify the current source state matches the
+        # approved source hash before any modification is applied. Fail
+        # closed: a changed source invalidates the approved plan.
+        for step in modification_steps:
+            target = (step.target or "").strip()
+            target_path = (root / target).resolve()
+            approved_hash = step.source_content_hash
+            current_exists = target_path.exists()
+
+            if step.modification_type == "delete":
+                if not current_exists:
+                    raise ValueError(
+                        f"Step {step.order}: file {target} expected to "
+                        "exist for deletion but is missing."
+                    )
+                current_hash = hashlib.sha256(
+                    target_path.read_bytes()
+                ).hexdigest()
+                if current_hash != approved_hash:
+                    raise ValueError(
+                        f"Step {step.order}: source file {target} "
+                        "changed since approval; refusing to delete."
+                    )
+            else:
+                if approved_hash is None:
+                    if current_exists:
+                        raise ValueError(
+                            f"Step {step.order}: file {target} "
+                            "unexpectedly exists; refusing to overwrite."
+                        )
+                else:
+                    if not current_exists:
+                        raise ValueError(
+                            f"Step {step.order}: file {target} expected "
+                            "to exist but is missing."
+                        )
+                    current_hash = hashlib.sha256(
+                        target_path.read_bytes()
+                    ).hexdigest()
+                    if current_hash != approved_hash:
+                        raise ValueError(
+                            f"Step {step.order}: source file {target} "
+                            "changed since approval; refusing to modify."
+                        )
+
+        original_states = self._capture_original_file_states(changes)
+        applied_files: list[str] = []
+
+        try:
+            for change in changes:
+                target_path = (root / change.path).resolve()
+                if change.action == "delete":
+                    if target_path.exists():
+                        target_path.unlink()
+                else:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    target_path.write_text(
+                        change.content, encoding="utf-8"
+                    )
+                applied_files.append(change.path)
+        except Exception as exc:
+            rollback_success = self._restore_original_file_states(
+                original_states
+            )
+            if rollback_success:
+                return (
+                    "STRUCTURED REPAIR RESULT\n"
+                    "Status: ROLLED_BACK\n"
+                    f"DevActive applied the structured repair but could "
+                    f"not complete it: {exc}\n\n"
+                    "The changes were rolled back."
+                )
+            return (
+                "STRUCTURED REPAIR RESULT\n"
+                "Status: ROLLBACK_FAILED\n"
+                f"DevActive applied the structured repair but could not "
+                f"complete it: {exc}\n\n"
+                "WARNING: Automatic rollback failed. "
+                "Please inspect the project root manually."
+            )
+
+        return (
+            "STRUCTURED REPAIR RESULT\n"
+            "Status: APPLIED\n"
+            f"Applied files: {', '.join(applied_files)}\n"
+            f"Plan ID: {plan.plan_id}\n"
+        )
+
     def _parse_semantic_intent(
         self,
         message: str,

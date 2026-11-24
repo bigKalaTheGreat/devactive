@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
@@ -37,11 +38,18 @@ from app.ai.lifecycle.controller import (
     LifecycleError,
     lifecycle_controller,
 )
+from app.ai.planning.planner import (
+    EngineeringPlanner,
+    RepairContentValidationError,
+    RepairContentValidator,
+)
+from app.ai.service import ai_service
 from app.core.config import settings
 from app.database.models import (
     CorrectionRun,
     ExperienceAttempt,
 )
+from app.verification.projects import resolve_authorized_root
 
 _UNRESOLVED = ("fail", "blocked", "needs_human_review", "incomplete")
 
@@ -205,8 +213,45 @@ class CorrectionController:
                 "project state.",
             )
 
+        # Build a validated, content-grounded structured repair plan from
+        # the fresh investigation evidence. The generated modifications
+        # are stored in the correction plan so they are bound to approval
+        # and applied exactly by the executor. Fail closed if generation
+        # or deterministic validation fails.
+        structured_plan: EngineeringPlan | None = None
+        if investigation is not None:
+            try:
+                structured_plan = await self._build_structured_repair_plan(
+                    experience, unresolved, investigation
+                )
+            except RepairContentValidationError as exc:
+                return await self._finish(
+                    db,
+                    record,
+                    "cannot_proceed",
+                    "Structured repair content failed validation: "
+                    f"{exc}",
+                )
+            if structured_plan is not None:
+                record.correction_plan[
+                    "structured_steps"
+                ] = [
+                    {
+                        "order": step.order,
+                        "target": step.target,
+                        "modification_type": step.modification_type,
+                        "proposed_content": step.proposed_content,
+                        "root_cause": step.root_cause,
+                        "evidence": step.evidence,
+                        "source_content_hash": step.source_content_hash,
+                    }
+                    for step in structured_plan.steps
+                ]
+                await db.flush()
+
         # Require fresh, explicit human approval bound to the exact
-        # correction plan. Any plan change invalidates prior approval.
+        # correction plan. Any plan change — including generated content —
+        # changes the fingerprint and invalidates prior approval.
         plan_fingerprint = self._compute_plan_fingerprint(
             record.correction_plan
         )
@@ -243,6 +288,22 @@ class CorrectionController:
                 "this plan before execution.",
             )
 
+        # Source freshness: verify the current source state matches the
+        # approved source hash before any structured modification is made.
+        # Fail closed: a changed source invalidates the approved plan and
+        # forces fresh investigation/planning/approval on the next cycle.
+        if structured_plan is not None:
+            freshness_issue = self._verify_source_freshness(
+                structured_plan, experience.project_root
+            )
+            if freshness_issue is not None:
+                return await self._finish(
+                    db,
+                    record,
+                    "cannot_proceed",
+                    freshness_issue,
+                )
+
         try:
             correction_attempt = (
                 await lifecycle_controller.execute_attempt(
@@ -253,6 +314,7 @@ class CorrectionController:
                     instruction=self._execution_instruction(
                         instruction, record.correction_plan
                     ),
+                    structured_plan=structured_plan,
                 )
             )
         except Exception as exc:
@@ -479,6 +541,12 @@ class CorrectionController:
         current_key = self._plan_target_key(correction_plan)
         current_fps = set(correction_plan.get("attempted_fingerprints", []))
         current_identity = self._repair_identity(correction_plan)
+        current_has_structured = bool(correction_plan.get("structured_steps"))
+        current_struct_identity = (
+            self._structured_repair_identity(correction_plan)
+            if current_has_structured
+            else ""
+        )
 
         for run in previous:
             prev_plan = run.correction_plan or {}
@@ -490,26 +558,75 @@ class CorrectionController:
             prev_key = self._plan_target_key(prev_plan)
             if not current_key or current_key != prev_key:
                 continue
+            prev_has_structured = bool(prev_plan.get("structured_steps"))
+
+            if current_has_structured and prev_has_structured:
+                # Modification-aware duplicate detection for structured
+                # repairs: compare the actual proposed modification
+                # (target, operation, source hash, content hash), not
+                # merely criterion and root-cause classification.
+                prev_struct_identity = self._structured_repair_identity(
+                    prev_plan
+                )
+                if not current_struct_identity:
+                    # Cannot show the current modification differs from a
+                    # previous attempt. Fail closed.
+                    return True
+                if not prev_struct_identity:
+                    # Previous run had no usable structured identity; the
+                    # current modification is materially different.
+                    continue
+                if current_struct_identity != prev_struct_identity:
+                    # Same criteria, materially different proposed
+                    # modification. Not a duplicate; still must pass the
+                    # approval gate, limits, and execution safeguards.
+                    continue
+                return True  # Identical modification already attempted.
+
+            # Legacy path for unstructured or mixed plans: compare
+            # evidence-backed root-cause identity.
             prev_identity = self._repair_identity(prev_plan)
             if not current_identity:
-                # No evidence-backed identity for the current plan: the
-                # repair cannot be shown to differ from a previous
-                # attempt. Fail closed.
                 return True
             if not prev_identity:
-                # The previous plan carried no evidence-backed identity
-                # (it was built from stale evaluation state alone). The
-                # current plan is grounded in fresh investigation
-                # evidence, so it is a materially changed plan and is
-                # bound to a new fingerprint and fresh approval.
                 continue
             if current_identity != prev_identity:
-                # Same criteria, materially different root cause
-                # identified by fresh investigation evidence.
                 continue
             return True
 
         return False
+
+    @staticmethod
+    def _structured_repair_identity(correction_plan: dict) -> str:
+        """Modification-aware identity for structured repair plans.
+
+        Considers target path, operation, original source hash, and
+        proposed content hash — the actual modification, not merely
+        criterion or root-cause classification. Different content
+        targeting the same file with the same operation yields a
+        different identity. This only establishes a different proposed
+        modification, not a different engineering strategy.
+        """
+        steps = correction_plan.get("structured_steps") or []
+        if not steps:
+            return ""
+        parts = []
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            target = str(step.get("target") or "")
+            op = str(step.get("modification_type") or "none")
+            source_hash = str(step.get("source_content_hash") or "")
+            content = str(step.get("proposed_content") or "")
+            content_hash = hashlib.sha256(
+                content.encode("utf-8")
+            ).hexdigest()[:16]
+            parts.append(
+                f"{target}|{op}|{source_hash}|{content_hash}"
+            )
+        if not parts:
+            return ""
+        return "#".join(sorted(parts))
 
     @staticmethod
     def _repair_identity(correction_plan: dict) -> str:
@@ -677,6 +794,152 @@ class CorrectionController:
                 "thresholds."
             )
         return plan
+
+    async def _build_structured_repair_plan(
+        self,
+        experience: Any,
+        unresolved: list[Any],
+        investigation: dict[str, Any] | None,
+    ) -> EngineeringPlan | None:
+        """Build a validated, content-grounded repair plan from fresh
+        investigation evidence using the existing EngineeringPlanner and
+        RepairContentGenerator.
+
+        Only CONFIRMED_BUG findings with evidence references produce
+        repair steps, preserving the existing evidence-integrity contract.
+        Generated content is produced by RepairContentGenerator and
+        validated by RepairContentValidator (inside
+        generate_repair_content). Returns None when there is no
+        confirmed, evidence-backed investigation finding to ground a
+        structured repair. Raises RepairContentValidationError if the
+        generated content fails deterministic validation; the caller
+        fails closed.
+        """
+        evidence = self._investigation_evidence(investigation)
+        if not evidence:
+            return None
+
+        findings: list[dict[str, Any]] = []
+        evidence_items: list[dict[str, Any]] = []
+        for item in evidence:
+            if item.get("classification") != "CONFIRMED_BUG":
+                continue
+            path = item.get("file") or item.get("path")
+            if not path:
+                continue
+            eid = hashlib.sha256(
+                f"{path}:{item.get('classification')}".encode("utf-8")
+            ).hexdigest()[:16]
+            findings.append(
+                {
+                    "classification": "CONFIRMED_BUG",
+                    "path": path,
+                    "evidence_ids": [eid],
+                    "message": item.get("classification") or "confirmed bug",
+                    "severity": "high",
+                }
+            )
+            evidence_items.append(
+                {
+                    "id": eid,
+                    "excerpt": (
+                        f"{item.get('classification')} at {path}"
+                    ),
+                    "tool": (
+                        (item.get("tools") or [None])[0]
+                        if item.get("tools")
+                        else None
+                    ),
+                }
+            )
+
+        if not findings:
+            return None
+
+        root = resolve_authorized_root(
+            experience.project_root or "",
+            allowlist=settings.verification_project_roots,
+        )
+        planner = EngineeringPlanner(root=root)
+        eng_plan = planner.plan_repair(
+            findings, objective="Repair confirmed defects"
+        )
+        eng_plan = await planner.generate_repair_content(
+            ai_service, eng_plan, findings, evidence_items
+        )
+        return eng_plan
+
+    @staticmethod
+    def _verify_source_freshness(
+        structured_plan: EngineeringPlan, project_root: str | None
+    ) -> str | None:
+        """Verify current source state matches approved source hashes.
+
+        Returns None when every modification step's source is unchanged
+        from approval time. Returns a human-readable reason string when
+        any step's source has changed, a file that should exist is missing,
+        or a file that should not exist has appeared. Fail closed.
+        """
+        if project_root is None:
+            return "No project root available for source freshness check."
+        root = Path(project_root).resolve()
+        for step in structured_plan.steps:
+            if step.modification_type not in ("write", "replace", "delete"):
+                continue
+            target = (step.target or "").strip()
+            if not target:
+                return (
+                    f"Step {step.order}: modification requires a target path."
+                )
+            target_path = (root / target).resolve()
+            try:
+                target_path.relative_to(root)
+            except ValueError:
+                return (
+                    f"Step {step.order}: target {target!r} resolves "
+                    "outside the authorized project root."
+                )
+            approved_hash = step.source_content_hash
+            current_exists = target_path.exists()
+
+            if step.modification_type == "delete":
+                if not current_exists:
+                    return (
+                        f"Step {step.order}: file {target} expected to "
+                        "exist for deletion but is missing."
+                    )
+                current_hash = hashlib.sha256(
+                    target_path.read_bytes()
+                ).hexdigest()
+                if current_hash != approved_hash:
+                    return (
+                        f"Step {step.order}: source file {target} changed "
+                        "since approval; refusing to delete."
+                    )
+            else:
+                if approved_hash is None:
+                    # Expected a new file (did not exist at approval).
+                    if current_exists:
+                        return (
+                            f"Step {step.order}: file {target} "
+                            "unexpectedly exists; refusing to overwrite."
+                        )
+                else:
+                    # Expected an existing file.
+                    if not current_exists:
+                        return (
+                            f"Step {step.order}: file {target} expected "
+                            "to exist but is missing."
+                        )
+                    current_hash = hashlib.sha256(
+                        target_path.read_bytes()
+                    ).hexdigest()
+                    if current_hash != approved_hash:
+                        return (
+                            f"Step {step.order}: source file {target} "
+                            "changed since approval; refusing to modify."
+                        )
+        return None
 
     @classmethod
     def _execution_instruction(

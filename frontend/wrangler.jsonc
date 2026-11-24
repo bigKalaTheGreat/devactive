@@ -1,0 +1,12 @@
+// OpenNext Cloudflare Workers configuration.
+// Prepared for deployment only; no production secrets or backend URL configured here.
+{
+  "$schema": "https://schemas.wrangler.dev/config.json",
+  "name": "devactive-frontend",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2025-11-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  }
+}
