@@ -34,7 +34,7 @@ from app.ai.lifecycle import correction as correction_module
 from app.ai.lifecycle.controller import lifecycle_controller
 from app.core.config import settings
 from app.database.connection import AsyncSessionLocal, engine
-from app.database.models import CorrectionRun, User
+from app.database.models import CorrectionRun, EngineeringExperience, HumanReview, User
 from app.main import app
 from app.security.password import hash_password
 
@@ -1888,3 +1888,309 @@ async def test_blocked_repair_does_not_proceed_to_execution_or_verification(
     finally:
         await delete_test_user(owner.id)
         await delete_test_user(reviewer.id)
+
+
+# -------------------------------------------------------------------
+# Stage 7E.4 — Approved-plan reuse integrity regression tests
+# -------------------------------------------------------------------
+
+
+def test_structured_plan_from_dict_preserves_action_and_priority():
+    """Reconstructed EngineeringPlan preserves action and priority exactly."""
+    controller = correction_module.CorrectionController()
+    plan = {
+        "structured_steps": [
+            {
+                "order": 1,
+                "action": "write",
+                "target": "entry.txt",
+                "modification_type": "write",
+                "proposed_content": "FIXED CONTENT\n",
+                "root_cause": "CONFIRMED_BUG at entry.txt",
+                "priority": "high",
+                "evidence": ["ev1"],
+                "source_content_hash": "abc123def456",
+            },
+            {
+                "order": 2,
+                "action": "write",
+                "target": "other.txt",
+                "modification_type": "replace",
+                "proposed_content": "OTHER FIX\n",
+                "root_cause": "CONFIRMED_BUG at other.txt",
+                "priority": "critical",
+                "evidence": ["ev2"],
+                "source_content_hash": "hash789",
+            },
+        ]
+    }
+    eng_plan = controller._structured_plan_from_dict(plan, "/tmp/proj")
+    assert eng_plan is not None
+    assert len(eng_plan.steps) == 2
+    step_a = eng_plan.steps[0]
+    assert step_a.action == "write"
+    assert step_a.priority == "high"
+    assert step_a.modification_type == "write"
+    assert step_a.proposed_content == "FIXED CONTENT\n"
+    assert step_a.source_content_hash == "abc123def456"
+    step_b = eng_plan.steps[1]
+    assert step_b.action == "write"
+    assert step_b.priority == "critical"
+    assert step_b.modification_type == "replace"
+    assert step_b.proposed_content == "OTHER FIX\n"
+    assert step_b.source_content_hash == "hash789"
+
+
+def test_structured_plan_from_dict_defaults_for_legacy_plan():
+    """Legacy plans without action/priority fall back to safe defaults."""
+    controller = correction_module.CorrectionController()
+    plan = {
+        "structured_steps": [
+            {
+                "order": 1,
+                "target": "entry.txt",
+                "modification_type": "replace",
+                "proposed_content": "FIXED\n",
+                "root_cause": "bug",
+                "evidence": [],
+                "source_content_hash": "abc",
+            }
+        ]
+    }
+    eng_plan = controller._structured_plan_from_dict(plan, "/tmp/proj")
+    assert eng_plan is not None
+    step = eng_plan.steps[0]
+    assert step.action == "write"
+    assert step.priority == "medium"
+
+
+@pytest.mark.asyncio
+async def test_reused_approved_plan_duplicate_blocked(tmp_path, monkeypatch):
+    """An approved-but-unexecuted plan matching an executed modification
+    is blocked as duplicate on the reuse path."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            # First correction: legacy path, executes.
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+            assert first_exec["stop_reason"] == "completed_unresolved"
+
+            # Second correction: fresh investigation produces a structured
+            # plan (legacy executed plan has no structured_steps, so not a
+            # duplicate). Approve it.
+            second = await correct(client, task_id, owner_token)
+            assert second["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            second_exec = await correct(client, task_id, owner_token)
+            assert second_exec["correction_attempt_id"] is not None
+            assert second_exec["stop_reason"] == "completed_unresolved"
+
+            # Capture the executed structured plan.
+            async with AsyncSessionLocal() as db:
+                result = await db.execute(
+                    select(CorrectionRun).where(
+                        CorrectionRun.experience_id == task_id,
+                        CorrectionRun.correction_attempt_id.is_not(None),
+                    ).order_by(CorrectionRun.id.desc())
+                )
+                executed_run = result.scalars().first()
+                assert executed_run is not None
+                executed_plan = dict(executed_run.correction_plan or {})
+                assert executed_plan.get("structured_steps")
+
+            # Insert an approved-but-unexecuted run whose plan matches the
+            # executed modification, with an approving HumanReview.
+            async with AsyncSessionLocal() as db:
+                unexecuted = CorrectionRun(
+                    experience_id=task_id,
+                    parent_attempt_id=executed_run.parent_attempt_id,
+                    retry_number=executed_run.retry_number + 1,
+                    correction_plan=executed_plan,
+                    correction_attempt_id=None,
+                    stop_reason="approval_required",
+                )
+                db.add(unexecuted)
+                await db.flush()
+                review = HumanReview(
+                    experience_id=task_id,
+                    requested_by_user_id=owner.id,
+                    reviewer_user_id=reviewer.id,
+                    status="approved",
+                    decision="approved",
+                    evidence_refs={
+                        "plan_fingerprint": executed_plan[
+                            "plan_fingerprint"
+                        ]
+                    },
+                )
+                db.add(review)
+                await db.commit()
+
+            # Reuse path retrieves the approved plan, then duplicate check
+            # finds the previously executed identical modification.
+            reused = await correct(client, task_id, owner_token, max_attempts=10)
+            assert reused["stop_reason"] == "duplicate_repair"
+            assert reused["correction_attempt_id"] is None
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_reused_approved_plan_materially_different_not_duplicate(
+    tmp_path, monkeypatch
+):
+    """An approved-but-unexecuted plan with materially different content
+    is NOT a duplicate and proceeds to approval."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    entry = root / "entry.txt"
+    owner = await create_test_user()
+    reviewer = await create_test_user("e3r")
+    owner_token = await get_auth_token(owner.email)
+    reviewer_token = await get_auth_token(reviewer.email)
+    stub_executor(monkeypatch, "Tried, still missing.")
+    stub_summary(monkeypatch)
+    stub_investigation(
+        monkeypatch,
+        [investigation_confirmed_bundle(location="entry.txt")],
+    )
+    stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            task_id = await submit_and_verify(client, owner_token, root)
+
+            # First correction: legacy path, executes.
+            first = await correct(client, task_id, owner_token)
+            assert first["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            first_exec = await correct(client, task_id, owner_token)
+            assert first_exec["correction_attempt_id"] is not None
+
+            # Second correction: fresh investigation produces a structured
+            # plan "CONTENT A". Approve and execute it.
+            second = await correct(client, task_id, owner_token)
+            assert second["stop_reason"] == "approval_required"
+            await approve_pending_review(
+                client, task_id, owner_token, reviewer_token
+            )
+            second_exec = await correct(client, task_id, owner_token)
+            assert second_exec["correction_attempt_id"] is not None
+
+            # Capture the executed plan.
+            async with AsyncSessionLocal() as db:
+                result = await db.execute(
+                    select(CorrectionRun).where(
+                        CorrectionRun.experience_id == task_id,
+                        CorrectionRun.correction_attempt_id.is_not(None),
+                    ).order_by(CorrectionRun.id.desc())
+                )
+                executed_run = result.scalars().first()
+                executed_plan = dict(executed_run.correction_plan or {})
+
+            # Insert an approved-but-unexecuted run with DIFFERENT content
+            # ("CONTENT B") — same target/operation but materially different.
+            different_plan = dict(executed_plan)
+            for step in different_plan.get("structured_steps", []):
+                step["proposed_content"] = "CONTENT B"
+            different_plan["plan_fingerprint"] = (
+                correction_module.CorrectionController._compute_plan_fingerprint(
+                    different_plan
+                )
+            )
+            async with AsyncSessionLocal() as db:
+                unexecuted = CorrectionRun(
+                    experience_id=task_id,
+                    parent_attempt_id=executed_run.parent_attempt_id,
+                    retry_number=executed_run.retry_number + 1,
+                    correction_plan=different_plan,
+                    correction_attempt_id=None,
+                    stop_reason="approval_required",
+                )
+                db.add(unexecuted)
+                await db.flush()
+                review = HumanReview(
+                    experience_id=task_id,
+                    requested_by_user_id=owner.id,
+                    reviewer_user_id=reviewer.id,
+                    status="approved",
+                    decision="approved",
+                    evidence_refs={
+                        "plan_fingerprint": different_plan[
+                            "plan_fingerprint"
+                        ]
+                    },
+                )
+                db.add(review)
+                await db.commit()
+
+            # Reuse path: materially different content → not duplicate,
+            # so it is not blocked as a duplicate of the executed run.
+            reused = await correct(client, task_id, owner_token, max_attempts=10)
+            assert reused["stop_reason"] != "duplicate_repair"
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(reviewer.id)
+
+
+@pytest.mark.asyncio
+async def test_correction_rejects_non_owner_requester(tmp_path):
+    """run_cycle rejects a requester who does not own the experience."""
+    await engine.dispose()
+    root = make_project(tmp_path)
+    owner = await create_test_user()
+    non_owner = await create_test_user("no")
+    try:
+        async with AsyncSessionLocal() as db:
+            experience = EngineeringExperience(
+                user_id=owner.id,
+                title="Owned task",
+                description="Owned by the owner user",
+                project_root=str(root),
+            )
+            db.add(experience)
+            await db.commit()
+            await db.refresh(experience)
+
+            record = await correction_module.correction_controller.run_cycle(
+                db,
+                experience=experience,
+                owner_id=non_owner.id,
+                owner_username=non_owner.username,
+            )
+            assert record.stop_reason == "cannot_proceed"
+            assert "own" in (record.detail or "").lower()
+    finally:
+        await delete_test_user(owner.id)
+        await delete_test_user(non_owner.id)

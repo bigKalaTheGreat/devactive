@@ -95,6 +95,19 @@ class CorrectionController:
         db.add(record)
         await db.flush()
 
+        # Defense-in-depth: confirm the requester owns this experience.
+        # The route layer enforces _owned_task, but the correction loop
+        # must not trust requester_id alone when retrieving an approval.
+        if getattr(experience, "user_id", None) is not None and int(
+            experience.user_id
+        ) != int(owner_id):
+            return await self._finish(
+                db,
+                record,
+                "cannot_proceed",
+                "Requester does not own this experience.",
+            )
+
         if parent is None or evaluation is None:
             return await self._finish(
                 db,
@@ -173,6 +186,22 @@ class CorrectionController:
                 approved_plan, experience.project_root
             )
             reused_approved_plan = True
+
+            # Duplicate protection: a reused approved plan must not
+            # re-execute an identical previously executed modification.
+            # The current run is excluded from comparison; only runs with
+            # a non-null correction_attempt_id (actually executed) count.
+            if await self._is_duplicate_repair(
+                db, experience.id, record.id, record.correction_plan
+            ):
+                return await self._finish(
+                    db,
+                    record,
+                    "duplicate_repair",
+                    "This approved repair plan was already executed and "
+                    "did not resolve the issue. Repeating identical repairs "
+                    "is not permitted.",
+                )
 
         investigation = None
         if not reused_approved_plan:
@@ -258,10 +287,12 @@ class CorrectionController:
                     ] = [
                         {
                             "order": step.order,
+                            "action": step.action,
                             "target": step.target,
                             "modification_type": step.modification_type,
                             "proposed_content": step.proposed_content,
                             "root_cause": step.root_cause,
+                            "priority": step.priority,
                             "evidence": step.evidence,
                             "source_content_hash": step.source_content_hash,
                         }
@@ -737,6 +768,13 @@ class CorrectionController:
         Only status == "approved" and decision == "approved" count.
         Stale, mismatched, revoked, or unauthorized approvals never
         satisfy this check.
+
+        Expiry limitation: HumanReview has no expires_at column and no
+        approval expiry setting exists in configuration, so approved
+        reviews are intentionally indefinite. They remain valid until
+        explicitly superseded by a new review decision or until the plan
+        fingerprint changes. A future migration adding expires_at would
+        be required to enforce time-limited approvals.
         """
         from app.database.models import HumanReview
 
@@ -774,6 +812,15 @@ class CorrectionController:
 
         Older runs are ignored: only the latest run's plan may be reused.
         Returns None when no such plan exists.
+
+        Expiry limitation: HumanReview has no expires_at column and no
+        approval expiry setting exists in configuration, so an approved
+        review remains valid indefinitely (until explicitly superseded or
+        invalidated by a changed plan fingerprint). Callers should be
+        aware that a previously approved plan can be reused at any later
+        time provided source freshness and duplicate checks still pass.
+        A future migration adding expires_at would be required to enforce
+        time-limited approvals.
         """
         from app.database.models import CorrectionRun, HumanReview
 
@@ -839,9 +886,10 @@ class CorrectionController:
             plan_steps.append(
                 PlanStep(
                     order=int(step.get("order") or 0),
-                    action="write",
+                    action=str(step.get("action") or "write"),
                     target=str(step.get("target") or ""),
                     reason=str(step.get("root_cause") or ""),
+                    priority=str(step.get("priority") or "medium"),
                     modification_type=str(
                         step.get("modification_type") or "write"
                     ),
