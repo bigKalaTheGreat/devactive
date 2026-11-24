@@ -38,6 +38,7 @@ from app.ai.lifecycle.controller import (
     LifecycleError,
     lifecycle_controller,
 )
+from app.ai.planning.models import EngineeringPlan, PlanStep
 from app.ai.planning.planner import (
     EngineeringPlanner,
     RepairContentValidationError,
@@ -156,110 +157,133 @@ class CorrectionController:
                 "No actionable unresolved criteria found.",
             )
 
-        # A previous correction that actually executed and still left the
-        # work unresolved must not simply be re-planned from the same
-        # stale evidence. Stage 7E.3 requires a fresh investigation of
-        # the current project state before another repair is generated.
-        # The investigation is fail-closed: without it we never execute.
-        investigation = None
-        if await self._has_executed_correction(db, experience.id):
-            try:
-                investigation = await lifecycle_controller.investigate(
-                    db, experience=experience
-                )
-            except Exception as exc:
-                return await self._finish(
-                    db,
-                    record,
-                    "cannot_proceed",
-                    "Fresh investigation failed after an executed "
-                    "correction; refusing to repeat a repair without new "
-                    f"evidence: {exc}",
-                )
-
-        record.evaluation_id = evaluation.id
-        record.correction_plan = self._build_plan(
-            unresolved, evaluation, investigation
+        # Stage 7E.4: If a plan was already approved but never executed,
+        # reuse it exactly. Never regenerate or substitute approved
+        # repair content. Proceed straight to source freshness and
+        # execution using the persisted plan.
+        approved_plan = await self._retrieve_approved_plan(
+            db, experience.id, owner_id
         )
-        await db.flush()
-
-        # Reject duplicate repairs: if the same correction targets (or
-        # fingerprints) were already attempted for this experience, fail
-        # closed rather than re-executing an identical repair.
-        if await self._is_duplicate_repair(
-            db, experience.id, record.id, record.correction_plan
-        ):
-            return await self._finish(
-                db,
-                record,
-                "duplicate_repair",
-                "This repair plan was already attempted and did not "
-                "resolve the issue. Repeating identical repairs is not "
-                "permitted.",
-            )
-
-        # A fresh investigation that produced no evidence-backed finding
-        # cannot justify another repair. Fail safely instead of
-        # re-executing a repair with unchanged knowledge.
-        if investigation is not None and not self._investigation_evidence(
-            investigation
-        ):
-            return await self._finish(
-                db,
-                record,
-                "cannot_proceed",
-                "Fresh investigation produced no actionable evidence; "
-                "another repair cannot be justified from the current "
-                "project state.",
-            )
-
-        # Build a validated, content-grounded structured repair plan from
-        # the fresh investigation evidence. The generated modifications
-        # are stored in the correction plan so they are bound to approval
-        # and applied exactly by the executor. Fail closed if generation
-        # or deterministic validation fails.
         structured_plan: EngineeringPlan | None = None
-        if investigation is not None:
-            try:
-                structured_plan = await self._build_structured_repair_plan(
-                    experience, unresolved, investigation
+        reused_approved_plan = False
+        if approved_plan is not None:
+            record.correction_plan = dict(approved_plan)
+            await db.flush()
+            structured_plan = self._structured_plan_from_dict(
+                approved_plan, experience.project_root
+            )
+            reused_approved_plan = True
+
+        investigation = None
+        if not reused_approved_plan:
+            # A previous correction that actually executed and still left
+            # the work unresolved must not simply be re-planned from the
+            # same stale evidence. Stage 7E.3 requires a fresh
+            # investigation of the current project state before another
+            # repair is generated. The investigation is fail-closed:
+            # without it we never execute.
+            has_executed = await self._has_executed_correction(db, experience.id)
+            if has_executed:
+                try:
+                    investigation = await lifecycle_controller.investigate(
+                        db, experience=experience
+                    )
+                except Exception as exc:
+                    return await self._finish(
+                        db,
+                        record,
+                        "cannot_proceed",
+                        "Fresh investigation failed after an executed "
+                        "correction; refusing to repeat a repair without new "
+                        f"evidence: {exc}",
+                    )
+
+            record.evaluation_id = evaluation.id
+            record.correction_plan = self._build_plan(
+                unresolved, evaluation, investigation
+            )
+            await db.flush()
+
+            # Reject duplicate repairs: if the same correction targets (or
+            # fingerprints) were already attempted for this experience, fail
+            # closed rather than re-executing an identical repair.
+            if await self._is_duplicate_repair(
+                db, experience.id, record.id, record.correction_plan
+            ):
+                return await self._finish(
+                    db,
+                    record,
+                    "duplicate_repair",
+                    "This repair plan was already attempted and did not "
+                    "resolve the issue. Repeating identical repairs is not "
+                    "permitted.",
                 )
-            except RepairContentValidationError as exc:
+
+            # A fresh investigation that produced no evidence-backed finding
+            # cannot justify another repair. Fail safely instead of
+            # re-executing a repair with unchanged knowledge.
+            if investigation is not None and not self._investigation_evidence(
+                investigation
+            ):
                 return await self._finish(
                     db,
                     record,
                     "cannot_proceed",
-                    "Structured repair content failed validation: "
-                    f"{exc}",
+                    "Fresh investigation produced no actionable evidence; "
+                    "another repair cannot be justified from the current "
+                    "project state.",
                 )
-            if structured_plan is not None:
-                record.correction_plan[
-                    "structured_steps"
-                ] = [
-                    {
-                        "order": step.order,
-                        "target": step.target,
-                        "modification_type": step.modification_type,
-                        "proposed_content": step.proposed_content,
-                        "root_cause": step.root_cause,
-                        "evidence": step.evidence,
-                        "source_content_hash": step.source_content_hash,
-                    }
-                    for step in structured_plan.steps
-                ]
-                await db.flush()
 
-        # Require fresh, explicit human approval bound to the exact
-        # correction plan. Any plan change — including generated content —
-        # changes the fingerprint and invalidates prior approval.
-        plan_fingerprint = self._compute_plan_fingerprint(
-            record.correction_plan
-        )
-        record.correction_plan = {
-            **record.correction_plan,
-            "plan_fingerprint": plan_fingerprint,
-        }
-        await db.flush()
+            # Build a validated, content-grounded structured repair plan from
+            # the fresh investigation evidence. The generated modifications
+            # are stored in the correction plan so they are bound to approval
+            # and applied exactly by the executor. Fail closed if generation
+            # or deterministic validation fails.
+            if investigation is not None:
+                try:
+                    structured_plan = await self._build_structured_repair_plan(
+                        experience, unresolved, investigation
+                    )
+                except RepairContentValidationError as exc:
+                    return await self._finish(
+                        db,
+                        record,
+                        "cannot_proceed",
+                        "Structured repair content failed validation: "
+                        f"{exc}",
+                    )
+                if structured_plan is not None:
+                    record.correction_plan[
+                        "structured_steps"
+                    ] = [
+                        {
+                            "order": step.order,
+                            "target": step.target,
+                            "modification_type": step.modification_type,
+                            "proposed_content": step.proposed_content,
+                            "root_cause": step.root_cause,
+                            "evidence": step.evidence,
+                            "source_content_hash": step.source_content_hash,
+                        }
+                        for step in structured_plan.steps
+                    ]
+                    await db.flush()
+
+            # Require fresh, explicit human approval bound to the exact
+            # correction plan. Any plan change — including generated content —
+            # changes the fingerprint and invalidates prior approval.
+            plan_fingerprint = self._compute_plan_fingerprint(
+                record.correction_plan
+            )
+            record.correction_plan = {
+                **record.correction_plan,
+                "plan_fingerprint": plan_fingerprint,
+            }
+            await db.flush()
+        else:
+            plan_fingerprint = record.correction_plan.get(
+                "plan_fingerprint", ""
+            )
 
         if not await self._has_valid_approval(
             db, experience.id, owner_id, plan_fingerprint
@@ -732,6 +756,108 @@ class CorrectionController:
             if refs.get("plan_fingerprint") == plan_fingerprint:
                 return True
         return False
+
+    @staticmethod
+    async def _retrieve_approved_plan(
+        db: AsyncSession,
+        experience_id: int,
+        requester_id: int,
+    ) -> dict[str, Any] | None:
+        """Retrieve the latest already-approved, unexecuted correction plan.
+
+        Returns the persisted correction plan dict of the most recent
+        CorrectionRun for this experience when:
+          * it has a correction_plan,
+          * it was never executed (correction_attempt_id is None),
+          * an approved HumanReview binds its plan fingerprint, and
+          * the approving reviewer differs from the requester.
+
+        Older runs are ignored: only the latest run's plan may be reused.
+        Returns None when no such plan exists.
+        """
+        from app.database.models import CorrectionRun, HumanReview
+
+        result = await db.execute(
+            select(HumanReview).where(
+                HumanReview.experience_id == experience_id,
+                HumanReview.status == "approved",
+                HumanReview.decision == "approved",
+            )
+        )
+        approved_fingerprints: set[str] = set()
+        for review in result.scalars().all():
+            if review.reviewer_user_id == requester_id:
+                continue
+            refs = review.evidence_refs or {}
+            if not isinstance(refs, dict):
+                continue
+            fingerprint = refs.get("plan_fingerprint")
+            if fingerprint:
+                approved_fingerprints.add(fingerprint)
+        if not approved_fingerprints:
+            return None
+
+        # Only the latest correction run with a plan may supply a reusable
+        # plan. The current run (just created, plan still None) is skipped.
+        run_result = await db.execute(
+            select(CorrectionRun)
+            .where(
+                CorrectionRun.experience_id == experience_id,
+                CorrectionRun.correction_plan.is_not(None),
+            )
+            .order_by(CorrectionRun.id.desc())
+            .limit(1)
+        )
+        run = run_result.scalar_one_or_none()
+        if run is None:
+            return None
+        plan = run.correction_plan or {}
+        if not isinstance(plan, dict):
+            return None
+        if run.correction_attempt_id is not None:
+            return None
+        if plan.get("plan_fingerprint") not in approved_fingerprints:
+            return None
+        return plan
+
+    @staticmethod
+    def _structured_plan_from_dict(
+        correction_plan: dict[str, Any], project_root: str | None
+    ) -> EngineeringPlan | None:
+        """Reconstruct an EngineeringPlan from a persisted correction plan.
+
+        Only modification steps (write / replace / delete) are rebuilt.
+        Returns None when there are no structured steps.
+        """
+        steps = correction_plan.get("structured_steps") or []
+        if not steps:
+            return None
+        plan_steps: list[PlanStep] = []
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            plan_steps.append(
+                PlanStep(
+                    order=int(step.get("order") or 0),
+                    action="write",
+                    target=str(step.get("target") or ""),
+                    reason=str(step.get("root_cause") or ""),
+                    modification_type=str(
+                        step.get("modification_type") or "write"
+                    ),
+                    proposed_content=step.get("proposed_content"),
+                    root_cause=step.get("root_cause"),
+                    evidence=list(step.get("evidence") or []),
+                    source_content_hash=step.get("source_content_hash"),
+                )
+            )
+        if not plan_steps:
+            return None
+        return EngineeringPlan(
+            project_root=project_root or "",
+            objective="Reused approved plan",
+            steps=plan_steps,
+        )
 
     @staticmethod
     def _build_plan(

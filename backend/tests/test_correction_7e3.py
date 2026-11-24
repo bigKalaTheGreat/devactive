@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import tempfile
 import uuid
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 

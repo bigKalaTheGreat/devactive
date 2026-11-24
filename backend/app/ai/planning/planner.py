@@ -8,8 +8,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from app.tools.executor import tool_executor
-
 from .models import EngineeringPlan, MODIFICATION_TYPES, PlanStep
 from .prioritizer import FindingPrioritizer
 
@@ -1570,28 +1568,14 @@ class RepairContentGenerator:
             return None, None, "not_found"
 
         try:
-            result = await tool_executor.execute(
-                "project_read",
-                path=target,
-                root=self.project_root,
-                start_line=1,
-                max_lines=500,
-            )
+            content_bytes = Path(resolved).read_bytes()
+            content = content_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, None, "error"
         except Exception:
-            # Tool execution failure (tool not registered, etc.).
             return None, None, "error"
 
-        if not result.success or not result.data:
-            return None, None, "error"
-
-        data = result.data
-        content_lines = data.get("lines", [])
-        content = "\n".join(
-            str(line.get("content", "")) for line in content_lines
-        )
-        content_hash = hashlib.sha256(
-            content.encode("utf-8")
-        ).hexdigest()
+        content_hash = hashlib.sha256(content_bytes).hexdigest()
         return content, content_hash, "ok"
 
     async def _generate_step_content(
