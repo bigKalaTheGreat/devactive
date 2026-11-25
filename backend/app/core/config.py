@@ -9,6 +9,12 @@ class Settings(BaseSettings):
     environment: str = "development"
     debug: bool = True
 
+    # Comma-separated list of frontend origins allowed to call the backend.
+    # Default preserves localhost development; set CORS_ALLOWED_ORIGINS to the
+    # deployed Cloudflare frontend origin in production. Wildcard origins are
+    # never allowed when allow_credentials is true.
+    cors_allowed_origins: str = "http://localhost:3000"
+
     database_url: str = "postgresql+asyncpg://devmind:devmind@localhost:5432/devmind"
 
     jwt_secret: str = "change-this-secret"
@@ -152,3 +158,78 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def validate_production_settings(settings_obj: "Settings") -> None:
+    """Reject unsafe production configuration at app startup.
+
+    Only enforced when ENVIRONMENT=production, so local development
+    defaults (Ollama, localhost database, mock email) keep working.
+    Render-supplied environment variables are read directly; backend/.env
+    is not required.
+    """
+    if settings_obj.environment != "production":
+        return
+
+    errors: list[str] = []
+
+    # DATABASE_URL must not resolve to a localhost development database.
+    if (
+        not settings_obj.database_url
+        or "localhost" in settings_obj.database_url
+        or "127.0.0.1" in settings_obj.database_url
+    ):
+        errors.append(
+            "DATABASE_URL must point to a managed PostgreSQL instance in production"
+        )
+
+    # JWT_SECRET must not be the development default.
+    if not settings_obj.jwt_secret or settings_obj.jwt_secret == "change-this-secret":
+        errors.append(
+            "JWT_SECRET must be set to a strong value in production"
+        )
+
+    # Production must explicitly select a cloud AI provider; Ollama is not
+    # a production provider and is never a fallback.
+    provider = str(settings_obj.ai_provider or "").strip().lower()
+    if provider in ("local", "ollama"):
+        errors.append(
+            "AI_PROVIDER must be 'gemini' or 'baseten' in production; "
+            "Ollama is not a production provider"
+        )
+    elif provider == "gemini" and not settings_obj.gemini_api_key:
+        errors.append(
+            "GEMINI_API_KEY is required when AI_PROVIDER=gemini in production"
+        )
+    elif provider == "baseten" and not settings_obj.baseten_api_key:
+        errors.append(
+            "BASETEN_API_KEY is required when AI_PROVIDER=baseten in production"
+        )
+    elif provider not in ("gemini", "baseten"):
+        errors.append(
+            "AI_PROVIDER must be 'gemini' or 'baseten' in production"
+        )
+
+    # Production email requires Resend with credentials.
+    if str(settings_obj.email_provider or "").lower() != "resend":
+        errors.append(
+            "EMAIL_PROVIDER must be 'resend' in production"
+        )
+    if not settings_obj.resend_api_key:
+        errors.append("RESEND_API_KEY is required in production")
+    if not settings_obj.resend_from_email:
+        errors.append("RESEND_FROM_EMAIL is required in production")
+
+    # FRONTEND_BASE_URL must not be the development default.
+    if (
+        not settings_obj.frontend_base_url
+        or settings_obj.frontend_base_url == "http://localhost:3000"
+    ):
+        errors.append(
+            "FRONTEND_BASE_URL must be set to the production frontend origin"
+        )
+
+    if errors:
+        raise ValueError(
+            "Invalid production configuration: " + "; ".join(errors)
+        )

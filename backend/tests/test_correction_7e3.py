@@ -1747,6 +1747,7 @@ async def test_changed_target_or_operation_reflected_in_structure_identity(
     # Identical content across cycles: third execution of the same
     # structured modification must be duplicate-blocked.
     counter = stub_ai_generate_queue(monkeypatch, ["CONTENT A"])
+    stub_investigation(monkeypatch, [investigation_bundle()])
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(

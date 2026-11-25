@@ -642,6 +642,10 @@ class CorrectionController:
             # evidence-backed root-cause identity.
             prev_identity = self._repair_identity(prev_plan)
             if not current_identity:
+                # Per AGENTS.md §23: when repair identity evidence is
+                # insufficient to determine whether a repair is new, fail
+                # safely — treat as a duplicate rather than assuming the
+                # repair is new.
                 return True
             if not prev_identity:
                 continue

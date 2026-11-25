@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from app.core.config import settings
+from app.core.config import settings, validate_production_settings
 from app.core.loader import configure_logging
 from app.database.connection import engine
 from app.api.routes.auth import router as auth_router
@@ -22,6 +22,8 @@ from app.tools.loader import load_tools
 
 
 configure_logging()
+
+validate_production_settings(settings)
 
 
 logger = logging.getLogger(__name__)
@@ -44,9 +46,15 @@ app = FastAPI(
     version="0.1.0",
 )
 
+_cors_origins = [
+    origin.strip()
+    for origin in settings.cors_allowed_origins.split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -99,3 +99,21 @@ def _isolate_auth_rate_limits(monkeypatch):
         return original_client_ip(request)
 
     monkeypatch.setattr(auth_routes, "_client_ip", _scoped_client_ip)
+
+
+@pytest.fixture(autouse=True)
+async def _fresh_db_engine():
+    """Ensure a clean database connection pool for every async test.
+
+    Some correction tests call ``await engine.dispose()``, closing the
+    asyncpg pool bound to their event loop. When analyzer tests run
+    afterward with a different (module-scoped) event loop, asyncpg
+    Futures from the old loop cause cross-loop errors. Disposing the
+    engine before each test forces SQLAlchemy to create fresh
+    connections bound to the current loop.
+    """
+    from app.database.connection import engine as _engine
+
+    await _engine.dispose()
+    yield
+    await _engine.dispose()
