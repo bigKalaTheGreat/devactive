@@ -8,14 +8,11 @@ import { getMe, login } from "../../lib/auth/auth";
 import { ApiError } from "../../lib/api/client";
 import { removeToken, saveToken } from "../../lib/auth/storage";
 import { safeNextPath } from "../../lib/auth/session";
-import {
-  AuthCard,
-  FormError,
-  PasswordInput,
-  SubmitButton,
-  inputClassName,
-  labelClassName,
-} from "../../components/auth/AuthCard";
+import { PasswordInput } from "../../components/auth/AuthCard";
+import { AuthForm, AuthSubmitButton } from "../../components/auth/AuthForm";
+import OceanBackground from "../../components/auth/OceanBackground";
+import { Alert } from "../../components/ui/Alert";
+import { Input } from "../../components/ui/Input";
 
 function readReason(): string {
   try {
@@ -110,86 +107,82 @@ export default function LoginPage() {
   }
 
   return (
-    <AuthCard
-      title="Welcome back"
-      subtitle="Sign in to Devactive"
-    >
-      {reason === "unverified" && (
-        <div
-          role="status"
-          className="mb-5 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800"
+    <main className="relative min-h-screen flex items-center justify-center px-6 overflow-hidden">
+      <OceanBackground />
+
+      <div className="relative z-10 flex items-center justify-center w-full pt-10">
+        <AuthForm
+          title="Welcome back"
+          subtitle="Sign in to Devactive"
+          error={error || undefined}
+          className="max-w-[448px] w-full"
         >
-          Your email is not verified yet. Verify it to access your
-          workspace, or{" "}
-          <Link href="/verify" className="font-medium underline">
-            request a new link
-          </Link>
-          .
-        </div>
-      )}
+          {reason === "unverified" && (
+            <Alert variant="warning" className="text-sm">
+              Your email is not verified yet. Verify it to access your
+              workspace, or{" "}
+              <Link href="/verify" className="font-medium underline">
+                request a new link
+              </Link>
+              .
+            </Alert>
+          )}
 
-      {reason === "expired" && (
-        <div
-          role="status"
-          className="mb-5 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800"
-        >
-          Your session expired. Please sign in again.
-        </div>
-      )}
+          {reason === "expired" && (
+            <Alert variant="warning" className="text-sm">
+              Your session expired. Please sign in again.
+            </Alert>
+          )}
 
-      <form onSubmit={handleSubmit} className="space-y-5">
-        <div>
-          <label htmlFor="email" className={labelClassName}>
-            Email
-          </label>
+          <form onSubmit={handleSubmit} className="space-y-5">
+            <div>
+              <Input
+                id="email"
+                label="Email"
+                type="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                required
+                autoComplete="email"
+                placeholder="you@example.com"
+              />
+            </div>
 
-          <input
-            id="email"
-            type="email"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            required
-            autoComplete="email"
-            className={inputClassName}
-            placeholder="you@example.com"
-          />
-        </div>
+            <PasswordInput
+              id="password"
+              label="Password"
+              value={password}
+              onChange={setPassword}
+              autoComplete="current-password"
+            />
 
-        <PasswordInput
-          id="password"
-          label="Password"
-          value={password}
-          onChange={setPassword}
-          autoComplete="current-password"
-        />
+            <AuthSubmitButton loading={loading} loadingLabel="Signing in...">
+              Sign in
+            </AuthSubmitButton>
+          </form>
 
-        <FormError message={error} />
+          <div className="mt-6 space-y-2 text-center text-sm text-gray-500">
+            <p>
+              <Link
+                href="/forgot-password"
+                className="font-medium text-gray-900 underline"
+              >
+                Forgot your password?
+              </Link>
+            </p>
 
-        <SubmitButton loading={loading} loadingLabel="Signing in...">
-          Sign in
-        </SubmitButton>
-      </form>
-
-      <div className="mt-6 space-y-2 text-center text-sm text-gray-500">
-        <p>
-          <Link
-            href="/forgot-password"
-            className="font-medium text-gray-900 underline"
-          >
-            Forgot your password?
-          </Link>
-        </p>
-
-        <p>
-          New here?{" "}
-          <Link
-            href="/register"
-            className="font-medium text-gray-900 underline"
-          >
-            Create an account
-          </Link>
-        </p>
+            <p>
+              New here?{" "}
+              <Link
+                href="/register"
+                className="font-medium text-gray-900 underline"
+              >
+                Create an account
+              </Link>
+            </p>
+          </div>
+        </AuthForm>
       </div>
-    </AuthCard>
+    </main>
   );
 }

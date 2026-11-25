@@ -1,11 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { getToken } from "@/lib/auth/storage";
 import RequireSession from "@/components/auth/RequireSession";
-import LogoutButton from "@/components/auth/LogoutButton";
 import {
   createAgentTask,
   listAgentTasks,
@@ -16,6 +14,8 @@ import {
   listProjects,
   type ManagedProject,
 } from "@/lib/api/deliveries";
+import { AppShell } from "@/components/layout/AppShell";
+import { PageContainer } from "@/components/layout/PageContainer";
 
 function emptyRequirement() {
   return {
@@ -30,7 +30,9 @@ function emptyRequirement() {
 export default function ConsolePage() {
   return (
     <RequireSession>
-      <ConsolePageContent />
+      <AppShell>
+        <ConsolePageContent />
+      </AppShell>
     </RequireSession>
   );
 }
@@ -145,30 +147,24 @@ function ConsolePageContent() {
 
   if (loading) {
     return (
-      <main className="flex min-h-screen items-center justify-center">
+      <div className="flex min-h-full items-center justify-center">
         <p className="text-sm text-gray-500">Loading Agent Console…</p>
-      </main>
+      </div>
     );
   }
 
   return (
-    <main className="mx-auto max-w-4xl px-4 py-8">
-      <div className="mb-6 flex items-center justify-between">
-        <h1 className="text-xl font-semibold">Agent Console</h1>
-        <div className="flex gap-2">
-          <Link href="/" className="rounded border px-3 py-1.5 text-sm">
-            Chat
-          </Link>
-          <button
-            onClick={() => setShowForm((v) => !v)}
-            className="rounded bg-black px-3 py-1.5 text-sm text-white"
-          >
-            {showForm ? "Cancel" : "New task"}
-          </button>
-          <LogoutButton className="rounded border px-3 py-1.5 text-sm" />
-        </div>
-      </div>
-
+    <PageContainer
+      title="Agent Console"
+      actions={
+        <button
+          onClick={() => setShowForm((v) => !v)}
+          className="rounded bg-black px-3 py-1.5 text-sm text-white"
+        >
+          {showForm ? "Cancel" : "New task"}
+        </button>
+      }
+    >
       {error && (
         <p role="alert" className="mb-4 rounded bg-red-50 p-3 text-sm text-red-700">
           {error}
@@ -364,6 +360,6 @@ function ConsolePageContent() {
           ))}
         </ul>
       )}
-    </main>
+    </PageContainer>
   );
 }

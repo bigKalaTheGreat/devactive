@@ -1,5 +1,6 @@
 import HybridAnalyzer from "@/components/analyzer/HybridAnalyzer";
 import RequireSession from "@/components/auth/RequireSession";
+import { AppShell } from "@/components/layout/AppShell";
 
 export const metadata = {
   title: "DevActive Code Analyzer — DevActive",
@@ -10,7 +11,9 @@ export const metadata = {
 export default function AnalyzePage() {
   return (
     <RequireSession>
-      <HybridAnalyzer />
+      <AppShell>
+        <HybridAnalyzer />
+      </AppShell>
     </RequireSession>
   );
 }

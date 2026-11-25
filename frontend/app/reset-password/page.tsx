@@ -9,12 +9,9 @@ import {
   resetPassword,
 } from "../../lib/auth/auth";
 import { removeToken } from "../../lib/auth/storage";
-import {
-  AuthCard,
-  FormError,
-  PasswordInput,
-  SubmitButton,
-} from "../../components/auth/AuthCard";
+import { PasswordInput } from "../../components/auth/AuthCard";
+import { AuthForm, AuthSubmitButton } from "../../components/auth/AuthForm";
+import { Alert } from "../../components/ui/Alert";
 
 export default function ResetPasswordPage() {
   const tokenReadRef = useRef(false);
@@ -102,9 +99,10 @@ export default function ResetPasswordPage() {
   }
 
   return (
-    <AuthCard
+    <AuthForm
       title="Choose a new password"
       subtitle="Pick a new password for your account."
+      error={error || undefined}
     >
       {!tokenReady && (
         <p role="status" className="text-sm text-gray-500">
@@ -114,12 +112,9 @@ export default function ResetPasswordPage() {
 
       {tokenReady && success && (
         <div className="space-y-4">
-          <div
-            role="status"
-            className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700"
-          >
+          <Alert variant="success" className="text-sm">
             Your password has been reset. Please sign in again.
-          </div>
+          </Alert>
 
           <Link
             href="/login"
@@ -148,15 +143,19 @@ export default function ResetPasswordPage() {
             autoComplete="new-password"
           />
 
-          <FormError message={error || missingToken} />
+          {missingToken && (
+            <Alert variant="destructive" className="text-sm">
+              {missingToken}
+            </Alert>
+          )}
 
-          <SubmitButton
+          <AuthSubmitButton
             loading={loading}
             loadingLabel="Resetting..."
             disabled={!token}
           >
             Reset password
-          </SubmitButton>
+          </AuthSubmitButton>
         </form>
       )}
 
@@ -168,6 +167,6 @@ export default function ResetPasswordPage() {
           Request a new reset link
         </Link>
       </p>
-    </AuthCard>
+    </AuthForm>
   );
 }

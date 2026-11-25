@@ -135,11 +135,11 @@ describe("logout placement", () => {
     );
   });
 
-  it("the agent console header exposes the logout button", () => {
-    const consolePage = read("app/console/page.tsx");
+  it("the agent console page exposes the logout button via AppShell header", () => {
+    const appShell = read("components/layout/AppShell.tsx");
     assert.ok(
-      consolePage.includes("LogoutButton"),
-      "logout must be reachable from the agent console header",
+      appShell.includes("LogoutButton"),
+      "logout must be reachable from the AppShell header",
     );
   });
 });

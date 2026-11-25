@@ -5,14 +5,9 @@ import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { register } from "../../lib/auth/auth";
-import {
-  AuthCard,
-  FormError,
-  PasswordInput,
-  SubmitButton,
-  inputClassName,
-  labelClassName,
-} from "../../components/auth/AuthCard";
+import { PasswordInput } from "../../components/auth/AuthCard";
+import { AuthForm, AuthSubmitButton } from "../../components/auth/AuthForm";
+import { Input } from "../../components/ui/Input";
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -67,42 +62,52 @@ export default function RegisterPage() {
     }
   }
 
+  function passwordStrength(value: string): {
+    score: number;
+    label: string;
+  } {
+    let score = 0;
+    if (value.length >= 8) score += 1;
+    if (/[a-z]/.test(value) && /[A-Z]/.test(value)) score += 1;
+    if (/[0-9]/.test(value)) score += 1;
+    if (/[^A-Za-z0-9]/.test(value)) score += 1;
+
+    const labels = ["Too weak", "Weak", "Fair", "Good", "Strong"];
+    return { score, label: labels[Math.min(score, 4)] };
+  }
+
+  const strength = passwordStrength(password);
+
   return (
-    <AuthCard
+    <AuthForm
       title="Create your account"
       subtitle="Sign up to Devactive"
+      error={error || undefined}
+      notice={notice || undefined}
     >
       <form onSubmit={handleSubmit} className="space-y-5">
         <div>
-          <label htmlFor="email" className={labelClassName}>
-            Email
-          </label>
-
-          <input
+          <Input
             id="email"
+            label="Email"
             type="email"
             value={email}
             onChange={(event) => setEmail(event.target.value)}
             required
             autoComplete="email"
-            className={inputClassName}
             placeholder="you@example.com"
           />
         </div>
 
         <div>
-          <label htmlFor="username" className={labelClassName}>
-            Username
-          </label>
-
-          <input
+          <Input
             id="username"
+            label="Username"
             type="text"
             value={username}
             onChange={(event) => setUsername(event.target.value)}
             required
             autoComplete="username"
-            className={inputClassName}
             placeholder="yourname"
           />
         </div>
@@ -115,23 +120,38 @@ export default function RegisterPage() {
           autoComplete="new-password"
         />
 
-        <FormError message={error} />
-
-        {notice && (
-          <div
-            role="status"
-            className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700"
+        <div className="mt-1 flex w-full">
+          <span
+            className={`h-1.5 flex-1 rounded-full overflow-hidden ${
+              password.length > 0 ? "" : "opacity-0"
+            }`}
           >
-            {notice}
-          </div>
-        )}
+            <span
+              className={`h-full ${
+                strength.score <= 1
+                  ? "bg-red-500"
+                  : strength.score <= 2
+                    ? "bg-amber-500"
+                    : strength.score <= 3
+                      ? "bg-yellow-400"
+                      : strength.score <= 4
+                        ? "bg-green-400"
+                        : "bg-green-600"
+              } transition-all duration-300`}
+              style={{ width: `${Math.min((strength.score / 4) * 100, 100)}%` }}
+            />
+          </span>
+          <span className="ml-2 text-xs font-medium text-gray-500">
+            {strength.label}
+          </span>
+        </div>
 
-        <SubmitButton loading={loading} loadingLabel="Creating account...">
+        <AuthSubmitButton loading={loading} loadingLabel="Creating account...">
           Create account
-        </SubmitButton>
+        </AuthSubmitButton>
       </form>
 
-      <p className="mt-6 text-center text-sm text-gray-500">
+      <div className="mt-6 text-center text-sm text-gray-500">
         Already have an account?{" "}
         <Link
           href="/login"
@@ -139,7 +159,7 @@ export default function RegisterPage() {
         >
           Sign in
         </Link>
-      </p>
+      </div>
 
       {notice && (
         <p className="mt-3 text-center text-sm text-gray-500">
@@ -152,6 +172,6 @@ export default function RegisterPage() {
           </button>
         </p>
       )}
-    </AuthCard>
+    </AuthForm>
   );
 }

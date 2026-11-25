@@ -2,6 +2,17 @@
 
 import { ReactNode, useState } from "react";
 
+import { Alert } from "../ui/Alert";
+import { Button } from "../ui/Button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "../ui/Card";
+import { Input } from "../ui/Input";
+
 export function AuthCard({
   title,
   subtitle,
@@ -13,19 +24,19 @@ export function AuthCard({
 }) {
   return (
     <main className="flex min-h-screen items-center justify-center bg-gray-50 px-6">
-      <div className="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-8 shadow-sm">
-        <div className="mb-8">
-          <h1 className="text-2xl font-semibold text-gray-900">
+      <Card className="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-8 shadow-sm">
+        <CardHeader className="mb-8">
+          <CardTitle className="text-2xl font-semibold text-gray-900">
             {title}
-          </h1>
+          </CardTitle>
 
-          <p className="mt-2 text-sm text-gray-500">
+          <CardDescription className="mt-2 text-sm text-gray-500">
             {subtitle}
-          </p>
-        </div>
+          </CardDescription>
+        </CardHeader>
 
-        {children}
-      </div>
+        <CardContent>{children}</CardContent>
+      </Card>
     </main>
   );
 }
@@ -36,12 +47,9 @@ export function FormError({ message }: { message: string }) {
   }
 
   return (
-    <div
-      role="alert"
-      className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600"
-    >
+    <Alert variant="destructive" className="px-3 py-2 text-sm">
       {message}
-    </div>
+    </Alert>
   );
 }
 
@@ -51,12 +59,9 @@ export function FormNotice({ message }: { message: string }) {
   }
 
   return (
-    <div
-      role="status"
-      className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700"
-    >
+    <Alert variant="success" className="px-3 py-2 text-sm">
       {message}
-    </div>
+    </Alert>
   );
 }
 
@@ -72,13 +77,16 @@ export function SubmitButton({
   disabled?: boolean;
 }) {
   return (
-    <button
+    <Button
       type="submit"
+      variant="primary"
+      size="lg"
+      loading={loading}
       disabled={loading || disabled}
-      className="w-full rounded-lg bg-black px-4 py-3 text-sm font-medium text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+      className="w-full"
     >
       {loading ? loadingLabel : children}
-    </button>
+    </Button>
   );
 }
 
@@ -114,14 +122,14 @@ export function PasswordInput({
       </label>
 
       <div className="relative">
-        <input
+        <Input
           id={id}
           type={visible ? "text" : "password"}
           value={value}
           onChange={(event) => onChange(event.target.value)}
           required={required}
           autoComplete={autoComplete}
-          className={`${inputClassName} pr-16`}
+          className="pr-16"
           placeholder={placeholder}
         />
 

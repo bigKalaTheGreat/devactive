@@ -9,13 +9,9 @@ import {
   resendVerification,
   verifyEmail,
 } from "../../lib/auth/auth";
-import {
-  AuthCard,
-  FormError,
-  SubmitButton,
-  inputClassName,
-  labelClassName,
-} from "../../components/auth/AuthCard";
+import { AuthForm, AuthSubmitButton } from "../../components/auth/AuthForm";
+import { Alert } from "../../components/ui/Alert";
+import { Input } from "../../components/ui/Input";
 
 type VerifyState =
   | "waiting"
@@ -123,9 +119,10 @@ export default function VerifyPage() {
   }
 
   return (
-    <AuthCard
+    <AuthForm
       title="Verify your email"
       subtitle="Confirm your address to unlock your Devactive workspace."
+      error={state === "failed" ? error : undefined}
     >
       {state === "verifying" && (
         <p role="status" className="text-sm text-gray-500">
@@ -135,12 +132,9 @@ export default function VerifyPage() {
 
       {state === "success" && (
         <div className="space-y-4">
-          <div
-            role="status"
-            className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700"
-          >
+          <Alert variant="success" className="text-sm">
             Your email is verified. You can now sign in.
-          </div>
+          </Alert>
 
           <Link
             href="/login"
@@ -153,8 +147,6 @@ export default function VerifyPage() {
 
       {state === "failed" && (
         <div className="space-y-4">
-          <FormError message={error} />
-
           <p className="text-sm text-gray-500">
             The link may have expired or already been used. Request a new
             one below.
@@ -165,34 +157,31 @@ export default function VerifyPage() {
       {state !== "success" && (
         <form onSubmit={handleResend} className="mt-6 space-y-4">
           <div>
-            <label htmlFor="resend-email" className={labelClassName}>
-              Email for a new verification link
-            </label>
-
-            <input
+            <Input
               id="resend-email"
+              label="Email for a new verification link"
               type="email"
               value={resendEmail}
               onChange={(event) => setResendEmail(event.target.value)}
               required
               autoComplete="email"
-              className={inputClassName}
               placeholder="you@example.com"
             />
           </div>
 
-          <FormError message={resendError} />
-
-          {resendMessage && (
-            <div
-              role="status"
-              className="rounded-lg bg-green-50 px-3 py-2 text-sm text-green-700"
-            >
-              {resendMessage}
-            </div>
+          {resendError && (
+            <Alert variant="destructive" className="text-sm">
+              {resendError}
+            </Alert>
           )}
 
-          <SubmitButton
+          {resendMessage && (
+            <Alert variant="success" className="text-sm">
+              {resendMessage}
+            </Alert>
+          )}
+
+          <AuthSubmitButton
             loading={resendLoading}
             loadingLabel="Sending..."
             disabled={cooldown > 0}
@@ -200,7 +189,7 @@ export default function VerifyPage() {
             {cooldown > 0
               ? `Wait ${cooldown}s to resend`
               : "Resend verification email"}
-          </SubmitButton>
+          </AuthSubmitButton>
         </form>
       )}
 
@@ -212,6 +201,6 @@ export default function VerifyPage() {
           Back to sign in
         </Link>
       </p>
-    </AuthCard>
+    </AuthForm>
   );
 }
