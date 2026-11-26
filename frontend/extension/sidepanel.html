@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DevActive Analyzer</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">DevActive <span class="brand-sub">Analyzer</span></div>
+      <button id="btnSettings" class="icon-btn" title="API settings">&#9881;</button>
+    </header>
+
+    <!-- API settings -->
+    <section id="panelSettings" class="card hidden">
+      <div class="section-title">API settings</div>
+      <label>DevActive backend URL</label>
+      <input id="inputApiBase" type="url" placeholder="http://localhost:8000" />
+      <div class="hint">Use https:// in production. Changing this clears nothing.</div>
+      <button id="btnSaveApi" class="btn btn-primary">Save</button>
+      <button id="btnCancelApi" class="btn btn-outline">Cancel</button>
+      <div id="msgApi" class="msg"></div>
+    </section>
+
+    <!-- Authentication -->
+    <section id="panelAuth" class="card hidden">
+      <div class="section-title">Sign in to DevActive</div>
+
+      <div class="form-group">
+        <label>Email</label>
+        <input id="inputEmail" type="email" placeholder="you@example.com" />
+      </div>
+      <div class="form-group">
+        <label>Password</label>
+        <input id="inputPassword" type="password" placeholder="&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;" />
+      </div>
+      <div class="form-group">
+        <label>Username (register only)</label>
+        <input id="inputUsername" type="text" placeholder="devuser" />
+      </div>
+
+      <div class="btn-row">
+        <button id="btnLogin" class="btn btn-primary">Sign in</button>
+        <button id="btnRegister" class="btn btn-outline">Register</button>
+      </div>
+
+      <div class="form-group">
+        <label>Verify email (paste token from verification email)</label>
+        <input id="inputVerifyToken" type="text" placeholder="verification token" />
+        <button id="btnVerify" class="btn btn-outline">Verify email</button>
+      </div>
+
+      <div id="msgAuth" class="msg"></div>
+      <div class="divider">or</div>
+      <p class="hint">Already have an account? Sign in above. New users: register, then verify your email before analyzing.</p>
+    </section>
+
+    <!-- Analyzer (shown when authenticated) -->
+    <section id="panelAnalyzer" class="card hidden">
+      <div class="header-row">
+        <div class="section-title">Code Analyzer</div>
+        <button id="btnLogout" class="btn btn-danger">Log out</button>
+      </div>
+
+      <div class="engine-bar">
+        <label>Engine</label>
+        <select id="inputEngine">
+          <option value="backend">DevActive Backend</option>
+          <option value="firebase">Firebase Hybrid</option>
+        </select>
+      </div>
+
+      <div class="form-group">
+        <label>Source code</label>
+        <textarea id="inputCode" rows="8" placeholder="Paste source code to analyze..."></textarea>
+        <div class="row-actions">
+          <button id="btnClear" class="btn btn-outline">Clear</button>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label>Language</label>
+          <select id="inputLanguage">
+            <option>python</option>
+            <option>javascript</option>
+            <option>typescript</option>
+            <option>go</option>
+            <option>java</option>
+            <option>kotlin</option>
+            <option>rust</option>
+            <option>plaintext</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Instruction</label>
+          <input id="inputInstruction" type="text" value="Review this code for bugs." />
+        </div>
+      </div>
+
+      <button id="btnAnalyze" class="btn btn-primary">Analyze</button>
+
+      <!-- Results -->
+      <section id="panelResult" class="card hidden">
+        <div class="section-title">Result</div>
+        <div class="meta" id="metaResult"></div>
+        <pre id="outputResult"></pre>
+        <div class="assist">
+          <div class="form-group">
+            <label>Follow-up question / correction request</label>
+            <input id="inputAssist" type="text" placeholder="Ask a follow-up or request a correction..." />
+          </div>
+          <button id="btnAssist" class="btn btn-outline">Request assistance</button>
+          <div id="msgAssist" class="msg"></div>
+        </div>
+        <p class="hint">Proposed corrections are suggestions only — they are not applied or independently verified.</p>
+      </section>
+
+      <!-- History -->
+      <section id="panelHistory" class="card hidden">
+        <div class="section-title">History</div>
+        <ul id="listHistory"></ul>
+        <p id="emptyHistory" class="hint hidden">No analyzer history yet.</p>
+      </section>
+
+      <div id="msgAnalyzer" class="msg"></div>
+    </section>
+
+    <footer class="footer">
+      <span id="userEmail" class="user-email"></span>
+    </footer>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

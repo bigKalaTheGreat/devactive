@@ -285,6 +285,63 @@ class Message(Base):
     )
 
 
+class AnalyzerSession(Base):
+    """A single analyzer run (analysis or assistance), owned by a user.
+
+    Kept separate from Conversation/Message so analyzer workspaces do
+    not pollute the chat orchestrator's schema. History is retained
+    indefinitely (no automatic deletion limit).
+    """
+
+    __tablename__ = "analyzer_sessions"
+    __table_args__ = (
+        Index("ix_analyzer_sessions_user_id", "user_id"),
+        Index("ix_analyzer_sessions_parent_session_id", "parent_session_id"),
+        Index("ix_analyzer_sessions_created_at", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    engine: Mapped[str] = mapped_column(
+        String(20), nullable=False
+    )  # "backend" | "firebase"
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    code: Mapped[str] = mapped_column(Text, nullable=False)
+    language: Mapped[str] = mapped_column(String(50), nullable=False)
+    instruction: Mapped[str] = mapped_column(Text, nullable=False)
+
+    result: Mapped[str] = mapped_column(Text, nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # Links a follow-up / correction session to the session it responds to.
+    parent_session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("analyzer_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
 # -------------------------------------------------------------------
 # Phase 1 — Persistent Engineering Knowledge
 # -------------------------------------------------------------------

@@ -21,9 +21,10 @@ from sqlalchemy import text
 from app.ai.providers.base import AIProvider
 from app.ai.service import ai_service
 from app.database.connection import AsyncSessionLocal
-from app.database.models import User
+from app.database.models import AnalyzerSession, User
 from app.main import app
 from app.security.password import hash_password
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class FakeSuccessProvider(AIProvider):
@@ -439,5 +440,186 @@ async def test_assist_empty_output_is_safe(monkeypatch):
         token = await get_auth_token(user.email)
         resp = await post_assist(token, valid_assist_payload())
         assert resp.status_code == 502
+    finally:
+        await delete_test_user(user.id)
+
+
+async def create_analyzer_session(user_id: int, db) -> int:
+    session = AnalyzerSession(
+        user_id=user_id,
+        engine="backend",
+        title="Test session",
+        code="def foo(): pass",
+        language="python",
+        instruction="Review this.",
+        result="No issues found.",
+        provider="test",
+        model_name="test-model",
+        latency_ms=10,
+    )
+    db.add(session)
+    await db.commit()
+    await db.refresh(session)
+    return session.id
+
+
+async def post_assist_with_parent(token: str | None, parent_session_id: int | None):
+    payload = valid_assist_payload()
+    if parent_session_id is not None:
+        payload["parent_session_id"] = parent_session_id
+    transport = ASGITransport(app=app)
+    headers = auth_headers(token) if token else {}
+    async with AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        return await client.post(
+            "/analyzer/assist", json=payload, headers=headers
+        )
+
+
+async def get_session(session_id: int, token: str | None):
+    transport = ASGITransport(app=app)
+    headers = auth_headers(token) if token else {}
+    async with AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        return await client.get(
+            f"/analyzer/sessions/{session_id}", headers=headers
+        )
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_rejects_foreign_parent_session(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    owner = await create_test_user()
+    try:
+        owner_token = await get_auth_token(owner.email)
+        async with AsyncSessionLocal() as db:
+            parent_id = await create_analyzer_session(owner.id, db)
+        attacker = await create_test_user()
+        try:
+            attacker_token = await get_auth_token(attacker.email)
+            resp = await post_assist_with_parent(attacker_token, parent_id)
+            assert resp.status_code == 404, resp.text
+        finally:
+            await delete_test_user(attacker.id)
+    finally:
+        await delete_test_user(owner.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_rejects_nonexistent_parent_session(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await post_assist_with_parent(token, 999999)
+        assert resp.status_code == 404, resp.text
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_allows_same_user_parent_session(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        async with AsyncSessionLocal() as db:
+            parent_id = await create_analyzer_session(user.id, db)
+        resp = await post_assist_with_parent(token, parent_id)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["assistance_text"] == "No bugs found."
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_assist_persistence_failure_returns_error(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+
+        original_commit = AsyncSession.commit
+        call_count = 0
+
+        async def _failing_commit(self):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RuntimeError("database write failed")
+            return await original_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _failing_commit)
+
+        resp = await post_assist(token, valid_assist_payload())
+        assert resp.status_code == 500, resp.text
+        assert "saved" in resp.json()["detail"].lower()
+
+        monkeypatch.undo()
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_analyze_persistence_failure_returns_error(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+
+        original_commit = AsyncSession.commit
+        call_count = 0
+
+        async def _failing_commit(self):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RuntimeError("database write failed")
+            return await original_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _failing_commit)
+
+        resp = await post_analyze(token, valid_payload())
+        assert resp.status_code == 500, resp.text
+        assert "saved" in resp.json()["detail"].lower()
+
+        monkeypatch.undo()
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_rejects_cross_user_access(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    owner = await create_test_user()
+    try:
+        owner_token = await get_auth_token(owner.email)
+        async with AsyncSessionLocal() as db:
+            session_id = await create_analyzer_session(owner.id, db)
+        attacker = await create_test_user()
+        try:
+            attacker_token = await get_auth_token(attacker.email)
+            resp = await get_session(session_id, attacker_token)
+            assert resp.status_code == 404, resp.text
+        finally:
+            await delete_test_user(attacker.id)
+    finally:
+        await delete_test_user(owner.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_allows_owner_access(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        async with AsyncSessionLocal() as db:
+            session_id = await create_analyzer_session(user.id, db)
+        resp = await get_session(session_id, token)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["id"] == session_id
     finally:
         await delete_test_user(user.id)

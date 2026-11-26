@@ -11,10 +11,14 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.service import ai_service
+from app.database.connection import get_database
+from app.database.models import AnalyzerSession
 from app.security.dependencies import get_current_user
 from app.users.types import BaseUser
+from sqlalchemy import select
 
 router = APIRouter(prefix="/analyzer", tags=["Analyzer"])
 
@@ -42,6 +46,7 @@ class AssistRequest(BaseModel):
     language: str = Field(min_length=1)
     analysis_text: str = Field(min_length=1, max_length=MAX_ANALYSIS_CHARS + 1)
     instruction: str = Field(min_length=1)
+    parent_session_id: int | None = None
 
 
 class AssistResponse(BaseModel):
@@ -124,9 +129,8 @@ def _provider_identity() -> tuple[str, str]:
 async def analyze_code(
     payload: AnalyzeRequest,
     current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
 ):
-    _ = current_user
-
     code = payload.code.strip()
     language = payload.language.strip()
     instruction = payload.instruction.strip()
@@ -168,7 +172,32 @@ async def analyze_code(
 
     provider_name, model_name = _provider_identity()
 
-    # Submitted code and results are never persisted.
+    # Persist the analyzer session for user history (website + extension).
+    # Persistence failures are surfaced as errors; the client must not
+    # assume history was saved when the database rejected it.
+    try:
+        session = AnalyzerSession(
+            user_id=current_user.id,
+            engine="backend",
+            title=instruction[:120],
+            code=code,
+            language=language,
+            instruction=instruction,
+            result=analysis_text.strip(),
+            provider=provider_name,
+            model_name=model_name,
+            latency_ms=latency_ms,
+        )
+        db.add(session)
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        logger.warning("Analyzer session persistence failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Analysis completed but history could not be saved.",
+        )
+
     return AnalyzeResponse(
         analysis_text=analysis_text.strip(),
         provider=provider_name,
@@ -181,16 +210,14 @@ async def analyze_code(
 async def assist_code(
     payload: AssistRequest,
     current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
 ):
     """Provide interactive assistance (correction, explanation, follow-up)
     for a prior analyzer result.
 
     Uses the configured AI provider directly — the chat orchestrator, RAG,
-    and tools are not involved. Neither the submitted code nor the result
-    is persisted.
+    and tools are not involved.
     """
-    _ = current_user
-
     code = payload.code.strip()
     language = payload.language.strip()
     analysis_text = payload.analysis_text.strip()
@@ -211,6 +238,24 @@ async def assist_code(
             status_code=422,
             detail=f"Code exceeds the {MAX_CODE_CHARS} character limit.",
         )
+
+    # Parent-session ownership: verify the referenced session exists and
+    # belongs to the current user before accepting a follow-up.
+    if payload.parent_session_id is not None:
+        result = await db.execute(
+            select(AnalyzerSession).where(
+                AnalyzerSession.id == payload.parent_session_id
+            )
+        )
+        parent = result.scalar_one_or_none()
+        if parent is None:
+            raise HTTPException(
+                status_code=404, detail="Parent analyzer session not found"
+            )
+        if parent.user_id != current_user.id:
+            raise HTTPException(
+                status_code=404, detail="Parent analyzer session not found"
+            )
 
     prompt = build_assist_prompt(code, language, analysis_text, instruction)
 
@@ -235,7 +280,33 @@ async def assist_code(
 
     provider_name, model_name = _provider_identity()
 
-    # Submitted code and results are never persisted.
+    # Persist the assistance session for user history (website + extension).
+    # Persistence failures are surfaced as errors; the client must not
+    # assume history was saved when the database rejected it.
+    try:
+        session = AnalyzerSession(
+            user_id=current_user.id,
+            engine="backend",
+            title=instruction[:120],
+            code=code,
+            language=language,
+            instruction=instruction,
+            result=assistance_text.strip(),
+            provider=provider_name,
+            model_name=model_name,
+            latency_ms=latency_ms,
+            parent_session_id=payload.parent_session_id,
+        )
+        db.add(session)
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        logger.warning("Analyzer session persistence failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Assistance completed but history could not be saved.",
+        )
+
     return AssistResponse(
         assistance_text=assistance_text.strip(),
         provider=provider_name,

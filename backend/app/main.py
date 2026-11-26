@@ -15,6 +15,7 @@ from app.api.routes import experiences, knowledge
 from app.api.routes import verification
 from app.api.routes import agent_tasks, reviews
 from app.api.routes import analyzer
+from app.api.routes import analyzer_history
 from app.api.routes import deliveries, devices, projects
 from app.tools.loader import load_tools
 
@@ -69,6 +70,7 @@ app.include_router(knowledge.router)
 app.include_router(verification.router)
 app.include_router(agent_tasks.router)
 app.include_router(analyzer.router)
+app.include_router(analyzer_history.router)
 app.include_router(reviews.router)
 app.include_router(devices.router)
 app.include_router(projects.router)
