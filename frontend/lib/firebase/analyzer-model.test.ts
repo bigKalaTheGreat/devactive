@@ -59,7 +59,7 @@ describe("fail-closed app check", () => {
   const model = read("lib/firebase/analyzer-model.ts");
 
   it("keeps the officially supported reCAPTCHA provider", () => {
-    assert.ok(app.includes("ReCaptchaV3Provider"));
+    assert.ok(app.includes("ReCaptchaEnterpriseProvider"));
     assert.ok(app.includes("initializeAppCheck"));
   });
 
@@ -117,8 +117,8 @@ describe("fail-closed app check", () => {
     );
     assert.ok(debugBlock.includes("new CustomProvider("));
     assert.ok(
-      !debugBlock.includes("new ReCaptchaV3Provider("),
-      "debug mode must not construct a reCAPTCHA V3 provider",
+      !debugBlock.includes("new ReCaptchaEnterpriseProvider("),
+      "debug mode must not construct a reCAPTCHA Enterprise provider",
     );
   });
 
@@ -128,7 +128,7 @@ describe("fail-closed app check", () => {
       app.indexOf("} else {"),
     );
     assert.ok(
-      !/ReCaptchaV3Provider|grecaptcha/.test(debugBlock),
+      !/ReCaptchaEnterpriseProvider|grecaptcha/.test(debugBlock),
       "debug mode must not reference reCAPTCHA initialization",
     );
   });
@@ -138,7 +138,7 @@ describe("fail-closed app check", () => {
       app.indexOf("} else {"),
       app.indexOf("} catch (error) {"),
     );
-    assert.ok(prodBlock.includes("new ReCaptchaV3Provider("));
+    assert.ok(prodBlock.includes("new ReCaptchaEnterpriseProvider("));
     assert.ok(prodBlock.includes("config.appCheckSiteKey"));
   });
 

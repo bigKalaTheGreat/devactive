@@ -13,7 +13,7 @@ import { initializeApp, getApps, type FirebaseApp } from "firebase/app";
 import {
   initializeAppCheck,
   CustomProvider,
-  ReCaptchaV3Provider,
+  ReCaptchaEnterpriseProvider,
   type AppCheck,
 } from "firebase/app-check";
 import { appCheckRequirement, getFirebaseWebConfig } from "./config";
@@ -105,7 +105,7 @@ export function getAppCheckStatus(): {
       });
     } else {
       appCheck = initializeAppCheck(getFirebaseApp(), {
-        provider: new ReCaptchaV3Provider(config.appCheckSiteKey as string),
+        provider: new ReCaptchaEnterpriseProvider(config.appCheckSiteKey as string),
         isTokenAutoRefreshEnabled: true,
       });
     }
