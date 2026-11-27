@@ -9,7 +9,7 @@
     "lint": "eslint",
     "build:cf": "opennextjs-cloudflare build",
     "preview:cf": "opennextjs-cloudflare preview",
-    "deploy:cf": "opennextjs-cloudflare deploy",
+    "deploy:cf": "npm run build:cf && opennextjs-cloudflare deploy",
     "test:analyzer": "node --experimental-strip-types --test lib/analyzer/backend-analysis.test.ts lib/analyzer/hybrid-analysis.test.ts lib/analyzer/engine.test.ts",
     "test:firebase": "node --experimental-strip-types --test lib/firebase/capabilities.test.ts lib/firebase/config.test.ts lib/firebase/hybrid-runtime.test.ts lib/firebase/analyzer-model.test.ts",
     "test:frontend": "node --experimental-strip-types --test lib/auth/session.test.ts lib/auth/logout.test.ts lib/navigation/navigation.test.ts lib/analyzer/backend-analysis.test.ts lib/analyzer/hybrid-analysis.test.ts lib/analyzer/engine.test.ts lib/firebase/capabilities.test.ts lib/firebase/config.test.ts lib/firebase/hybrid-runtime.test.ts lib/firebase/analyzer-model.test.ts lib/api/delivery-discovery.test.ts"

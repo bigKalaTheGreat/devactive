@@ -112,10 +112,25 @@ export default function HybridAnalyzer() {
   /* Track whether the current draft was already saved to avoid duplicates */
   const savedSessionRef = useRef<number | null>(null);
 
-  const token = getToken();
+  /* Token is read only after mount (browser), never during server render,
+   * so localStorage is never touched outside the browser. */
+  const [token, setToken] = useState<string | null>(null);
+  const [tokenLoaded, setTokenLoaded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      if (cancelled) return;
+      setToken(getToken());
+      setTokenLoaded(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadHistory = useCallback(async () => {
-    if (!token) return;
+    if (!tokenLoaded || !token) return;
     setHistoryLoading(true);
     setHistoryError(null);
     try {
@@ -132,10 +147,10 @@ export default function HybridAnalyzer() {
     } finally {
       setHistoryLoading(false);
     }
-  }, [token, historyOffset]);
+  }, [token, tokenLoaded, historyOffset]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!tokenLoaded || !token) return;
     let cancelled = false;
     void (async () => {
       await loadHistory();
@@ -144,7 +159,7 @@ export default function HybridAnalyzer() {
     return () => {
       cancelled = true;
     };
-  }, [token, historyOffset, loadHistory]);
+  }, [token, tokenLoaded, historyOffset, loadHistory]);
 
   const handleLoadMore = useCallback(() => {
     if (historyLoading || history.length >= historyTotal) return;
@@ -206,7 +221,7 @@ export default function HybridAnalyzer() {
     try {
       const outcome = await runEngineAnalysis(engine, input, {
         backend: (inp) =>
-          analyzeViaBackend(getToken(), inp, (endpoint, options) =>
+          analyzeViaBackend(token, inp, (endpoint, options) =>
             apiClient(endpoint, options),
           ),
         firebase: (inp) =>
@@ -363,7 +378,7 @@ export default function HybridAnalyzer() {
     try {
       const outcome = await runEngineAssistance(result.engine, assistInput, {
         backend: (inp) =>
-          assistViaBackend(getToken(), inp, (endpoint, options) =>
+          assistViaBackend(token, inp, (endpoint, options) =>
             apiClient(endpoint, options),
           ),
         firebase: (inp) =>
