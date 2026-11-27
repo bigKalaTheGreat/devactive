@@ -298,6 +298,7 @@ class AnalyzerSession(Base):
         Index("ix_analyzer_sessions_user_id", "user_id"),
         Index("ix_analyzer_sessions_parent_session_id", "parent_session_id"),
         Index("ix_analyzer_sessions_created_at", "created_at"),
+        Index("ix_analyzer_sessions_inference_source", "inference_source"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -321,6 +322,12 @@ class AnalyzerSession(Base):
     provider: Mapped[str | None] = mapped_column(String(100), nullable=True)
     model_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # Genuine Firebase inference source: ON_DEVICE, IN_CLOUD, or UNCONFIRMED.
+    # Null for backend-engine sessions.
+    inference_source: Mapped[str | None] = mapped_column(
+        String(20), nullable=True
+    )
 
     # Links a follow-up / correction session to the session it responds to.
     parent_session_id: Mapped[int | None] = mapped_column(

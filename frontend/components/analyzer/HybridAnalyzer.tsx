@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * DevActive Code Analyzer workspace — dual-engine.
+ * DevActive Code Analyzer workspace — dual-engine with persistent history.
  *
  * Two independently selectable engines, strictly isolated:
  *   - DevActive Backend: the authenticated backend analyzer
@@ -12,15 +12,34 @@
  *
  * There is no automatic fallback between engines. Firebase
  * inference-origin labels come only from genuine response metadata.
+ *
+ * Persistent history:
+ *   - Completed backend results are auto-saved (backend persists them).
+ *   - Completed Firebase Hybrid results are persisted via
+ *     POST /analyzer/sessions with engine "firebase" and the genuine
+ *     inference source from response.metadata.
+ *   - Users can list, restore, continue, and delete sessions.
  */
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiClient } from "@/lib/api/client";
 import { getToken } from "@/lib/auth/storage";
-import { analyzeViaBackend, assistViaBackend } from "@/lib/analyzer/backend-analysis";
+import {
+  deleteSession,
+  getSession,
+  listSessions,
+  persistSession,
+  type AnalyzerSessionItem,
+} from "@/lib/api/analyzer";
+import {
+  analyzeViaBackend,
+  assistViaBackend,
+  type BackendAnalysisResult,
+} from "@/lib/analyzer/backend-analysis";
 import {
   runHybridAnalysis,
   assistHybridAnalysis,
+  type HybridAnalysisResult,
 } from "@/lib/analyzer/hybrid-analysis";
 import {
   DEFAULT_ENGINE,
@@ -53,6 +72,14 @@ const LANGUAGES = [
   "plaintext",
 ];
 
+const HISTORY_LIMIT = 20;
+
+function preview(text: string, max = 120): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= max) return trimmed;
+  return trimmed.slice(0, max).trimEnd() + "…";
+}
+
 export default function HybridAnalyzer() {
   const [engine, setEngine] = useState<AnalyzerEngine>(DEFAULT_ENGINE);
   const [code, setCode] = useState("");
@@ -68,11 +95,113 @@ export default function HybridAnalyzer() {
   const [assistanceRunning, setAssistanceRunning] = useState(false);
   const [assistanceInstruction, setAssistanceInstruction] = useState("");
 
+  /* History state */
+  const [history, setHistory] = useState<AnalyzerSessionItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [restoring, setRestoring] = useState<number | null>(null);
+  const [deleting, setDeleting] = useState<number | null>(null);
+  const [saveStatus, setSaveStatus] = useState<{
+    sessionId: number | null;
+    persisted: boolean;
+    error: string | null;
+  } | null>(null);
+
+  /* Track whether the current draft was already saved to avoid duplicates */
+  const savedSessionRef = useRef<number | null>(null);
+
+  const token = getToken();
+
+  const loadHistory = useCallback(async () => {
+    if (!token) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const response = await listSessions(token, {
+        limit: HISTORY_LIMIT,
+        offset: historyOffset,
+      });
+      setHistory(response.items);
+      setHistoryTotal(response.total);
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "Failed to load history.",
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [token, historyOffset]);
+
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    void (async () => {
+      await loadHistory();
+      return;
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, historyOffset, loadHistory]);
+
+  const handleLoadMore = useCallback(() => {
+    if (historyLoading || history.length >= historyTotal) return;
+    setHistoryOffset((prev) => prev + HISTORY_LIMIT);
+  }, [historyLoading, history.length, historyTotal]);
+
+  const handleRestore = async (session: AnalyzerSessionItem) => {
+    if (!token) return;
+    setRestoring(session.id);
+    try {
+      const record = await getSession(token, session.id);
+      setCode(record.code);
+      setLanguage(record.language);
+      setInstruction(record.instruction);
+      setEngine(record.engine as AnalyzerEngine);
+      setResult({
+        engine: record.engine as AnalyzerEngine,
+        result: {
+          ok: true,
+          analysisText: record.result,
+          provider: record.provider ?? null,
+          modelName: record.model_name ?? null,
+          latencyMs: record.latency_ms ?? 0,
+          inferenceOrigin:
+            record.engine === "firebase"
+              ? ((record.inference_source ??
+                  "UNCONFIRMED") as
+                  | "ON_DEVICE"
+                  | "IN_CLOUD"
+                  | "UNCONFIRMED")
+              : undefined,
+          onDevice: { supported: false, reason: "restored" },
+          deviceModelReady: false,
+        } as unknown as HybridAnalysisResult,
+      } as EngineDispatchResult);
+      setAssistance(null);
+      savedSessionRef.current = record.id;
+      setSaveStatus({
+        sessionId: record.id,
+        persisted: true,
+        error: null,
+      });
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "Failed to restore session.",
+      );
+    } finally {
+      setRestoring(null);
+    }
+  };
+
   async function handleRun() {
     if (running) return;
     setRunning(true);
     setResult(null);
     setProgress(null);
+    setSaveStatus(null);
     const input = { code, language, instruction };
     try {
       const outcome = await runEngineAnalysis(engine, input, {
@@ -93,11 +222,13 @@ export default function HybridAnalyzer() {
             (fraction) => setProgress(fraction),
           ),
       });
+
+      if (outcome.result.ok) {
+        await handleSave(outcome);
+      }
+
       setResult(outcome);
     } catch (error) {
-      // Both engines normally return failures as data; this guard only
-      // surfaces unexpected errors, still attributed to the selected
-      // engine with no fallback to the other engine.
       const message = error instanceof Error ? error.message : String(error);
       setResult(
         engine === "firebase"
@@ -116,43 +247,115 @@ export default function HybridAnalyzer() {
     }
   }
 
+  async function handleSave(outcome: EngineDispatchResult) {
+    if (!outcome.result.ok) return;
+    const analysis = outcome.result as {
+      analysisText?: string;
+      assistanceText?: string;
+      provider?: string | null;
+      modelName?: string | null;
+      latencyMs?: number;
+      inferenceOrigin?: string | null;
+      onDevice?: unknown;
+      deviceModelReady?: boolean;
+    };
+
+    const title = instruction.slice(0, 120);
+
+    let savedId: number | null = null;
+    let persisted = false;
+    let saveError: string | null = null;
+
+    if (token && outcome.engine === "backend") {
+      /* Backend already persisted; surface its session id. */
+      savedId = (analysis as { sessionId?: number | null }).sessionId ?? null;
+      persisted = (analysis as { persisted?: boolean }).persisted === true;
+      savedSessionRef.current = savedId;
+    } else if (token && outcome.engine === "firebase") {
+      /* Persist the completed Firebase result through the backend API. */
+      try {
+        const created = await persistSession(token, {
+          engine: "firebase",
+          title,
+          code,
+          language,
+          instruction,
+          result: analysis.analysisText ?? "",
+          provider: analysis.provider ?? null,
+          model_name: analysis.modelName ?? null,
+          latency_ms: analysis.latencyMs ?? null,
+          inference_source:
+            analysis.inferenceOrigin ?? "UNCONFIRMED",
+          parent_session_id: null,
+        });
+        savedId = created.id;
+        persisted = true;
+        savedSessionRef.current = created.id;
+      } catch (error) {
+        saveError =
+          error instanceof Error ? error.message : "Persistence failed.";
+        persisted = false;
+      }
+    }
+
+    setSaveStatus({ sessionId: savedId, persisted, error: saveError });
+    if (savedId) {
+      loadHistory();
+    }
+  }
+
+  async function handleRetrySave() {
+    if (!result || !result.result.ok || !token) return;
+    setSaveStatus(null);
+    await handleSave(result);
+  }
+
   async function handleAssistance(action: string) {
     if (assistanceRunning || !result) return;
     const analysis = result.result;
     if (analysis.ok === false) return;
 
-    const baseInstruction = result.engine === "firebase"
-      ? (analysis as { analysisText: string }).analysisText
-      : (analysis as { analysisText: string }).analysisText;
+    const baseInstruction =
+      result.engine === "firebase"
+        ? (analysis as { analysisText: string }).analysisText
+        : (analysis as { analysisText: string }).analysisText;
 
-    let instruction: string;
+    let instructionText: string;
     switch (action) {
       case "correct-finding":
-        instruction =
+        instructionText =
           "Correct this finding. Show the corrected code snippet and explain what was wrong and how the fix addresses it.";
         break;
       case "correct-function":
-        instruction =
+        instructionText =
           "Show the complete corrected function based on the findings above. Include the full function code with the fix applied.";
         break;
       case "explain-why":
-        instruction =
+        instructionText =
           "Explain why the proposed correction works. Describe the root cause of the issue and how the fix resolves it.";
         break;
       case "alternative":
-        instruction =
+        instructionText =
           "Suggest alternative solutions to address the findings above. Show alternative code approaches and explain the trade-offs of each.";
         break;
       default:
-        instruction = assistanceInstruction.trim() || action;
+        instructionText = assistanceInstruction.trim() || action;
         break;
     }
 
+    const backendResult =
+      result.engine === "backend"
+        ? (result.result as BackendAnalysisResult)
+        : null;
     const assistInput: EngineAssistInput = {
       code,
       language,
       analysisText: baseInstruction,
-      instruction,
+      instruction: instructionText,
+      parentSessionId:
+        backendResult !== null && backendResult.ok === true
+          ? backendResult.sessionId
+          : null,
     };
 
     setAssistanceRunning(true);
@@ -189,9 +392,37 @@ export default function HybridAnalyzer() {
     }
   }
 
+  const handleDelete = async (session: AnalyzerSessionItem) => {
+    if (!window.confirm(`Delete "${session.title || session.code.slice(0, 40)}…"?`)) return;
+    if (!token) return;
+    setDeleting(session.id);
+    try {
+      await deleteSession(token, session.id);
+      setHistory((items) => items.filter((item) => item.id !== session.id));
+      setHistoryTotal((total) => total - 1);
+      if (savedSessionRef.current === session.id) {
+        savedSessionRef.current = null;
+        setSaveStatus(null);
+      }
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "Failed to delete session.",
+      );
+    } finally {
+      setDeleting(null);
+    }
+  };
+
+  const handleClearResult = () => {
+    setResult(null);
+    setAssistance(null);
+    setSaveStatus(null);
+    savedSessionRef.current = null;
+  };
+
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-4xl flex-col gap-6 px-4 py-8 sm:px-6">
-      <header className="border-b border-gray-200 pb-4">
+      <header className="border-b border-gray-200 pb-4 flex flex-col gap-2">
         <h1 className="text-lg font-semibold text-gray-900">
           DevActive Code Analyzer
         </h1>
@@ -332,6 +563,53 @@ export default function HybridAnalyzer() {
           </p>
         )}
       </section>
+
+      {/* Persistence feedback */}
+      {saveStatus && (
+        <section
+          className={`rounded-lg px-3 py-2 text-sm flex items-center gap-2 ${
+            saveStatus.persisted
+              ? "border-green-200 bg-green-50 text-green-800"
+              : "border-red-200 bg-red-50 text-red-800"
+          }`}
+        >
+          {saveStatus.persisted ? (
+            <>
+              <span className="font-medium">Saved to history.</span>
+              {saveStatus.sessionId && (
+                <span className="ml-2 text-xs opacity-80">Session #{saveStatus.sessionId}</span>
+              )}
+              <button
+                type="button"
+                onClick={handleClearResult}
+                className="ml-auto text-xs underline"
+              >
+                Dismiss
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="font-medium">
+                Analysis complete but not saved.{saveStatus.error ? ` (${saveStatus.error})` : ""}
+              </span>
+              <button
+                type="button"
+                onClick={handleRetrySave}
+                className="ml-2 text-sm underline"
+              >
+                Retry save
+              </button>
+              <button
+                type="button"
+                onClick={handleClearResult}
+                className="ml-auto text-xs underline"
+              >
+                Dismiss
+              </button>
+            </>
+          )}
+        </section>
+      )}
 
       {result && (
         <section className="flex flex-col gap-3 rounded-xl border border-gray-200 bg-white px-4 py-4">
@@ -527,6 +805,103 @@ export default function HybridAnalyzer() {
           )}
         </section>
       )}
+
+      {/* History panel */}
+      <section className="flex flex-col gap-3 rounded-xl border border-gray-200 bg-white px-4 py-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-gray-900">
+              History ({historyTotal})
+            </h2>
+            {historyError && (
+              <p className="mt-1 text-xs text-red-600">{historyError}</p>
+            )}
+          </div>
+          {history.length > 0 && (
+            <button
+              type="button"
+              onClick={handleLoadMore}
+              disabled={historyLoading || history.length >= historyTotal}
+              className="shrink-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-900 transition hover:bg-gray-50 disabled:opacity-40"
+            >
+              {historyLoading ? "Loading…" : "Load more"}
+            </button>
+          )}
+        </div>
+
+        {historyLoading && history.length === 0 && (
+          <div className="flex items-center justify-center py-8 text-sm text-gray-500">
+            Loading history…
+          </div>
+        )}
+
+        {!historyLoading && history.length === 0 && !historyError && (
+          <div className="flex flex-col items-center justify-center py-8 text-sm text-gray-500">
+            <p>No analysis history yet.</p>
+            <p className="mt-1 text-xs opacity-60">
+              Analyze code to see previous sessions here.
+            </p>
+          </div>
+        )}
+
+        {!historyLoading && history.length > 0 && (
+          <ul className="divide-y divide-gray-100">
+            {history.map((session) => {
+              const isRestoring = restoring === session.id;
+              const isDeleting = deleting === session.id;
+              return (
+                <li
+                  key={session.id}
+                  className="flex flex-col gap-2 p-3 rounded-lg border border-transparent hover:border-gray-200 hover:bg-gray-50"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex flex-col gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleRestore(session)}
+                        disabled={isRestoring || isDeleting}
+                        className="text-left truncate font-medium text-gray-900 hover:underline"
+                      >
+                        {session.title || session.code.slice(0, 60)}
+                      </button>
+                      <div className="flex flex-wrap gap-2 text-xs text-gray-500">
+                        <span>{session.language}</span>
+                        <span>
+                          {ENGINE_LABELS[session.engine as AnalyzerEngine] ?? session.engine}
+                        </span>
+                        <span>{new Date(session.created_at).toLocaleDateString()}</span>
+                      </div>
+                    </div>
+                    <div className="flex flex-col gap-1 sm:flex-row items-end">
+                      <p className="text-xs text-gray-400 truncate max-w-xs">
+                        {preview(session.result)}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleRestore(session)}
+                        disabled={isRestoring || isDeleting}
+                        className="shrink-0 rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                        aria-label={`Restore ${session.title || session.code.slice(0, 40)}`}
+                      >
+                        {isRestoring ? "Restoring…" : "Restore"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(session)}
+                        disabled={isDeleting}
+                        className="shrink-0 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                        aria-label={`Delete ${session.title || session.code.slice(0, 40)}`}
+                      >
+                        {isDeleting ? "Deleting…" : "Delete"}
+                      </button>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
     </main>
   );
 }

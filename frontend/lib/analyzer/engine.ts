@@ -76,6 +76,7 @@ export interface EngineAssistInput {
   language: string;
   analysisText: string;
   instruction: string;
+  parentSessionId?: number | null;
 }
 
 /** Successful assistance result. */

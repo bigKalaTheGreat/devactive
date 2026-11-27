@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import text, update
 
 from app.ai.providers.base import AIProvider
 from app.ai.service import ai_service
@@ -536,7 +536,7 @@ async def test_assist_allows_same_user_parent_session(monkeypatch):
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_assist_persistence_failure_returns_error(monkeypatch):
+async def test_assist_persistence_failure_returns_persisted_false(monkeypatch):
     install_provider(monkeypatch, FakeSuccessProvider())
     user = await create_test_user()
     try:
@@ -555,8 +555,10 @@ async def test_assist_persistence_failure_returns_error(monkeypatch):
         monkeypatch.setattr(AsyncSession, "commit", _failing_commit)
 
         resp = await post_assist(token, valid_assist_payload())
-        assert resp.status_code == 500, resp.text
-        assert "saved" in resp.json()["detail"].lower()
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["persisted"] is False
+        assert body["session_id"] is None
 
         monkeypatch.undo()
     finally:
@@ -564,7 +566,7 @@ async def test_assist_persistence_failure_returns_error(monkeypatch):
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_analyze_persistence_failure_returns_error(monkeypatch):
+async def test_analyze_persistence_failure_returns_persisted_false(monkeypatch):
     install_provider(monkeypatch, FakeSuccessProvider())
     user = await create_test_user()
     try:
@@ -583,8 +585,10 @@ async def test_analyze_persistence_failure_returns_error(monkeypatch):
         monkeypatch.setattr(AsyncSession, "commit", _failing_commit)
 
         resp = await post_analyze(token, valid_payload())
-        assert resp.status_code == 500, resp.text
-        assert "saved" in resp.json()["detail"].lower()
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["persisted"] is False
+        assert body["session_id"] is None
 
         monkeypatch.undo()
     finally:
@@ -623,3 +627,303 @@ async def test_history_allows_owner_access(monkeypatch):
         assert resp.json()["id"] == session_id
     finally:
         await delete_test_user(user.id)
+
+
+async def list_sessions(token: str | None, limit: int | None = None, offset: int | None = None):
+    transport = ASGITransport(app=app)
+    headers = auth_headers(token) if token else {}
+    params = []
+    if limit is not None:
+        params.append(f"limit={limit}")
+    if offset is not None:
+        params.append(f"offset={offset}")
+    query = "&".join(params)
+    endpoint = f"/analyzer/sessions?{query}" if query else "/analyzer/sessions"
+    async with AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        return await client.get(endpoint, headers=headers)
+
+
+async def delete_session(session_id: int, token: str | None):
+    transport = ASGITransport(app=app)
+    headers = auth_headers(token) if token else {}
+    async with AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as client:
+        return await client.delete(f"/analyzer/sessions/{session_id}", headers=headers)
+
+
+async def create_analyzer_session_full(user_id: int, db, engine="backend", inference_source=None, title="Test session"):
+    session = AnalyzerSession(
+        user_id=user_id,
+        engine=engine,
+        title=title,
+        code="def foo(): pass",
+        language="python",
+        instruction="Review this.",
+        result="No issues found.",
+        provider="test",
+        model_name="test-model",
+        latency_ms=10,
+        inference_source=inference_source,
+    )
+    db.add(session)
+    await db.commit()
+    await db.refresh(session)
+    return session.id
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_list_returns_only_owned_sessions(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    owner = await create_test_user()
+    try:
+        owner_token = await get_auth_token(owner.email)
+        async with AsyncSessionLocal() as db:
+            await create_analyzer_session_full(owner.id, db)
+            await create_analyzer_session_full(owner.id, db)
+        attacker = await create_test_user()
+        try:
+            attacker_token = await get_auth_token(attacker.email)
+            async with AsyncSessionLocal() as db:
+                await create_analyzer_session_full(attacker.id, db)
+            resp = await list_sessions(owner_token)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["total"] == 2
+            assert len(body["items"]) == 2
+        finally:
+            await delete_test_user(attacker.id)
+    finally:
+        await delete_test_user(owner.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_pagination(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        async with AsyncSessionLocal() as db:
+            for i in range(5):
+                await create_analyzer_session_full(user.id, db, title=f"Session {i}")
+        resp = await list_sessions(token, limit=2, offset=0)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["limit"] == 2
+        assert body["offset"] == 0
+        assert body["total"] == 5
+        assert len(body["items"]) == 2
+        assert body["has_more"] is True
+
+        resp2 = await list_sessions(token, limit=2, offset=2)
+        assert resp2.status_code == 200
+        body2 = resp2.json()
+        assert len(body2["items"]) == 2
+        assert body2["has_more"] is True
+
+        resp3 = await list_sessions(token, limit=2, offset=4)
+        assert resp3.status_code == 200
+        body3 = resp3.json()
+        assert len(body3["items"]) == 1
+        assert body3["has_more"] is False
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_delete_own_session(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        async with AsyncSessionLocal() as db:
+            session_id = await create_analyzer_session_full(user.id, db)
+        resp = await delete_session(session_id, token)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["ok"] is True
+
+        # Gone from list.
+        list_resp = await list_sessions(token)
+        assert list_resp.status_code == 200
+        assert list_resp.json()["total"] == 0
+
+        # Gone from get.
+        get_resp = await get_session(session_id, token)
+        assert get_resp.status_code == 404
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_delete_rejects_cross_user(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    owner = await create_test_user()
+    try:
+        owner_token = await get_auth_token(owner.email)
+        async with AsyncSessionLocal() as db:
+            session_id = await create_analyzer_session_full(owner.id, db)
+        attacker = await create_test_user()
+        try:
+            attacker_token = await get_auth_token(attacker.email)
+            resp = await delete_session(session_id, attacker_token)
+            assert resp.status_code == 404, resp.text
+        finally:
+            await delete_test_user(attacker.id)
+    finally:
+        await delete_test_user(owner.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_delete_nonexistent_session(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        resp = await delete_session(999999, token)
+        assert resp.status_code == 404, resp.text
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_delete_preserves_parent_session(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        async with AsyncSessionLocal() as db:
+            parent_id = await create_analyzer_session_full(user.id, db)
+            child_id = await create_analyzer_session_full(user.id, db)
+            # Set child's parent by direct update.
+            from sqlalchemy import update
+            await db.execute(
+                update(AnalyzerSession)
+                .where(AnalyzerSession.id == child_id)
+                .values(parent_session_id=parent_id)
+            )
+            await db.commit()
+        # Delete parent; child's parent_session_id should be SET NULL.
+        resp = await delete_session(parent_id, token)
+        assert resp.status_code == 200, resp.text
+        child_resp = await get_session(child_id, token)
+        assert child_resp.status_code == 200
+        assert child_resp.json()["parent_session_id"] is None
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_create_firebase_session(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+        payload = {
+            "engine": "firebase",
+            "title": "Firebase session",
+            "code": "def add(a, b):\n    return a + b\n",
+            "language": "python",
+            "instruction": "Review this.",
+            "result": "No issues found.",
+            "provider": "gemini",
+            "model_name": "gemini-3.5-flash-lite",
+            "latency_ms": 42,
+            "inference_source": "ON_DEVICE",
+        }
+        transport = ASGITransport(app=app)
+        headers = auth_headers(token)
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            resp = await client.post(
+                "/analyzer/sessions", json=payload, headers=headers
+            )
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["engine"] == "firebase"
+        assert body["inference_source"] == "ON_DEVICE"
+        assert body["provider"] == "gemini"
+        assert body["model_name"] == "gemini-3.5-flash-lite"
+        assert body["latency_ms"] == 42
+        assert body["parent_session_id"] is None
+    finally:
+        await delete_test_user(user.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_create_rejects_foreign_parent(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    owner = await create_test_user()
+    try:
+        owner_token = await get_auth_token(owner.email)
+        async with AsyncSessionLocal() as db:
+            parent_id = await create_analyzer_session_full(owner.id, db)
+        attacker = await create_test_user()
+        try:
+            attacker_token = await get_auth_token(attacker.email)
+            transport = ASGITransport(app=app)
+            headers = auth_headers(attacker_token)
+            payload = {
+                "engine": "backend",
+                "code": "x = 1\n",
+                "language": "python",
+                "instruction": "Review.",
+                "result": "ok",
+                "parent_session_id": parent_id,
+            }
+            async with AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                resp = await client.post(
+                    "/analyzer/sessions", json=payload, headers=headers
+                )
+            assert resp.status_code == 404, resp.text
+        finally:
+            await delete_test_user(attacker.id)
+    finally:
+        await delete_test_user(owner.id)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_history_persistence_failure_returns_500(monkeypatch):
+    install_provider(monkeypatch, FakeSuccessProvider())
+    user = await create_test_user()
+    try:
+        token = await get_auth_token(user.email)
+
+        original_commit = AsyncSession.commit
+        call_count = 0
+
+        async def _failing_commit(self):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RuntimeError("database write failed")
+            return await original_commit(self)
+
+        monkeypatch.setattr(AsyncSession, "commit", _failing_commit)
+
+        transport = ASGITransport(app=app)
+        headers = auth_headers(token)
+        payload = {
+            "engine": "backend",
+            "code": "x = 1\n",
+            "language": "python",
+            "instruction": "Review.",
+            "result": "ok",
+        }
+        async with AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            resp = await client.post(
+                "/analyzer/sessions", json=payload, headers=headers
+            )
+        assert resp.status_code == 500, resp.text
+        assert "saved" in resp.json()["detail"].lower()
+
+        monkeypatch.undo()
+    finally:
+        await delete_test_user(user.id)
+

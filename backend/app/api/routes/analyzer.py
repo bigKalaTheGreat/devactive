@@ -39,6 +39,8 @@ class AnalyzeResponse(BaseModel):
     provider: str
     model_name: str
     latency_ms: int
+    session_id: int | None = None
+    persisted: bool = False
 
 
 class AssistRequest(BaseModel):
@@ -54,6 +56,8 @@ class AssistResponse(BaseModel):
     provider: str
     model_name: str
     latency_ms: int
+    session_id: int | None = None
+    persisted: bool = False
 
 
 def build_analysis_prompt(code: str, language: str, instruction: str) -> str:
@@ -173,8 +177,10 @@ async def analyze_code(
     provider_name, model_name = _provider_identity()
 
     # Persist the analyzer session for user history (website + extension).
-    # Persistence failures are surfaced as errors; the client must not
-    # assume history was saved when the database rejected it.
+    # Persistence failures are logged but do not fail the analysis request;
+    # the client receives the result with a persisted flag and may retry.
+    session_id: int | None = None
+    persisted = False
     try:
         session = AnalyzerSession(
             user_id=current_user.id,
@@ -190,19 +196,20 @@ async def analyze_code(
         )
         db.add(session)
         await db.commit()
+        await db.refresh(session)
+        session_id = session.id
+        persisted = True
     except Exception as exc:
         await db.rollback()
-        logger.warning("Analyzer session persistence failed")
-        raise HTTPException(
-            status_code=500,
-            detail="Analysis completed but history could not be saved.",
-        )
+        logger.warning("Analyzer session persistence failed: %s", type(exc).__name__)
 
     return AnalyzeResponse(
         analysis_text=analysis_text.strip(),
         provider=provider_name,
         model_name=model_name,
         latency_ms=max(0, latency_ms),
+        session_id=session_id,
+        persisted=persisted,
     )
 
 
@@ -281,8 +288,10 @@ async def assist_code(
     provider_name, model_name = _provider_identity()
 
     # Persist the assistance session for user history (website + extension).
-    # Persistence failures are surfaced as errors; the client must not
-    # assume history was saved when the database rejected it.
+    # Persistence failures are logged but do not fail the assistance request;
+    # the client receives the result with a persisted flag and may retry.
+    session_id: int | None = None
+    persisted = False
     try:
         session = AnalyzerSession(
             user_id=current_user.id,
@@ -299,17 +308,18 @@ async def assist_code(
         )
         db.add(session)
         await db.commit()
+        await db.refresh(session)
+        session_id = session.id
+        persisted = True
     except Exception as exc:
         await db.rollback()
-        logger.warning("Analyzer session persistence failed")
-        raise HTTPException(
-            status_code=500,
-            detail="Assistance completed but history could not be saved.",
-        )
+        logger.warning("Analyzer session persistence failed: %s", type(exc).__name__)
 
     return AssistResponse(
         assistance_text=assistance_text.strip(),
         provider=provider_name,
         model_name=model_name,
         latency_ms=max(0, latency_ms),
+        session_id=session_id,
+        persisted=persisted,
     )

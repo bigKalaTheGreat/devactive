@@ -18,6 +18,8 @@ export interface BackendApiResponse {
   provider: string;
   model_name: string;
   latency_ms: number;
+  session_id: number | null;
+  persisted: boolean;
 }
 
 export interface BackendAnalysisSuccess {
@@ -26,6 +28,8 @@ export interface BackendAnalysisSuccess {
   provider: string;
   modelName: string;
   latencyMs: number;
+  sessionId: number | null;
+  persisted: boolean;
 }
 
 export interface BackendAnalysisFailure {
@@ -44,6 +48,7 @@ export interface BackendAssistInput {
   language: string;
   analysisText: string;
   instruction: string;
+  parentSessionId?: number | null;
 }
 
 /** Response from the backend analyzer assistance endpoint. */
@@ -52,6 +57,8 @@ export interface BackendAssistResponse {
   provider: string;
   model_name: string;
   latency_ms: number;
+  session_id: number | null;
+  persisted: boolean;
 }
 
 /** Successful assistance result from the backend. */
@@ -61,6 +68,8 @@ export interface BackendAssistSuccess {
   provider: string;
   modelName: string;
   latencyMs: number;
+  sessionId: number | null;
+  persisted: boolean;
 }
 
 /** Failed assistance result from the backend. */
@@ -178,6 +187,8 @@ export async function analyzeViaBackend(
     provider: response.provider,
     modelName: response.model_name,
     latencyMs: response.latency_ms,
+    sessionId: response.session_id ?? null,
+    persisted: response.persisted === true,
   };
 }
 
@@ -234,10 +245,16 @@ export async function assistViaBackend(
 
   let response: BackendAssistResponse;
   try {
+    const { parentSessionId, ...rest } = input;
     response = (await client("/analyzer/assist", {
       method: "POST",
       token,
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        ...rest,
+        ...(parentSessionId !== undefined
+          ? { parent_session_id: parentSessionId }
+          : {}),
+      }),
     })) as unknown as BackendAssistResponse;
   } catch (error) {
     const status = statusOf(error);
@@ -276,5 +293,7 @@ export async function assistViaBackend(
     provider: response.provider,
     modelName: response.model_name,
     latencyMs: response.latency_ms,
+    sessionId: response.session_id ?? null,
+    persisted: response.persisted === true,
   };
 }
