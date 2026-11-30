@@ -1,75 +1,323 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# DevActive Frontend
+
+The frontend application for **DevActive**, an AI-powered software engineering platform designed to help developers understand, analyze, and improve their code.
+
+DevActive combines AI-powered code analysis with persistent analysis history and a hybrid inference experience powered by Firebase AI Logic.
+
+The frontend is built with Next.js, React, TypeScript, and Tailwind CSS.
+
+## Overview
+
+The DevActive frontend provides the user interface for interacting with the platform's engineering tools and services.
+
+Its Analyzer includes two independent execution engines:
+
+1. **DevActive Backend** – uses the DevActive backend API and its configured AI providers.
+2. **Firebase Hybrid** – uses Firebase AI Logic with Google's Gemini Developer API and the `PREFER_ON_DEVICE` inference mode.
+
+These engines are independent. A Firebase failure does not silently switch the request to the DevActive backend engine.
+
+The application reports the inference source only when genuine Firebase response metadata is available.
+
+## Key Features
+
+### Firebase Hybrid Code Analyzer
+
+The Firebase Hybrid Analyzer uses Firebase AI Logic to provide AI-powered code analysis.
+
+Its capabilities include:
+
+- Code analysis and explanation.
+- Bug detection and identification of potential problems.
+- Suggested corrections and improvements.
+- Follow-up assistance.
+- Hybrid inference using Firebase AI Logic.
+- Inference-source reporting when supported by the actual response metadata.
+
+The Firebase configuration uses:
+
+- Firebase AI Logic.
+- Google Gemini Developer API.
+- `GoogleAIBackend`.
+- `InferenceMode.PREFER_ON_DEVICE`.
+
+`PREFER_ON_DEVICE` expresses a preference for on-device execution. It does not guarantee that every request runs locally.
+
+When on-device execution is unavailable, Firebase may process the request in the cloud. The application must report the actual inference source rather than assume that a request ran on-device.
+
+### DevActive Backend Analyzer
+
+The DevActive Backend Analyzer communicates with the existing DevActive backend API.
+
+It is a separate execution path from Firebase Hybrid and uses the backend's configured AI provider.
+
+### Persistent Analyzer History
+
+Authenticated users can save and retrieve previous Analyzer sessions.
+
+Analysis history is persisted through the DevActive backend and PostgreSQL database, allowing users to revisit previous work instead of losing it when they refresh the browser.
+
+### Chrome Extension
+
+DevActive also includes a Chrome Extension implementation focused on making code analysis accessible from the browser.
+
+The extension is based on Chrome Manifest V3 and is intended to use the existing DevActive authentication and Analyzer services.
+
+The implementation is undergoing final integration and interaction testing. It should not yet be considered a publicly released Chrome Web Store extension.
+
+## Technology Stack
+
+| Technology | Purpose |
+|---|---|
+| Next.js | Frontend application framework |
+| React | User interface |
+| TypeScript | Type-safe development |
+| Tailwind CSS | Styling |
+| Firebase AI Logic | Hybrid AI inference |
+| Firebase App Check | Application verification and protection |
+| reCAPTCHA Enterprise | App Check web provider |
+| FastAPI | DevActive backend API |
+| PostgreSQL | Persistent application and Analyzer data |
+| Cloudflare Workers | Frontend hosting and deployment |
 
 ## Getting Started
 
-First, run the development server:
+### Prerequisites
+
+Install the following:
+
+- Node.js (use a version compatible with the project's package configuration).
+- npm.
+- Git.
+- Access to the DevActive backend for authenticated and backend-powered features.
+- A Firebase project configured for Firebase AI Logic.
+
+### Installation
+
+Clone the repository and enter the frontend directory:
+
+```bash
+git clone <YOUR_REPOSITORY_URL>
+cd devactive/frontend
+```
+
+Install dependencies:
+
+```bash
+npm install
+```
+
+### Environment Configuration
+
+Create a local environment file:
+
+```bash
+cp .env.example .env.local
+```
+
+Configure the variables required by the frontend.
+
+Firebase web configuration uses the `NEXT_PUBLIC_FIREBASE_*` variables.
+
+The Firebase App Check site key is supplied through:
+
+```env
+NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY=
+```
+
+The optional local-development debug setting is:
+
+```env
+NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG=true
+```
+
+The backend API URL must point to the intended DevActive backend environment. The production frontend currently communicates with:
+
+```env
+NEXT_PUBLIC_API_URL=https://devactive-api.onrender.com
+```
+
+Use the actual `.env.example` file as the authoritative list of required environment variables. Do not commit `.env.local`, private credentials, API keys, or other secrets.
+
+## Firebase AI Logic Configuration
+
+The Firebase Hybrid Analyzer requires Firebase AI Logic to be configured in the Firebase project.
+
+### 1. Enable Firebase AI Logic
+
+In the Firebase console:
+
+1. Open the DevActive Firebase project.
+2. Navigate to **AI Services → AI Logic**.
+3. Select **Get started**.
+4. Choose the **Gemini Developer API** provider.
+
+DevActive is configured to use the Gemini Developer API rather than the Vertex AI provider.
+
+### 2. Configure Firebase App Check
+
+Firebase App Check protects the Firebase AI Logic integration.
+
+The web application uses:
+
+- Firebase App Check.
+- `ReCaptchaEnterpriseProvider`.
+- A reCAPTCHA Enterprise site key.
+
+In the Firebase console:
+
+1. Open **Security → App Check**.
+2. Register the web application if it has not already been registered.
+3. Configure the reCAPTCHA Enterprise provider.
+4. Configure enforcement for Firebase AI Logic according to the project's security requirements.
+
+The frontend uses:
+
+```env
+NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY=
+```
+
+App Check is designed to fail closed when the required configuration is unavailable. Do not bypass App Check or silently send Firebase AI Logic requests without the required protection.
+
+### 3. Local Development Debugging
+
+For local development, Firebase App Check debug mode may be enabled using:
+
+```env
+NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG=true
+```
+
+Register the generated debug token in the Firebase console under App Check debug tokens.
+
+Debug configuration and tokens must not be included in production builds or committed to the repository.
+
+### 4. Hybrid Inference Behavior
+
+The Firebase Hybrid Analyzer uses:
+
+```text
+GoogleAIBackend
+InferenceMode.PREFER_ON_DEVICE
+```
+
+On-device inference depends on browser compatibility, device capabilities, and model availability.
+
+If on-device inference is unavailable, Firebase may process the request in the cloud.
+
+The application distinguishes between:
+
+- `ON_DEVICE`
+- `IN_CLOUD`
+- `UNCONFIRMED`
+
+These values must reflect actual inference metadata. Automated tests using mocked Firebase dependencies validate application behavior but do not establish that genuine on-device inference occurred.
+
+## Running the Application
+
+Start the development server:
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```text
+http://localhost:3000
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+The application uses the Next.js development server and automatically reloads changes during development.
 
-## Firebase Hybrid Code Analyzer
+## Testing
 
-The `/analyze` page offers two independent engines: **DevActive Backend**
-and **Firebase Hybrid** (Firebase AI Logic, `GoogleAIBackend`,
-`InferenceMode.PREFER_ON_DEVICE`). A Firebase failure never switches the
-engine automatically, and the on-device / in-cloud label is shown only
-when Firebase returns genuine `response.inferenceSource` metadata.
+Run the tests configured in the project.
 
-Required setup (see `.env.example` for the variable list):
+For Firebase-specific tests:
 
-1. Firebase console → **AI Services → AI Logic → Get started**. Choose the
-   **Gemini Developer API** provider (no billing, Spark-compatible). Do
-   **not** choose the Agent Platform / Vertex AI provider — it requires a
-   billable Cloud project.
-2. Firebase console → **Security → App Check → APIs tab**. The
-   **Firebase AI Logic** row must be **Enforced** (it is enforced
-   automatically by the guided setup). App Check enforcement is required
-   for AI Logic as of 2026-11-02.
-3. Firebase console → **Security → App Check → Apps tab** → register the
-   web app and create a **reCAPTCHA v3** site key. Put that public key in
-   `NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY`. App Check stays fail-closed:
-   without the key no cloud request is sent.
-4. Copy the web app configuration from **Project settings → General → Your
-   apps** into the `NEXT_PUBLIC_FIREBASE_*` variables of `.env.local`.
-5. For local development, set `NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG=true`,
-   copy the debug token printed in the browser console and register it
-   under **App Check → Apps → Manage debug tokens**. Never ship the debug
-   provider in a production build.
+```bash
+npm run test:firebase
+```
 
-Cloud-hosted fallback model: `gemini-3.5-flash-lite` by default
-(Firebase documents it as "billing not required"). Override with
-`NEXT_PUBLIC_FIREBASE_CLOUD_MODEL` using a Gemini Developer API model
-that does not require the pay-as-you-go Blaze plan.
+For other test commands, consult the available scripts in `package.json`.
 
-On-device inference requires desktop Chrome 139+ with the Prompt API and
-the on-device model available; otherwise Firebase serves the request from
-the cloud and reports `IN_CLOUD`. Automated tests use mocked Firebase
-dependencies and never prove genuine on-device execution.
+Tests should be run before committing frontend changes.
 
-## Learn More
+## Production Deployment
 
-To learn more about Next.js, take a look at the following resources:
+DevActive's frontend is deployed using **Cloudflare Workers with the OpenNext Cloudflare adapter**.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+The production frontend is available at:
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+https://devactive.ayandipe4john.workers.dev
 
-## Deploy on Vercel
+The production backend is hosted separately on Render:
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+https://devactive-api.onrender.com
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+### Deployment responsibilities
+
+| Service | Responsibility |
+|---|---|
+| Cloudflare Workers | Hosts the Next.js frontend |
+| Render Web Service | Hosts the FastAPI backend |
+| Render PostgreSQL | Stores persistent application data |
+| Resend | Handles transactional email delivery |
+| Firebase | Provides Firebase AI Logic and App Check services |
+
+Frontend deployment and backend deployment are separate operations.
+
+Before deploying, verify the current Cloudflare configuration, production environment variables, and available deployment scripts in `package.json`.
+
+Do not use the default Vercel deployment instructions for this project.
+
+## Related Infrastructure
+
+- **Frontend:** https://devactive.ayandipe4john.workers.dev
+- **Backend API:** https://devactive-api.onrender.com
+- **Backend health check:** https://devactive-api.onrender.com/health
+- **Cloudflare dashboard:** https://dash.cloudflare.com/
+- **Render dashboard:** https://dashboard.render.com/
+- **Resend dashboard:** https://resend.com/
+
+Production credentials and secret environment variables must remain in their respective hosting platforms and must never be committed to Git.
+
+## Project Structure
+
+The frontend contains the Next.js application, shared components, Firebase integration, API communication, and Chrome Extension implementation.
+
+Relevant areas include:
+
+```text
+frontend/
+├── app/
+├── components/
+├── lib/
+├── extension/
+├── public/
+├── package.json
+├── .env.example
+└── README.md
+```
+
+The actual directory structure may contain additional application modules and configuration files.
+
+## Development Guidelines
+
+- Preserve the separation between DevActive Backend and Firebase Hybrid execution.
+- Do not introduce silent provider fallback.
+- Preserve Firebase AI Logic inference-source reporting.
+- Keep Firebase App Check enabled and correctly configured.
+- Never expose private environment variables or credentials.
+- Maintain authenticated ownership of persistent Analyzer sessions.
+- Run relevant tests before committing changes.
+- Keep frontend and backend deployment responsibilities separate.
+
+## About DevActive
+
+DevActive is being developed as a broader AI-powered software engineering platform.
+
+The Firebase Hybrid Code Analyzer is one important part of that vision: bringing hybrid AI inference and accessible code analysis into a persistent developer workflow.
+
+The longer-term direction includes deeper project understanding, autonomous investigation, controlled code repair, independent verification, and reusable engineering knowledge.
+
+These broader capabilities are being developed separately from the Firebase Hybrid Analyzer.
