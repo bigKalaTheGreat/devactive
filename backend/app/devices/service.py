@@ -186,6 +186,13 @@ async def revoke_device(
     """Revoke a device. Idempotent; the row is preserved."""
     if device.status != DEVICE_REVOKED:
         device.status = DEVICE_REVOKED
+        from app.ai.lifecycle.execution_requests import invalidate_requests
+
+        await invalidate_requests(
+            db,
+            device_id=device.id,
+            reason="Device authorization was revoked.",
+        )
         await db.commit()
         await db.refresh(device)
     return device
@@ -357,6 +364,13 @@ async def revoke_project_authorization(
     db.add(record)
     project.status = PROJECT_REVOKED
     project.revoked_at = _utcnow()
+    from app.ai.lifecycle.execution_requests import invalidate_requests
+
+    await invalidate_requests(
+        db,
+        project_id=project.id,
+        reason="Project authorization was revoked.",
+    )
     await db.commit()
     await db.refresh(project)
     await db.refresh(record)

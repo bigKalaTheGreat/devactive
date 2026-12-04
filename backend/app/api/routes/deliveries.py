@@ -4,6 +4,8 @@ Owner side (JWT): assign console tasks to authorized projects and
 cancel deliveries. Device side (device credentials): poll, claim,
 acknowledge, and inspect deliveries assigned to the authenticated
 device only. No execution happens here.
+Milestone 3 adds a separate review-bound authorization transition;
+this router does not dispatch local operations.
 
 Repair proposals (Stage 7C.3): device-authenticated endpoints that
 convert a validated evidence-grounded repair plan into a CLI-compatible
@@ -22,6 +24,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.planning.models import EngineeringPlan, PlanStep
 from app.ai.planning.planner import RepairContentValidationError
+from app.ai.lifecycle import execution_requests as execution_request_service
+from app.ai.lifecycle.execution_requests import (
+    ExecutionRequestConflict,
+    ExecutionRequestError,
+    ExecutionRequestExpired,
+    ExecutionRequestForbidden,
+    ExecutionRequestNotFound,
+)
 from app.database.connection import get_database
 from app.database.models import EngineeringExperience, ManagedProject
 from app.devices import delivery as delivery_service
@@ -116,6 +126,20 @@ def _delivery_error(exc: Exception) -> HTTPException:
     if isinstance(exc, delivery_service.DeliveryConflict):
         return HTTPException(status_code=409, detail=message)
     return HTTPException(status_code=400, detail=message)
+
+
+def _execution_request_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, ExecutionRequestNotFound):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ExecutionRequestExpired):
+        return HTTPException(status_code=410, detail=str(exc))
+    if isinstance(exc, ExecutionRequestForbidden):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, ExecutionRequestConflict):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ExecutionRequestError):
+        return HTTPException(status_code=400, detail=str(exc))
+    raise exc
 
 
 @router.post(
@@ -253,6 +277,79 @@ async def ack_my_delivery(
     except Exception as exc:
         raise _delivery_error(exc) from exc
     return await _with_brief(db, delivery)
+
+
+@router.get(
+    "/devices/me/deliveries/{delivery_id}/execution-request",
+    response_model=dict,
+)
+async def get_my_execution_request(
+    delivery_id: int,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    """Fetch the request assigned to this authenticated device delivery."""
+    row = await execution_request_service.get_request_for_delivery(
+        db, device=device, delivery_id=delivery_id
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=404, detail="Execution request not found."
+        )
+    return execution_request_service.request_response(row)
+
+
+@router.post(
+    "/devices/me/execution-requests/{request_id}/start",
+    response_model=dict,
+)
+async def start_my_execution_request(
+    request_id: str,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    """Atomically consume the single-use authorization for one request."""
+    try:
+        row, created = await execution_request_service.start_request(
+            db, device=device, request_id=request_id
+        )
+    except Exception as exc:
+        raise _execution_request_error(exc) from exc
+    return {
+        **execution_request_service.request_response(row),
+        "duplicate": not created,
+    }
+
+
+@router.post(
+    "/devices/me/execution-requests/{request_id}/report",
+    response_model=dict,
+)
+async def report_my_execution_request(
+    request_id: str,
+    payload: dict,
+    device=Depends(get_current_device),
+    db: AsyncSession = Depends(get_database),
+):
+    """Persist an authenticated device report as a claim, not proof."""
+    try:
+        report, created = await execution_request_service.receive_report(
+            db,
+            device=device,
+            request_id=request_id,
+            payload=payload,
+        )
+    except Exception as exc:
+        raise _execution_request_error(exc) from exc
+    return {
+        "id": report.id,
+        "request_id": report.request_id,
+        "state": report.state,
+        "idempotency_key": report.idempotency_key,
+        "report_digest": report.report_digest,
+        "created_at": report.created_at.isoformat(),
+        "duplicate": not created,
+    }
 
 
 def _report_shape(report) -> dict:

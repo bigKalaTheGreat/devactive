@@ -46,11 +46,10 @@ class ReviewService:
                 HumanReview.status == "pending",
             )
             .order_by(HumanReview.id.desc())
-            .limit(1)
         )
-        found = existing.scalar_one_or_none()
-        if found is not None:
-            return found
+        for found in existing.scalars().all():
+            if (found.evidence_refs or None) == (evidence_refs or None):
+                return found
         review = HumanReview(
             experience_id=experience.id,
             evaluation_id=evaluation_id,
@@ -72,6 +71,9 @@ class ReviewService:
         reviewer_id: int,
         decision: str,
         comment: str | None = None,
+        plan_digest: str | None = None,
+        proposal_digest: str | None = None,
+        source_state_fingerprint: str | None = None,
     ) -> HumanReview:
         if review.status != "pending":
             raise LifecycleForbiddenError(
@@ -85,6 +87,40 @@ class ReviewService:
             raise LifecycleForbiddenError(
                 f"Unknown review decision {decision!r}."
             )
+        # When approving an execution proposal, bind the approval to the
+        # exact proposal state the reviewer saw. Reject stale submissions
+        # (proposal changed between display and submission) fail closed.
+        refs = review.evidence_refs or {}
+        if isinstance(refs, dict) and refs.get(
+            "review_type"
+        ) == "execution_proposal" and decision == "approved":
+            if (
+                plan_digest is None
+                or proposal_digest is None
+                or source_state_fingerprint is None
+            ):
+                raise ValueError(
+                    "Approving an execution proposal requires the "
+                    "plan, proposal, and source-state fingerprints."
+                )
+            if refs.get("plan_digest") != plan_digest:
+                raise ValueError(
+                    "Plan digest mismatch: the proposal has changed "
+                    "since it was reviewed. Request a fresh review."
+                )
+            if refs.get("proposal_digest") != proposal_digest:
+                raise ValueError(
+                    "Proposal digest mismatch: the proposal has changed "
+                    "since it was reviewed. Request a fresh review."
+                )
+            if (
+                refs.get("source_state_fingerprint")
+                != source_state_fingerprint
+            ):
+                raise ValueError(
+                    "Source-state fingerprint mismatch: the approved "
+                    "source state has changed. Request a fresh review."
+                )
         review.reviewer_user_id = reviewer_id
         review.decision = decision
         review.status = decision

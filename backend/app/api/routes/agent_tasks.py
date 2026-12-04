@@ -9,6 +9,7 @@ evaluations through its existing service.
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.lifecycle.controller import (
@@ -17,6 +18,15 @@ from app.ai.lifecycle.controller import (
     lifecycle_controller,
 )
 from app.ai.lifecycle.correction import correction_controller
+from app.ai.lifecycle import execution_requests as execution_request_service
+from app.ai.lifecycle.execution_requests import (
+    ExecutionRequestConflict,
+    ExecutionRequestError,
+    ExecutionRequestExpired,
+    ExecutionRequestForbidden,
+    ExecutionRequestNotFound,
+)
+from app.ai.lifecycle.review_proposal import proposal_review_service
 from app.ai.lifecycle.reviews import review_service
 from app.ai.lifecycle.schemas import (
     AgentTaskCreate,
@@ -26,6 +36,7 @@ from app.ai.lifecycle.schemas import (
     CorrectionCreate,
     CorrectionResponse,
     MemoResponse,
+    ProposalReviewSubmit,
     ReviewDecision,
     ReviewRequestCreate,
     ReviewResponse,
@@ -44,6 +55,15 @@ from app.verification.projects import ProjectNotAuthorizedError
 router = APIRouter(prefix="/agent-tasks", tags=["Agent Console"])
 
 logger = logging.getLogger(__name__)
+
+
+class ExecutionRequestIssue(BaseModel):
+    review_id: int = Field(gt=0)
+    delivery_id: int = Field(gt=0)
+
+
+class ExecutionRequestInvalidation(BaseModel):
+    reason: str | None = Field(default=None, max_length=2000)
 
 
 def _require_task(experience, task_id: int):
@@ -384,6 +404,75 @@ async def list_corrections(
 
 
 @router.post(
+    "/{task_id}/corrections/{correction_run_id}/execution-request",
+    response_model=dict,
+    status_code=201,
+)
+async def issue_device_execution_request(
+    task_id: int,
+    correction_run_id: int,
+    payload: ExecutionRequestIssue,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Issue a single-use device request from an approved correction plan."""
+    await _owned_task(db, current_user.id, task_id)
+    try:
+        row = await execution_request_service.issue_request(
+            db,
+            user_id=current_user.id,
+            task_id=task_id,
+            correction_run_id=correction_run_id,
+            review_id=payload.review_id,
+            delivery_id=payload.delivery_id,
+        )
+    except ExecutionRequestNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ExecutionRequestExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except ExecutionRequestForbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ExecutionRequestConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ExecutionRequestError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return execution_request_service.request_response(row)
+
+
+@router.post(
+    "/{task_id}/execution-requests/{request_id}/invalidate",
+    response_model=dict,
+)
+async def invalidate_device_execution_request(
+    task_id: int,
+    request_id: str,
+    payload: ExecutionRequestInvalidation,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    await _owned_task(db, current_user.id, task_id)
+    try:
+        row = await execution_request_service.invalidate_request(
+            db,
+            user_id=current_user.id,
+            task_id=task_id,
+            request_id=request_id,
+            reason=payload.reason,
+        )
+    except ExecutionRequestNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ExecutionRequestExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except ExecutionRequestForbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ExecutionRequestConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ExecutionRequestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return execution_request_service.request_response(row)
+
+
+@router.post(
     "/{task_id}/reviews",
     response_model=dict,
     status_code=201,
@@ -398,7 +487,32 @@ async def request_task_review(
 
     experience = await _owned_task(db, current_user.id, task_id)
     body = payload or {}
+    proposal = body.get("proposal")
+    correction_run_id = body.get("correction_run_id")
     try:
+        if proposal is not None:
+            result = await proposal_review_service.submit_proposal_for_review(
+                db,
+                experience=experience,
+                requester_id=current_user.id,
+                correction_run_id=correction_run_id,
+                proposal=proposal,
+            )
+            review = await review_service.get_review(
+                db,
+                experience_id=experience.id,
+                review_id=result["review_id"],
+            )
+            return {
+                "id": review.id,
+                "status": review.status,
+                "evaluation_id": review.evaluation_id,
+                "plan_digest": result["plan_digest"],
+                "proposal_digest": result["proposal_digest"],
+                "source_state_fingerprint": result[
+                    "source_state_fingerprint"
+                ],
+            }
         review = await review_service.request_review(
             db,
             experience=experience,
@@ -437,6 +551,7 @@ async def list_task_reviews(
             "comment": review.comment,
             "created_at": review.created_at,
             "decided_at": review.decided_at,
+            "evidence_refs": review.evidence_refs,
         }
         for review in reviews
     ]

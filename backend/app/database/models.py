@@ -744,6 +744,510 @@ class HumanReview(Base):
         DateTime(timezone=True), nullable=True
     )
 
+    # Approval expiry: a review (and any approval it carries) lapses
+    # after this timestamp. NULL means no explicit expiry (legacy
+    # rows). When set, a fresh review is required after expiry.
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class ReviewInvalidation(Base):
+    """Append-only record of an approval invalidation.
+
+    The original ``HumanReview`` decision is never overwritten or
+    erased. When a proposal changes (new fingerprint) or an approval
+    must otherwise be invalidated, a new ``ReviewInvalidation`` row is
+    appended, preserving reviewer identity, original decision,
+    timestamp, approved fingerprints, the invalidation reason, the
+    invalidating actor, and the invalidation timestamp.
+
+    Invalidated approvals cannot authorize execution.
+    """
+
+    __tablename__ = "review_invalidations"
+    __table_args__ = (
+        Index("ix_review_invalidations_original_review_id", "original_review_id"),
+        Index("ix_review_invalidations_invalidating_review_id", "invalidating_review_id"),
+        Index("ix_review_invalidations_created_at", "created_at"),
+        Index("ix_review_invalidations_invalidated_by_user_id", "invalidated_by_user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    # The approval that is being invalidated (never modified).
+    original_review_id: Mapped[int] = mapped_column(
+        ForeignKey("human_reviews.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # The new review that supersedes the invalidated approval (if any).
+    invalidating_review_id: Mapped[int | None] = mapped_column(
+        ForeignKey("human_reviews.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    # Human- or system-readable reason for the invalidation.
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Actor (user or system component) that performed the invalidation.
+    invalidated_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class DeviceInvestigationRound(Base):
+    """Durable device investigation round.
+
+    One row per investigation session owned by a user, executed on an
+    authorized device against an authorized managed project. Links to
+    the existing correction lifecycle (experience / correction run)
+    so evidence stays traceable across the repair pipeline. Never
+    stores unrestricted repository contents — only bounded, redacted
+    evidence excerpts.
+    """
+
+    __tablename__ = "device_investigation_rounds"
+    __table_args__ = (
+        Index("ix_device_investigation_rounds_user_id", "user_id"),
+        Index("ix_device_investigation_rounds_device_id", "device_id"),
+        Index(
+            "ix_device_investigation_rounds_project_id",
+            "managed_project_id",
+        ),
+        Index(
+            "ix_device_investigation_rounds_experience_id", "experience_id"
+        ),
+        Index(
+            "ix_device_investigation_rounds_correction_run_id",
+            "correction_run_id",
+        ),
+        Index("ix_device_investigation_rounds_created_at", "created_at"),
+        Index("ix_device_investigation_rounds_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    # Ownership and device/project authorization.
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    device_id: Mapped[int] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    managed_project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Linkage to existing lifecycle models (append-only history).
+    experience_id: Mapped[int | None] = mapped_column(
+        ForeignKey("engineering_experiences.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    correction_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("correction_runs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    # Investigation identity.
+    iteration: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1
+    )
+    investigation_engine: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="llm"
+    )  # "llm" | "gedem"
+    objective: Mapped[str] = mapped_column(Text, nullable=False)
+
+    # Lifecycle.
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="collecting", index=True
+    )  # collecting | continue | sufficient | insufficient | blocked | failed
+    outcome: Mapped[str | None] = mapped_column(
+        String(30), nullable=True, index=True
+    )  # confirmed_bug | no_confirmed_problem | insufficient_evidence | failed
+
+    evidence_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    successful_evidence_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class DeviceInvestigationEvidence(Base):
+    """One evidence record from a device investigation round.
+
+    Append-only: failed, truncated, and redacted observations are all
+    preserved. A failed observation never upgrades to success.
+    """
+
+    __tablename__ = "device_investigation_evidence"
+    __table_args__ = (
+        Index(
+            "ix_device_investigation_evidence_round_id",
+            "investigation_round_id",
+        ),
+        Index("ix_device_investigation_evidence_status", "status"),
+        Index("ix_device_investigation_evidence_action", "action"),
+        Index("ix_device_investigation_evidence_collected_at", "collected_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    investigation_round_id: Mapped[int] = mapped_column(
+        ForeignKey("device_investigation_rounds.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Local evidence identity within the round.
+    evidence_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, index=True
+    )
+
+    # Inspection provenance.
+    action: Mapped[str] = mapped_column(
+        String(40), nullable=False, index=True
+    )  # inspect_source | review_structure | inspect_dependency | inspect_migration
+    path: Mapped[str | None] = mapped_column(
+        String(512), nullable=True, index=True
+    )  # normalized relative target path
+    method: Mapped[str] = mapped_column(
+        String(60), nullable=False
+    )
+
+    # Integrity states.
+    success: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, index=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="failed", index=True
+    )  # success | failed | truncated
+    truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    redacted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+
+    # Bounded, redacted content.
+    excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )  # SHA-256 of source content where applicable
+
+    collected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+        index=True,
+    )
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ExecutionProtocolRequest(Base):
+    """Canonical, immutable execution protocol request.
+
+    One row per approved execution request. Binds an approval to an
+    exact canonical plan/proposal digest and source-state fingerprint.
+    Immutable after issuance. The lifecycle state and one-use marker
+    gate an authenticated device start; this row never dispatches work.
+    Expires 24 hours after creation.
+    """
+
+    __tablename__ = "execution_protocol_requests"
+    __table_args__ = (
+        Index(
+            "ix_execution_protocol_requests_user_id", "user_id"
+        ),
+        Index(
+            "ix_execution_protocol_requests_device_id", "device_id"
+        ),
+        Index(
+            "ix_execution_protocol_requests_project_id",
+            "managed_project_id",
+        ),
+        Index(
+            "ix_execution_protocol_requests_correction_run_id",
+            "correction_run_id",
+        ),
+        Index("ix_execution_protocol_requests_expires_at", "expires_at"),
+        Index("ix_execution_protocol_requests_created_at", "created_at"),
+        Index("ix_execution_protocol_requests_is_executed", "is_executed"),
+        Index("ix_execution_protocol_requests_state", "state"),
+        Index(
+            "uq_execution_protocol_requests_active_correction",
+            "correction_run_id",
+            unique=True,
+            postgresql_where=text("state IN ('issued', 'executing')"),
+            sqlite_where=text("state IN ('issued', 'executing')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    # Canonical request identity.
+    request_id: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    nonce: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )  # one-time nonce
+
+    # Linkage to correction lifecycle and device/project.
+    correction_run_id: Mapped[int] = mapped_column(
+        ForeignKey("correction_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    execution_attempt_id: Mapped[int | None] = mapped_column(
+        ForeignKey("experience_attempts.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    device_id: Mapped[int] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    managed_project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    delivery_id: Mapped[int | None] = mapped_column(
+        ForeignKey("task_deliveries.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    # Approval binding.
+    review_id: Mapped[int | None] = mapped_column(
+        ForeignKey("human_reviews.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    reviewer_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    # Canonical digests (bind approval to exact content).
+    plan_digest: Mapped[str] = mapped_column(
+        String(64), nullable=False
+    )  # SHA-256 canonical plan digest
+    proposal_digest: Mapped[str] = mapped_column(
+        String(64), nullable=False
+    )  # SHA-256 canonical proposal digest
+    source_state_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False
+    )  # SHA-256 of approved source state
+    request_digest: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )  # canonical immutable request snapshot digest
+
+    # Ordered operations and targets.
+    operations: Mapped[list] = mapped_column(
+        JSONB, nullable=False
+    )  # [{order, op, target, ...}]
+    target_paths: Mapped[list] = mapped_column(
+        JSONB, nullable=False
+    )  # normalized relative target paths
+    allowed_operation_types: Mapped[list] = mapped_column(
+        JSONB, nullable=False
+    )  # ["write", "replace", "delete"]
+    source_hashes: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True
+    )  # path -> SHA-256
+    proposed_hashes: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True
+    )  # path -> SHA-256
+
+    # Verification criteria snapshot for this request.
+    verification_criteria_snapshot: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    # Lifecycle.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )  # 24 hours from creation
+    is_executed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, index=True
+    )
+    executed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    state: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="issued"
+    )  # issued | executing | report_received | ... terminal states
+    invalidated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    terminal_reason: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+    execution_budget_seconds: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    publish_disabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+
+
+class ExecutionProtocolReport(Base):
+    """Structured execution report.
+
+    Claims about what the device did locally — never verification
+    proof. Idempotent retries share an ``idempotency_key`` per request.
+    Append-only history: a new report row is inserted per attempt.
+    """
+
+    __tablename__ = "execution_protocol_reports"
+    __table_args__ = (
+        Index("ix_execution_protocol_reports_request_id", "request_id"),
+        Index("ix_execution_protocol_reports_device_id", "device_id"),
+        Index(
+            "ix_execution_protocol_reports_project_id", "managed_project_id"
+        ),
+        Index("ix_execution_protocol_reports_user_id", "user_id"),
+        Index("ix_execution_protocol_reports_created_at", "created_at"),
+        Index("ix_execution_protocol_reports_state", "state"),
+        Index(
+            "uq_execution_protocol_reports_nonce",
+            "nonce",
+            unique=True,
+            postgresql_where=text("nonce IS NOT NULL"),
+            sqlite_where=text("nonce IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    request_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey(
+            "execution_protocol_requests.request_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+        index=True,
+    )  # references execution_protocol_requests.request_id
+    nonce: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    attempt_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+    execution_attempt_id: Mapped[int | None] = mapped_column(
+        ForeignKey("experience_attempts.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    device_id: Mapped[int] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    managed_project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Canonical digests (echo the approved request).
+    plan_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    proposal_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    report_digest: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+
+    # Idempotency.
+    idempotency_key: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+
+    # Ordered operation results.
+    operation_results: Mapped[list] = mapped_column(
+        JSONB, nullable=False
+    )  # [{order, op, target, before_hash, after_hash, ok, error}]
+    before_hashes: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    after_hashes: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+    # Backup / rollback.
+    backup_reference: Mapped[str | None] = mapped_column(
+        String(512), nullable=True
+    )
+    backup_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    rollback_state: Mapped[str | None] = mapped_column(
+        String(30), nullable=True
+    )  # none | rolled_back | partial
+
+    # Redacted diagnostics.
+    redacted_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    # pending | completed | failed | cancelled | interrupted
+    state: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="pending", index=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
 
 class Device(Base):
     """A user-owned computer registered for future CLI management.

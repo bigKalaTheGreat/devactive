@@ -131,9 +131,41 @@ export type Review = {
   status: string;
   decision: string | null;
   comment: string | null;
-  evidence_refs: unknown[] | null;
+  evidence_refs: Record<string, unknown> | null;
   created_at: string;
   decided_at: string | null;
+};
+
+export type ReviewDecisionInput = {
+  decision: string;
+  comment?: string;
+  // Fingerprints of the proposal the reviewer inspected. Required when
+  // approving an execution proposal so the backend can bind the approval
+  // to the exact proposal state and reject stale submissions.
+  plan_digest?: string;
+  proposal_digest?: string;
+  source_state_fingerprint?: string;
+};
+
+export type ProposalReviewSubmitInput = {
+  correction_run_id?: number;
+  proposal: Record<string, unknown>;
+};
+
+export type ReviewProposal = {
+  review_id: number;
+  status: string;
+  decision: string | null;
+  requested_by_user_id: number;
+  reviewer_user_id: number | null;
+  plan_digest: string | null;
+  proposal_digest: string | null;
+  source_state_fingerprint: string | null;
+  proposal: Record<string, unknown> | null;
+  correction_run_id: number | null;
+  requested_at: string | null;
+  decided_at: string | null;
+  comment: string | null;
 };
 
 export async function listAgentTasks(token: string): Promise<AgentTask[]> {
@@ -253,7 +285,19 @@ export async function correctTask(
 export async function requestReview(
   token: string,
   taskId: number,
-  input: { evaluation_id?: number; comment?: string },
+  input: { evaluation_id?: number; comment?: string; correction_run_id?: number; proposal?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return apiClient(`/agent-tasks/${taskId}/reviews`, {
+    method: "POST",
+    token,
+    body: JSON.stringify(input),
+  });
+}
+
+export async function submitProposalReview(
+  token: string,
+  taskId: number,
+  input: ProposalReviewSubmitInput,
 ): Promise<Record<string, unknown>> {
   return apiClient(`/agent-tasks/${taskId}/reviews`, {
     method: "POST",
@@ -267,6 +311,15 @@ export async function listReviews(
   taskId: number,
 ): Promise<Review[]> {
   return apiClient<Review[]>(`/agent-tasks/${taskId}/reviews`, {
+    token,
+  });
+}
+
+export async function getReviewProposal(
+  token: string,
+  reviewId: number,
+): Promise<ReviewProposal> {
+  return apiClient<ReviewProposal>(`/reviews/${reviewId}/proposal`, {
     token,
   });
 }
@@ -290,7 +343,7 @@ export async function pendingReviews(
 export async function decideReview(
   token: string,
   reviewId: number,
-  input: { decision: string; comment?: string },
+  input: ReviewDecisionInput,
 ): Promise<Review> {
   return apiClient<Review>(`/reviews/${reviewId}/decide`, {
     method: "POST",

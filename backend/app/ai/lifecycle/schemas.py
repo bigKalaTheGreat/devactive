@@ -1,6 +1,7 @@
 """Pydantic schemas for the Agent Console lifecycle API."""
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -63,6 +64,26 @@ class ReviewRequestCreate(BaseModel):
 class ReviewDecision(BaseModel):
     decision: str = Field(..., max_length=30)
     comment: str | None = Field(default=None, max_length=4000)
+    # When approving an execution proposal, the client submits the
+    # fingerprints it reviewed so the backend can bind the approval to
+    # the exact proposal state and reject stale submissions.
+    plan_digest: str | None = Field(default=None, max_length=64)
+    proposal_digest: str | None = Field(default=None, max_length=64)
+    source_state_fingerprint: str | None = Field(
+        default=None, max_length=64
+    )
+
+
+class ProposalReviewSubmit(BaseModel):
+    """Submit an execution proposal for human review.
+
+    The proposal payload is stored verbatim so a reviewer can inspect
+    the exact proposal before approving it. Canonical digests are
+    computed server-side and bound to the review.
+    """
+
+    correction_run_id: int | None = None
+    proposal: dict[str, Any] = Field(default_factory=dict)
 
 
 # -------------------------------------------------------------------

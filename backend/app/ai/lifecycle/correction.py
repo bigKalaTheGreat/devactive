@@ -58,6 +58,71 @@ _UNRESOLVED = ("fail", "blocked", "needs_human_review", "incomplete")
 class CorrectionController:
     """One bounded correction cycle per call."""
 
+    async def reserve_device_attempt(
+        self,
+        db: AsyncSession,
+        *,
+        experience,
+        correction_run: CorrectionRun,
+        request_id: str,
+    ) -> ExperienceAttempt:
+        """Create the attempt identity for an approved device request.
+
+        This reserves an attempt record only; it does not dispatch work,
+        mark a repair as executed, or claim a successful outcome.
+        """
+        if correction_run.experience_id != experience.id:
+            raise LifecycleError(
+                "Correction run does not belong to this task."
+            )
+        if correction_run.stop_reason != "approval_required":
+            raise LifecycleError(
+                "Correction run is not awaiting approved execution."
+            )
+        plan = correction_run.correction_plan
+        if not isinstance(plan, dict) or not plan.get("structured_steps"):
+            raise LifecycleError(
+                "Correction run has no validated structured repair plan."
+            )
+        if correction_run.retry_number > int(
+            settings.agent_max_correction_attempts
+        ):
+            raise LifecycleError("Correction attempt limit is exhausted.")
+        if await self._budget_spent_s(db, experience.id) >= float(
+            settings.agent_correction_budget_seconds
+        ):
+            raise LifecycleError("Correction execution budget is exhausted.")
+        if await self._is_duplicate_repair(
+            db, experience.id, correction_run.id, plan
+        ):
+            raise LifecycleError(
+                "This repair was already executed and cannot be repeated."
+            )
+
+        attempt_number = await self._next_attempt_number(
+            db, experience.id
+        )
+        attempt = ExperienceAttempt(
+            experience_id=experience.id,
+            attempt_number=attempt_number,
+            description="Approved device execution request",
+            outcome="attempted",
+            attempt_kind="correction",
+            tool_operations_count=0,
+            started_at=None,
+            evidence={
+                "execution_mode": "device",
+                "execution_request_id": request_id,
+                "correction_run_id": correction_run.id,
+                "request_state": "issued",
+            },
+        )
+        db.add(attempt)
+        await db.flush()
+        experience.attempts_count = attempt_number
+        await db.flush()
+        return attempt
+
     async def run_cycle(
         self,
         db: AsyncSession,

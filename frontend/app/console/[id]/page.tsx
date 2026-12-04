@@ -11,6 +11,7 @@ import {
   createMemo,
   decideReview,
   getTaskStatus,
+  getReviewProposal,
   investigateTask,
   listAttempts,
   listMemos,
@@ -23,6 +24,8 @@ import {
   type Attempt,
   type Memo,
   type Review,
+  type ReviewDecisionInput,
+  type ReviewProposal,
   type TaskStatus,
 } from "@/lib/api/agent-tasks";
 import {
@@ -895,6 +898,208 @@ function ReviewSection({
   busy: boolean;
 }) {
   const [comment, setComment] = useState("");
+  const [proposals, setProposals] = useState<
+    Record<number, ReviewProposal | null>
+  >({});
+  const [expandedReview, setExpandedReview] = useState<number | null>(null);
+
+  const isExecutionProposal = (r: Review) => {
+    const refs = r.evidence_refs;
+    return (
+      refs != null &&
+      typeof refs === "object" &&
+      (refs as Record<string, unknown>).review_type === "execution_proposal"
+    );
+  };
+
+  const fetchProposal = async (token: string, reviewId: number) => {
+    try {
+      const p = await getReviewProposal(token, reviewId);
+      setProposals((prev) => ({ ...prev, [reviewId]: p }));
+    } catch {
+      setProposals((prev) => ({ ...prev, [reviewId]: null }));
+    }
+  };
+
+  const decideWithFingerprints = (
+    token: string,
+    reviewId: number,
+    decision: string,
+  ) => {
+    const proposal = proposals[reviewId];
+    const input: ReviewDecisionInput = { decision, comment };
+    if (proposal?.proposal_digest != null) {
+      input.proposal_digest = proposal.proposal_digest;
+    }
+    if (proposal?.plan_digest != null) {
+      input.plan_digest = proposal.plan_digest;
+    }
+    if (proposal?.source_state_fingerprint != null) {
+      input.source_state_fingerprint = proposal.source_state_fingerprint;
+    }
+    return onAction(`Deciding…`, (t) => decideReview(t, reviewId, input));
+  };
+
+  const renderProposalDiff = (proposal: ReviewProposal) => {
+    const payload = proposal.proposal;
+    if (!payload) return null;
+    const operations: Array<{
+      order: number;
+      op: string;
+      target: string;
+      source_hash: string | null;
+      proposed_hash: string | null;
+      proposed_content: string | null;
+    }> = Array.isArray(payload.operations) ? payload.operations : [];
+    const risks: unknown[] = Array.isArray(payload.risks)
+      ? payload.risks
+      : [];
+    const evidence: unknown[] = Array.isArray(payload.evidence)
+      ? payload.evidence
+      : [];
+    const files: Array<Record<string, unknown>> = Array.isArray(payload.files)
+      ? payload.files.filter(
+          (file): file is Record<string, unknown> =>
+            typeof file === "object" && file !== null,
+        )
+      : [];
+    const criteria =
+      payload.verification_criteria_snapshot != null
+        ? payload.verification_criteria_snapshot
+        : null;
+
+    return (
+      <div className="space-y-3">
+        <div className="rounded border p-3 text-sm bg-gray-50">
+          <p className="font-medium mb-1">
+            Proposal digest:{proposal.proposal_digest ?? "—"}
+          </p>
+          <p className="font-medium mb-1">
+            Plan digest:{proposal.plan_digest ?? "—"}
+          </p>
+          <p className="font-medium mb-1">
+            Source-state fingerprint:{proposal.source_state_fingerprint ??
+            "—"}
+          </p>
+          {proposal.requested_at && (
+            <p className="text-xs text-gray-500">
+              Requested {proposal.requested_at}
+            </p>
+          )}
+          {payload.explanation && (
+            <div className="mt-2">
+              <p className="text-xs font-medium mb-1">Intended repair</p>
+              <p className="text-xs whitespace-pre-wrap">
+                {payload.explanation}
+              </p>
+            </div>
+          )}
+        </div>
+
+        <div>
+          <p className="text-xs font-medium mb-1">
+            Proposed file operations ({operations.length})
+          </p>
+          <div className="rounded border p-2 text-xs max-h-64 overflow-y-auto">
+            {operations.length === 0 ? (
+              <p className="text-gray-500">No file operations.</p>
+            ) : (
+              <ul className="space-y-1 list-disc pl-4">
+                {operations.map((op) => (
+                  <li key={`${op.order}-${op.target}`} className="break-all">
+                    {op.order}. {op.op} {op.target}
+                    <br />
+                    <span className="text-gray-500">
+                      source {op.source_hash ?? "—"} → proposed
+                      {op.proposed_hash ?? "—"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        <div>
+          <p className="text-xs font-medium mb-1">
+            Complete file diffs ({files.length})
+          </p>
+          {files.length === 0 ? (
+            <p className="rounded border p-2 text-xs text-red-700">
+              Full original and proposed file contents are unavailable; do not
+              approve this proposal.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {files.map((file, index) => (
+                <details
+                  key={`${String(file.path ?? file.target ?? index)}-${index}`}
+                  className="rounded border"
+                >
+                  <summary className="cursor-pointer p-2 text-xs font-medium break-all">
+                    {String(file.op ?? "change")}{" "}
+                    {String(file.path ?? file.target ?? "unknown target")}
+                  </summary>
+                  <div className="grid gap-2 border-t p-2 md:grid-cols-2">
+                    <div className="min-w-0">
+                      <p className="mb-1 text-xs font-medium">Original</p>
+                      <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded bg-red-50 p-2 text-xs">
+                        {typeof file.original_content === "string"
+                          ? file.original_content
+                          : "(original content unavailable)"}
+                      </pre>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="mb-1 text-xs font-medium">Proposed</p>
+                      <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded bg-green-50 p-2 text-xs">
+                        {typeof file.proposed_content === "string"
+                          ? file.proposed_content
+                          : "(proposed content unavailable)"}
+                      </pre>
+                    </div>
+                  </div>
+                </details>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {risks.length > 0 && (
+          <div>
+            <p className="text-xs font-medium mb-1">Risks</p>
+            <ul className="list-disc pl-4 text-xs space-y-1">
+              {risks.map((r, i) => (
+                <li key={i}>{String(r)}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {evidence.length > 0 && (
+          <div>
+            <p className="text-xs font-medium mb-1">Supporting evidence</p>
+            <ul className="list-disc pl-4 text-xs space-y-1">
+              {evidence.map((e, i) => (
+                <li key={i}>{JSON.stringify(e)}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {criteria != null && (
+          <div>
+            <p className="text-xs font-medium mb-1">
+              Verification criteria
+            </p>
+            <pre className="rounded border p-2 text-xs bg-gray-50 overflow-auto">
+              {JSON.stringify(criteria, null, 2)}
+            </pre>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-3">
       <div className="flex gap-2">
@@ -920,37 +1125,122 @@ function ReviewSection({
       {reviews.length === 0 ? (
         <p className="text-sm text-gray-500">No reviews yet.</p>
       ) : (
-        reviews.map((r) => (
-          <div key={r.id} className="rounded border p-3 text-sm">
-            <p className="font-medium">
-              Review #{r.id} — {r.status}
-              {r.decision ? ` (${r.decision})` : ""}
-            </p>
-            {r.comment && <p className="text-xs">{r.comment}</p>}
-            {r.status === "pending" &&
-              currentUserId !== null &&
-              r.requested_by_user_id !== currentUserId && (
-                <div className="mt-2 flex gap-2">
-                  {(["approved", "rejected", "corrections_requested"] as const).map(
-                    (d) => (
-                      <button
-                        key={d}
-                        disabled={busy}
-                        onClick={() =>
-                          onAction(`Deciding…`, (t) =>
-                            decideReview(t, r.id, { decision: d }),
-                          )
-                        }
-                        className="rounded border px-2 py-1 text-xs disabled:opacity-50"
-                      >
-                        {d}
-                      </button>
-                    ),
+        reviews.map((r) => {
+          const proposal = isExecutionProposal(r)
+            ? proposals[r.id] ?? null
+            : null;
+          const canDecide =
+            currentUserId !== null &&
+            r.requested_by_user_id !== currentUserId &&
+            r.status === "pending";
+          return (
+            <div
+              key={r.id}
+              className="rounded border p-3 text-sm"
+            >
+              <p className="font-medium">
+                Review #{r.id} — {r.status}
+                {r.decision ? ` (${r.decision})` : ""}
+              </p>
+              {r.comment && <p className="text-xs">{r.comment}</p>}
+              {isExecutionProposal(r) && (
+                <div className="mt-2 space-y-2">
+                  <button
+                    disabled={busy || expandedReview === r.id}
+                    onClick={() => {
+                      const t = getToken();
+                      if (!t) return;
+                      setExpandedReview(r.id);
+                      fetchProposal(t, r.id);
+                    }}
+                    className="rounded border px-2 py-1 text-xs disabled:opacity-50"
+                  >
+                    {expandedReview === r.id
+                      ? "Loading proposal…"
+                      : "View full proposal"}
+                  </button>
+                  {proposal && expandedReview === r.id && (
+                    <div className="mt-2 rounded border p-3 text-sm">
+                      {proposal.status !== "pending" ? (
+                        <p className="text-xs text-gray-500">
+                          Already decided ({proposal.decision}). Fingerprints
+                          shown below are from the reviewed proposal.
+                        </p>
+                      ) : null}
+                      {renderProposalDiff(proposal)}
+                      {canDecide && (
+                        <div className="mt-3 flex gap-2">
+                          <button
+                            disabled={busy}
+                            onClick={() => {
+                              const t = getToken();
+                              if (!t) return;
+                              decideWithFingerprints(t, r.id, "approved");
+                            }}
+                            className="rounded bg-black px-3 py-1.5 text-sm text-white disabled:opacity-50"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            disabled={busy}
+                            onClick={() => {
+                              const t = getToken();
+                              if (!t) return;
+                              decideWithFingerprints(t, r.id, "rejected");
+                            }}
+                            className="rounded border px-3 py-1.5 text-sm disabled:opacity-50"
+                          >
+                            Reject
+                          </button>
+                          <button
+                            disabled={busy}
+                            onClick={() => {
+                              const t = getToken();
+                              if (!t) return;
+                              decideWithFingerprints(t, r.id, "corrections_requested");
+                            }}
+                            className="rounded border px-3 py-1.5 text-sm disabled:opacity-50"
+                          >
+                            Request changes
+                          </button>
+                        </div>
+                      )}
+                      {!canDecide &&
+                        r.status === "pending" && (
+                          <p className="text-xs text-gray-500">
+                            You requested this review; another reviewer must
+                            decide it.
+                          </p>
+                        )}
+                    </div>
                   )}
                 </div>
               )}
-          </div>
-        ))
+              {!isExecutionProposal(r) && r.status === "pending" &&
+                currentUserId !== null &&
+                r.requested_by_user_id !== currentUserId && (
+                  <div className="mt-2 flex gap-2">
+                    {(["approved", "rejected", "corrections_requested"] as const).map(
+                      (d) => (
+                        <button
+                          key={d}
+                          disabled={busy}
+                          onClick={() =>
+                            onAction(`Deciding…`, (t) =>
+                              decideReview(t, r.id, { decision: d }),
+                            )
+                          }
+                          className="rounded border px-2 py-1 text-xs disabled:opacity-50"
+                        >
+                          {d}
+                        </button>
+                      ),
+                    )}
+                  </div>
+                )}
+            </div>
+          );
+        })
       )}
     </div>
   );

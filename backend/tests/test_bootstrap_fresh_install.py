@@ -2,8 +2,9 @@
 
 Skipped when TEST_PG_URL (a maintenance-database URL on a disposable
 server, e.g. postgresql+asyncpg://USER@HOST:PORT/postgres) is unset or
-unreachable. These tests create and drop their own uniquely named
-databases and never touch the application's configured database.
+unreachable. When set, TEST_PG_NEON_HOST must exactly allowlist its Neon
+endpoint hostname. These tests create and drop their own uniquely named
+databases and never use the application's configured database.
 
 Covers: bootstrap creates exactly the three foundational tables with
 the pre-migration shape, refuses non-empty databases without changing
@@ -19,52 +20,193 @@ import uuid
 
 import asyncpg
 import pytest
+from sqlalchemy.engine import make_url
 
-HEAD_REVISION = "a3f8c2e9d4b7"
+HEAD_REVISION = "4a6b8c0d2e1f"
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(BACKEND_DIR, "scripts", "init_devactive_db.py")
 
 _SAFE_NAME = re.compile(r"^[a-z0-9_]+$")
+_MAX_DATABASE_CREATE_ATTEMPTS = 3
+
+
+_SSLMODE_TO_SSL = {
+    "require": True,
+    "verify-ca": True,
+    "verify-full": True,
+    "prefer": True,
+    "disable": False,
+    "allow": False,
+}
+
+_SSL_TRUE = {"true", "1", "yes", "on", "require"}
+_SSL_FALSE = {"false", "0", "no", "off", "disable", "none"}
+
+
+def _normalize_url(url):
+    """Normalize a PostgreSQL URL for asyncpg compatibility.
+
+    - Removes channel_binding (unsupported by asyncpg).
+    - Translates sslmode=require to ssl=require (asyncpg uses ssl, not sslmode).
+    - Preserves TLS (never ssl=False).
+    - Fails closed on conflicting ssl/sslmode settings.
+    """
+    parsed = make_url(url)
+    query = dict(parsed.query or {})
+
+    sslmode = query.pop("sslmode", None)
+    ssl = query.pop("ssl", None)
+    query.pop("channel_binding", None)
+
+    sslmode_ssl = None
+    if sslmode is not None:
+        sslmode_ssl = _SSLMODE_TO_SSL.get(str(sslmode).strip().lower())
+
+    ssl_ssl = None
+    if ssl is not None:
+        normalized = str(ssl).strip().lower()
+        if normalized in _SSL_TRUE:
+            ssl_ssl = True
+        elif normalized in _SSL_FALSE:
+            ssl_ssl = False
+
+    if sslmode_ssl is not None and ssl_ssl is not None and sslmode_ssl != ssl_ssl:
+        raise ValueError(
+            "Conflicting SSL settings in database URL; refusing to connect."
+        )
+
+    if sslmode_ssl is True:
+        ssl = "require"
+    if ssl is not None:
+        query["ssl"] = ssl
+
+    return parsed.set(query=query).render_as_string(hide_password=False)
 
 
 def _asyncpg_url(url):
     """Strip the SQLAlchemy driver suffix for direct asyncpg use."""
-    return re.sub(r"^postgresql\+[a-z0-9_]+://", "postgresql://", url)
+    return _normalize_url(url).replace("postgresql+asyncpg://", "postgresql://", 1)
+
+
+def _target_database_url(url, name):
+    parsed = make_url(_normalize_url(url))
+    return (
+        parsed.set(drivername="postgresql+asyncpg")
+        .set(database=name)
+        .render_as_string(hide_password=False)
+    )
 
 
 def _maintenance_url():
-    return os.environ.get("TEST_PG_URL")
+    url = os.environ.get("TEST_PG_URL")
+    if not url:
+        return None
+
+    approved_host = os.environ.get("TEST_PG_NEON_HOST", "").strip().lower()
+    if not approved_host:
+        pytest.fail(
+            "TEST_PG_NEON_HOST must explicitly allowlist the "
+            "Neon test endpoint.",
+            pytrace=False,
+        )
+
+    try:
+        parsed = make_url(url)
+    except Exception as exc:  # noqa: BLE001 - report only the exception type
+        pytest.fail(
+            f"TEST_PG_URL is invalid ({type(exc).__name__}); "
+            "the connection string was not displayed.",
+            pytrace=False,
+        )
+
+    host = (parsed.host or "").rstrip(".").lower()
+    if host.endswith(".render.com") or host == "render.com":
+        pytest.fail(
+            "Render PostgreSQL endpoints are not permitted for this test.",
+            pytrace=False,
+        )
+    if not host.endswith(".neon.tech"):
+        pytest.fail(
+            "TEST_PG_URL must use a Neon PostgreSQL endpoint.",
+            pytrace=False,
+        )
+    if approved_host.endswith("."):
+        approved_host = approved_host[:-1]
+    if approved_host != host:
+        pytest.fail(
+            "TEST_PG_URL host does not match TEST_PG_NEON_HOST.",
+            pytrace=False,
+        )
+    if not parsed.database:
+        pytest.fail(
+            "TEST_PG_URL must identify a maintenance database.",
+            pytrace=False,
+        )
+
+    return url
 
 
 async def _try_connect(url):
     try:
         return await asyncpg.connect(_asyncpg_url(url), timeout=10)
-    except Exception:  # noqa: BLE001 - unreachable server means skip
+    except (OSError, asyncio.TimeoutError, asyncpg.PostgresConnectionError):
         return None
+    except Exception as exc:  # noqa: BLE001 - never expose connection details
+        pytest.fail(
+            "Could not connect to the maintenance database "
+            f"({type(exc).__name__}); connection details were not displayed.",
+            pytrace=False,
+        )
 
 
 def _db_name(prefix):
-    name = f"{prefix}_{uuid.uuid4().hex[:8]}"
-    assert _SAFE_NAME.match(name)
+    name = f"{prefix}_{uuid.uuid4().hex}"
+    assert _SAFE_NAME.fullmatch(name)
     return name
 
 
-async def _with_disposable_db(url, name, body):
-    admin = await _try_connect(url)
-    if admin is None:
-        pytest.skip("PostgreSQL server unavailable (TEST_PG_URL)")
-    try:
+async def _create_disposable_db(admin, prefix):
+    for _ in range(_MAX_DATABASE_CREATE_ATTEMPTS):
+        name = _db_name(prefix)
         try:
             await admin.execute(f'CREATE DATABASE "{name}"')
-        except Exception:  # noqa: BLE001 - e.g. missing CREATEDB
-            pytest.skip("Cannot create disposable database")
-        target = re.sub(r"/[^/]*$", f"/{name}", url)
-        target_pg = _asyncpg_url(target)
+        except asyncpg.exceptions.DuplicateDatabaseError:
+            continue
+        except asyncpg.exceptions.InsufficientPrivilegeError:
+            pytest.skip(
+                "The TEST_PG_URL role lacks permission to create databases."
+            )
+        except Exception as exc:  # noqa: BLE001 - don't expose connection data
+            pytest.fail(
+                "Could not create disposable database "
+                f"({type(exc).__name__}); no database will be dropped.",
+                pytrace=False,
+            )
+        return name
+
+    pytest.fail(
+        "Could not allocate a unique disposable database after repeated "
+        "name collisions.",
+        pytrace=False,
+    )
+
+
+async def _with_disposable_db(url, prefix, body):
+    admin = await _try_connect(url)
+    if admin is None:
+        pytest.skip(
+            "PostgreSQL at the allowlisted TEST_PG_URL is unavailable."
+        )
+    created_name = None
+    try:
+        created_name = await _create_disposable_db(admin, prefix)
+        target = _target_database_url(url, created_name)
         await body(target)
     finally:
         try:
-            await admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
+            if created_name is not None:
+                await admin.execute(f'DROP DATABASE "{created_name}"')
         finally:
             await admin.close()
 
@@ -125,7 +267,6 @@ async def test_bootstrap_then_upgrade_reaches_head():
     base = _maintenance_url()
     if not base:
         pytest.skip("TEST_PG_URL is not set")
-    name = _db_name("devactive_fresh")
 
     async def body(target):
         target_pg = _asyncpg_url(target)
@@ -218,9 +359,25 @@ async def test_bootstrap_then_upgrade_reaches_head():
 
         conn = await asyncpg.connect(target_pg, timeout=10)
         try:
-            assert "a3f8c2e9d4b7" in (
-                await conn.fetchval("SELECT version_num FROM alembic_version")
+            constraints = await conn.fetch(
+                "SELECT con.conname, cl.relname AS table_name, "
+                "con.contype, con.confdeltype FROM pg_constraint con "
+                "JOIN pg_class cl ON cl.oid = con.conrelid "
+                "JOIN pg_namespace ns ON ns.oid = cl.relnamespace "
+                "WHERE ns.nspname = 'public' AND con.contype IN ('p','u','f') "
+                "ORDER BY 1"
             )
+            by_name = {
+                r["conname"]: {
+                    "contype": _text(r["contype"]),
+                    "confdeltype": _text(r["confdeltype"]),
+                }
+                for r in constraints
+            }
+            versions = await conn.fetch(
+                "SELECT version_num FROM alembic_version ORDER BY version_num"
+            )
+            assert [row["version_num"] for row in versions] == [HEAD_REVISION]
             tables = await _tables(conn)
             for expected in (
                 "users",
@@ -231,6 +388,23 @@ async def test_bootstrap_then_upgrade_reaches_head():
                 "reusable_knowledge",
                 "email_auth_tokens",
                 "email_auth_rate_limits",
+                "verification_tasks",
+                "verification_runs",
+                "evaluations",
+                "work_memos",
+                "human_reviews",
+                "correction_runs",
+                "devices",
+                "managed_projects",
+                "project_authorizations",
+                "task_deliveries",
+                "execution_reports",
+                "analyzer_sessions",
+                "device_investigation_rounds",
+                "device_investigation_evidence",
+                "execution_protocol_requests",
+                "execution_protocol_reports",
+                "review_invalidations",
             ):
                 assert expected in tables
             users = await _columns(conn, "users")
@@ -242,10 +416,40 @@ async def test_bootstrap_then_upgrade_reaches_head():
             assert "updated_at" in conv
             assert "summary" in conv
             assert "summary_message_id" in conv
+            experiences = await _columns(conn, "engineering_experiences")
+            assert "verification_task_id" in experiences
+            assert "investigation" in experiences
+            assert "plan" in experiences
+            attempts = await _columns(conn, "experience_attempts")
+            assert "verification_run_id" in attempts
+            assert "evaluation_id" in attempts
+            assert "tool_operations_count" in attempts
+            deliveries = await _columns(conn, "task_deliveries")
+            assert "managed_project_id" in deliveries
+            assert "device_id" in deliveries
+            requests = await _columns(conn, "execution_protocol_requests")
+            assert "delivery_id" in requests
+            assert "request_digest" in requests
+            assert "state" in requests
+            reports = await _columns(conn, "execution_protocol_reports")
+            assert "request_id" in reports
+            assert "nonce" in reports
+            assert "report_digest" in reports
+            analyzer_sessions = await _columns(conn, "analyzer_sessions")
+            assert "inference_source" in analyzer_sessions
+            for constraint in (
+                "fk_experiences_verification_task",
+                "fk_attempts_verification_run",
+                "fk_attempts_evaluation",
+                "fk_execution_protocol_requests_delivery_id",
+                "fk_execution_protocol_reports_attempt_id",
+                "fk_execution_protocol_reports_request_id",
+            ):
+                assert by_name[constraint]["contype"] == "f"
         finally:
             await conn.close()
 
-    await _with_disposable_db(base, name, body)
+    await _with_disposable_db(base, "devactive_fresh", body)
 
 
 @pytest.mark.asyncio
@@ -253,7 +457,6 @@ async def test_bootstrap_refuses_nonempty_database():
     base = _maintenance_url()
     if not base:
         pytest.skip("TEST_PG_URL is not set")
-    name = _db_name("devactive_guarded")
 
     async def body(target):
         target_pg = _asyncpg_url(target)
@@ -283,4 +486,4 @@ async def test_bootstrap_refuses_nonempty_database():
         finally:
             await conn.close()
 
-    await _with_disposable_db(base, name, body)
+    await _with_disposable_db(base, "devactive_guarded", body)
