@@ -15,9 +15,13 @@ No check execution, scoring, retries, memos, or reviews in Stage 1.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.verification.models import (
@@ -29,6 +33,12 @@ from app.verification.models import (
     VerificationCheck,
     VerificationRun,
     VerificationTask,
+)
+from app.database.models import (
+    EngineeringExperience,
+    ProjectSourceOfTruth,
+    SourceOfTruthCandidate,
+    TaskDelivery,
 )
 from app.verification.policy import (
     EVALUATION_POLICY_VERSION,
@@ -101,6 +111,49 @@ def canonical_method(method: str) -> str:
     return DEPRECATED_METHOD_ALIASES.get(method, method)
 
 FROZEN_STATUS = "approved"
+
+# Maximum content bytes accepted for a Source of Truth submission.
+SOURCE_OF_TRUTH_MAX_CONTENT_BYTES = 10_000_000
+
+# Sensitive file basenames/patterns that must not be submitted as
+# Source of Truth authority without explicit, safe handling.
+SENSITIVE_FILE_PATTERNS = frozenset(
+    {
+        ".env",
+        ".env.local",
+        ".env.development",
+        ".env.production",
+        ".env.test",
+        ".env.example",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_rsa.pub",
+        "id_dsa.pub",
+        "id_ecdsa.pub",
+        "id_ed25519.pub",
+        "private.key",
+        "private.pem",
+        "secret.key",
+        "service-account.json",
+        ".aws/credentials",
+        ".netrc",
+        ".pgpass",
+        ".my.cnf",
+    }
+)
+
+
+def _is_sensitive_path(path: str) -> bool:
+    """Return True if ``path`` refers to a sensitive file that should
+    not be automatically submitted as Source of Truth authority."""
+    basename = os.path.basename(path).lower()
+    if basename in SENSITIVE_FILE_PATTERNS:
+        return True
+    lower = path.lower()
+    sensitive_dirs = (".aws/", ".ssh/", "/credentials", "/secrets/")
+    return any(d in lower for d in sensitive_dirs)
 
 
 class FrozenCriterionError(ValueError):
@@ -320,6 +373,7 @@ class VerificationService:
         status: str,
         message: str | None,
         evidence: dict[str, Any] | None,
+        source: str | None = None,
     ) -> CheckResult:
         if status not in VALID_RESULT_STATUSES:
             raise ValueError(
@@ -334,6 +388,7 @@ class VerificationService:
             status=status,
             message=message,
             evidence=evidence,
+            source=source,
         )
         db.add(result)
         await db.flush()
@@ -448,6 +503,7 @@ class VerificationService:
                 status=status,
                 message=result_data.get("message"),
                 evidence=evidence,
+                source="device_submitted",
             )
             saved.append(result)
 
@@ -860,6 +916,683 @@ class VerificationService:
             )
             .order_by(CriterionEvaluation.id.asc())
         )
+        return list(result.scalars().all())
+
+    # ----------------------------------------------------------
+    # Project Source of Truth
+    # ----------------------------------------------------------
+
+    async def list_source_of_truth(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        user_id: int,
+    ) -> list[ProjectSourceOfTruth]:
+        """List Source of Truth entries for a project (owner-scoped)."""
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project is None:
+            return []
+        result = await db.execute(
+            select(ProjectSourceOfTruth)
+            .where(ProjectSourceOfTruth.project_id == project_id)
+            .order_by(
+                ProjectSourceOfTruth.normalized_path.asc(),
+                ProjectSourceOfTruth.version.desc(),
+            )
+        )
+        return list(result.scalars().all())
+
+    async def get_source_of_truth_entry(
+        self,
+        db: AsyncSession,
+        *,
+        entry_id: int,
+        user_id: int,
+    ) -> ProjectSourceOfTruth | None:
+        """Get one Source of Truth entry (owner-scoped)."""
+        result = await db.execute(
+            select(ProjectSourceOfTruth).where(
+                ProjectSourceOfTruth.id == entry_id
+            )
+        )
+        entry = result.scalar_one_or_none()
+        if entry is None:
+            return None
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=entry.project_id
+        )
+        if project is None:
+            return None
+        return entry
+
+    async def create_source_of_truth_entry(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        user_id: int,
+        file_path: str,
+        normalized_path: str,
+        scope: str,
+        content_hash: str,
+        content_snapshot: str | None,
+    ) -> ProjectSourceOfTruth:
+        """Create a pending Source of Truth entry for owner approval.
+
+        The entry is not authoritative until explicitly approved via
+        ``approve_source_of_truth_entry``.
+        """
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project is None:
+            raise ValueError("Project not found or not owned by user.")
+        entry = ProjectSourceOfTruth(
+            project_id=project_id,
+            user_id=user_id,
+            file_path=file_path,
+            normalized_path=normalized_path,
+            scope=scope,
+            content_hash=content_hash,
+            content_snapshot=content_snapshot,
+            status="pending",
+            version=1,
+        )
+        db.add(entry)
+        await db.flush()
+        await db.commit()
+        return entry
+
+    async def approve_source_of_truth_entry(
+        self,
+        db: AsyncSession,
+        *,
+        entry_id: int,
+        user_id: int,
+        approver_user_id: int,
+        approver_username: str,
+        approval_basis: str,
+    ) -> ProjectSourceOfTruth:
+        """Approve a pending Source of Truth entry.
+
+        Revokes the previously approved version for the same
+        (project, path) and links it to this one. Only one approved
+        version may exist per path at a time.
+        """
+        from app.devices.service import get_owned_project
+
+        entry = await self.get_source_of_truth_entry(
+            db, entry_id=entry_id, user_id=user_id
+        )
+        if entry is None:
+            raise ValueError("Source of Truth entry not found.")
+        if entry.status != "pending":
+            raise ValueError(
+                f"Entry is {entry.status}; only pending entries can be "
+                "approved."
+            )
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=entry.project_id
+        )
+        if project is None:
+            raise ValueError("Project not found or not owned by user.")
+
+        # Revoke the previously approved version for this path.
+        prev = await db.execute(
+            select(ProjectSourceOfTruth).where(
+                ProjectSourceOfTruth.project_id == entry.project_id,
+                ProjectSourceOfTruth.normalized_path
+                == entry.normalized_path,
+                ProjectSourceOfTruth.status == "approved",
+            )
+        )
+        previous = prev.scalar_one_or_none()
+        if previous is not None and previous.id != entry.id:
+            previous.status = "revoked"
+            previous.superseded_by_id = entry.id
+
+        entry.status = "approved"
+        entry.version = (
+            previous.version + 1 if previous is not None else 1
+        )
+        entry.approved_by_user_id = approver_user_id
+        entry.approved_by_username = approver_username
+        entry.approved_at = datetime.now(timezone.utc)
+        entry.approval_basis = approval_basis
+        entry.review_required = False
+        entry.changed_at = None
+        await db.flush()
+        await db.commit()
+        return entry
+
+    async def revoke_source_of_truth_entry(
+        self,
+        db: AsyncSession,
+        *,
+        entry_id: int,
+        user_id: int,
+    ) -> ProjectSourceOfTruth:
+        """Revoke an approved Source of Truth entry (owner only)."""
+        entry = await self.get_source_of_truth_entry(
+            db, entry_id=entry_id, user_id=user_id
+        )
+        if entry is None:
+            raise ValueError("Source of Truth entry not found.")
+        if entry.status != "approved":
+            raise ValueError(
+                f"Entry is {entry.status}; only approved entries can be "
+                "revoked."
+            )
+        entry.status = "revoked"
+        entry.review_required = False
+        await db.flush()
+        await db.commit()
+        return entry
+
+    async def mark_source_of_truth_review_required(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        user_id: int,
+    ) -> int:
+        """Mark all approved entries whose live content no longer matches
+        the approved hash as review_required. Returns the count marked.
+
+        The actual hash comparison is performed by the caller (CLI or
+        verification flow) which has filesystem access; this method
+        persists the outcome.
+        """
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project is None:
+            raise ValueError("Project not found or not owned by user.")
+        result = await db.execute(
+            select(ProjectSourceOfTruth).where(
+                ProjectSourceOfTruth.project_id == project_id,
+                ProjectSourceOfTruth.status == "approved",
+                ProjectSourceOfTruth.review_required == False,  # noqa: E712
+            )
+        )
+        entries = list(result.scalars().all())
+        count = 0
+        for entry in entries:
+            entry.review_required = True
+            entry.changed_at = datetime.now(timezone.utc)
+            count += 1
+        await db.flush()
+        await db.commit()
+        return count
+
+    async def get_approved_source_of_truth(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+    ) -> list[ProjectSourceOfTruth]:
+        """Return all currently approved Source of Truth entries for a
+        project (used by the Verification Engine as ground truth)."""
+        result = await db.execute(
+            select(ProjectSourceOfTruth).where(
+                ProjectSourceOfTruth.project_id == project_id,
+                ProjectSourceOfTruth.status == "approved",
+            )
+        )
+        return list(result.scalars().all())
+
+    async def get_source_of_truth_basis_for_task(
+        self,
+        db: AsyncSession,
+        *,
+        task_id: int,
+    ) -> tuple[list[ProjectSourceOfTruth], int | None]:
+        """Resolve the currently approved Source of Truth entries for the
+        project linked to a verification task, plus the resolved project id.
+
+        Traces task → EngineeringExperience (verification_task_id) →
+        TaskDelivery → ManagedProject → approved ProjectSourceOfTruth
+        entries. Returns ``([], None)`` when no chain can be resolved or
+        no entries are approved. Best-effort: never raises for missing
+        links.
+        """
+        try:
+            exp_result = await db.execute(
+                select(EngineeringExperience).where(
+                    EngineeringExperience.verification_task_id == task_id
+                )
+            )
+            experience = exp_result.scalar_one_or_none()
+            if experience is None:
+                return [], None
+            del_result = await db.execute(
+                select(TaskDelivery).where(
+                    TaskDelivery.experience_id == experience.id
+                )
+            )
+            deliveries = list(del_result.scalars().all())
+            if not deliveries:
+                return [], None
+            project_id = deliveries[0].managed_project_id
+            entries = await self.get_approved_source_of_truth(
+                db, project_id=project_id
+            )
+            return list(entries), project_id
+        except Exception:
+            # Best-effort historical binding: never fail evaluation
+            # because Source of Truth resolution failed.
+            return [], None
+
+    async def resolve_source_of_truth_entry_ids_for_task(
+        self,
+        db: AsyncSession,
+        *,
+        task_id: int,
+    ) -> list[int]:
+        """Resolve the currently approved Source of Truth entry IDs for
+        the project linked to a verification task.
+
+        Traces task → EngineeringExperience (verification_task_id) →
+        TaskDelivery → ManagedProject → approved ProjectSourceOfTruth
+        entries. Returns an empty list when no chain can be resolved or
+        no entries are approved. Best-effort: never raises for missing
+        links.
+        """
+        try:
+            exp_result = await db.execute(
+                select(EngineeringExperience).where(
+                    EngineeringExperience.verification_task_id == task_id
+                )
+            )
+            experience = exp_result.scalar_one_or_none()
+            if experience is None:
+                return []
+            del_result = await db.execute(
+                select(TaskDelivery).where(
+                    TaskDelivery.experience_id == experience.id
+                )
+            )
+            deliveries = list(del_result.scalars().all())
+            if not deliveries:
+                return []
+            project_id = deliveries[0].managed_project_id
+            entries = await self.get_approved_source_of_truth(
+                db, project_id=project_id
+            )
+            return [e.id for e in entries]
+        except Exception:
+            # Best-effort historical binding: never fail evaluation
+            # because Source of Truth resolution failed.
+            return []
+
+    # ----------------------------------------------------------
+    # Source of Truth verified submission and change detection
+    # ----------------------------------------------------------
+
+    async def submit_source_of_truth_entry(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        user_id: int,
+        file_path: str,
+        normalized_path: str,
+        scope: str,
+        content_hash: str,
+        content_snapshot: str | None,
+        content: bytes | None,
+    ) -> ProjectSourceOfTruth:
+        """Submit a file for Source of Truth approval with verified content.
+
+        The backend independently recomputes SHA-256 over the submitted
+        content bytes and rejects the submission if it does not match the
+        declared ``content_hash``. The entry is created as ``pending`` and
+        is not authoritative until explicitly approved via
+        ``approve_source_of_truth_entry``.
+
+        Sensitive files (env files, keys, credentials) are rejected
+        outright. Oversized content is rejected.
+        """
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project is None:
+            raise ValueError("Project not found or not owned by user.")
+
+        # Reject sensitive files.
+        if _is_sensitive_path(normalized_path):
+            raise ValueError(
+                f"Source of Truth entry {normalized_path!r} is a "
+                "sensitive file and cannot be registered as authority."
+            )
+
+        # Validate and recompute content hash.
+        if content is None:
+            raise ValueError(
+                "Content bytes are required for verified submission."
+            )
+        if len(content) > SOURCE_OF_TRUTH_MAX_CONTENT_BYTES:
+            raise ValueError(
+                f"Content exceeds {SOURCE_OF_TRUTH_MAX_CONTENT_BYTES} bytes; "
+                "refusing submission."
+            )
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(
+                f"Content for {normalized_path!r} is not valid UTF-8 "
+                "and cannot be safely stored as authority."
+            )
+        computed_hash = hashlib.sha256(content).hexdigest()
+        if computed_hash != content_hash:
+            raise ValueError(
+                f"Content hash mismatch for {normalized_path!r}: "
+                "submitted hash does not match computed hash."
+            )
+
+        # Bounded, redacted snapshot for display.
+        snapshot = content.decode("utf-8")
+        if len(snapshot) > 10_000:
+            snapshot = snapshot[:10_000] + "\n…(truncated)"
+
+        entry = ProjectSourceOfTruth(
+            project_id=project_id,
+            user_id=user_id,
+            file_path=file_path,
+            normalized_path=normalized_path,
+            scope=scope,
+            content_hash=content_hash,
+            content_snapshot=snapshot,
+            status="pending",
+            version=1,
+        )
+        db.add(entry)
+        await db.flush()
+        await db.commit()
+        return entry
+
+    async def sync_source_of_truth_change_detection(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        user_id: int,
+        reported_hashes: dict[str, str],
+        reported_missing: list[str] | None = None,
+        reported_unavailable: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Compare reported current hashes against approved versions.
+
+        Only entries whose reported hash differs from the approved hash
+        are marked ``review_required``. Matching entries remain approved.
+        Missing files are recorded distinctly. Unavailable files produce
+        an explicit unknown result (not treated as unchanged).
+
+        Returns a summary dict with counts per outcome.
+        """
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project is None:
+            raise ValueError("Project not found or not owned by user.")
+
+        reported_missing = reported_missing or []
+        reported_unavailable = reported_unavailable or []
+
+        result = await db.execute(
+            select(ProjectSourceOfTruth).where(
+                ProjectSourceOfTruth.project_id == project_id,
+                ProjectSourceOfTruth.status == "approved",
+            )
+        )
+        entries = list(result.scalars().all())
+
+        summary: dict[str, Any] = {
+            "approved_current": 0,
+            "review_required": 0,
+            "missing": 0,
+            "unavailable": 0,
+            "not_reported": 0,
+            "entries": [],
+        }
+
+        reported_paths = set(reported_hashes.keys())
+        reported_paths.update(reported_missing)
+        reported_paths.update(reported_unavailable)
+
+        for entry in entries:
+            path = entry.normalized_path
+            entry_info = {
+                "id": entry.id,
+                "normalized_path": path,
+                "previous_status": entry.status,
+                "new_status": entry.status,
+                "reason": None,
+            }
+
+            if path in reported_unavailable:
+                # Explicit unknown: preserve the historical approval status
+                # but require fresh review so the Evaluation Engine cannot
+                # mistake an unavailable file for confirmed current
+                # authority (Stage 3B requirement 7B).
+                entry.review_required = True
+                entry.changed_at = datetime.now(timezone.utc)
+                summary["unavailable"] += 1
+                entry_info["new_status"] = "approved"
+                entry_info["reason"] = "synchronization unavailable; fresh review required"
+                summary["entries"].append(entry_info)
+                continue
+
+            if path in reported_missing:
+                # Missing file: mark review_required.
+                entry.review_required = True
+                entry.changed_at = datetime.now(timezone.utc)
+                entry.status = "review_required"
+                summary["missing"] += 1
+                entry_info["new_status"] = "review_required"
+                entry_info["reason"] = "file missing from project"
+                summary["entries"].append(entry_info)
+                continue
+
+            if path not in reported_paths:
+                # Not reported at all: cannot establish currency.
+                # Leave the historical approval in place (status stays
+                # "approved") but mark currency unconfirmed so the
+                # Evaluation Engine cannot mistake this entry for
+                # confirmed current authority. It is counted distinctly
+                # as not_reported so the caller and UI never mistake an
+                # omitted entry for a current one.
+                entry.review_required = True
+                entry.changed_at = datetime.now(timezone.utc)
+                summary["not_reported"] += 1
+                entry_info["reason"] = "not reported in synchronization"
+                summary["entries"].append(entry_info)
+                continue
+
+            current_hash = reported_hashes[path]
+            if current_hash == entry.content_hash:
+                # Hash matches: remains approved.
+                summary["approved_current"] += 1
+                entry_info["reason"] = "hash matches approved version"
+            else:
+                # Hash differs: requires fresh approval.
+                entry.review_required = True
+                entry.changed_at = datetime.now(timezone.utc)
+                entry.status = "review_required"
+                summary["review_required"] += 1
+                entry_info["new_status"] = "review_required"
+                entry_info["reason"] = "content hash changed since approval"
+
+            summary["entries"].append(entry_info)
+
+        await db.flush()
+        await db.commit()
+        return summary
+
+    # ----------------------------------------------------------
+    # Source of Truth candidate discovery (reported by the CLI)
+    # ----------------------------------------------------------
+
+    SOT_CANDIDATE_TTL_SECONDS = 86400  # 24 hours
+
+    def _validate_candidate_normalized_path(self, normalized_path: str) -> str:
+        """Syntactically validate a candidate path (backend side).
+
+        The backend cannot access the local filesystem, so it enforces
+        relative-path hygiene only: no absolute paths, no traversal, no
+        NUL bytes, no drive letters. Full root confinement is performed
+        by the CLI before discovery/reporting.
+        """
+        text = (normalized_path or "").strip()
+        if not text:
+            raise ValueError("candidate path is empty")
+        if len(text) > 1024:
+            raise ValueError("candidate path exceeds length limit")
+        if "\x00" in text:
+            raise ValueError("candidate path contains NUL byte")
+        if re.match(r"^[A-Za-z]:", text):
+            raise ValueError("candidate path must not be a drive-letter path")
+        normalized = text.replace("\\", "/")
+        if normalized.startswith("/"):
+            raise ValueError("candidate path must be relative")
+        if any(part == ".." for part in normalized.split("/")):
+            raise ValueError("candidate path must not traverse upwards")
+        return normalized
+
+    async def report_discovered_candidates(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        user_id: int,
+        device_id: int,
+        candidates: list[dict[str, Any]],
+    ) -> list[SourceOfTruthCandidate]:
+        """Receive candidate file metadata discovered by the CLI.
+
+        The backend never reads the local filesystem; it validates the
+        reported paths syntactically, marks any previously reported
+        candidates for this (project, device) as expired, and inserts
+        the new discovery batch. Candidates are short-lived proposals,
+        not authoritative records.
+        """
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project is None:
+            raise ValueError("Project not found or not owned by user.")
+
+        if len(candidates) > 10_000:
+            raise ValueError(
+                "candidate batch exceeds 10,000 entries; refusing report."
+            )
+
+        # Expire the previous discovery batch for this (project, device)
+        # so stale candidates are not treated as current.
+        await db.execute(
+            update(SourceOfTruthCandidate).where(
+                SourceOfTruthCandidate.project_id == project_id,
+                SourceOfTruthCandidate.device_id == device_id,
+                SourceOfTruthCandidate.status == "discovered",
+            ).values(
+                status="expired",
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+
+        inserted: list[SourceOfTruthCandidate] = []
+        expires_at = datetime.now(timezone.utc) + timedelta(
+            seconds=self.SOT_CANDIDATE_TTL_SECONDS
+        )
+        now = datetime.now(timezone.utc)
+
+        for candidate in candidates:
+            normalized_path = self._validate_candidate_normalized_path(
+                candidate.get("normalized_path") or candidate.get("path", "")
+            )
+            if _is_sensitive_path(normalized_path):
+                # Sensitive files are reported but flagged; they cannot be
+                # auto-registered as authority through this path.
+                candidate["sensitive"] = True
+
+            content_sha256 = candidate.get("content_sha256")
+            if content_sha256 is not None and len(content_sha256) != 64:
+                content_sha256 = None
+
+            entry = SourceOfTruthCandidate(
+                project_id=project_id,
+                device_id=device_id,
+                user_id=user_id,
+                normalized_path=normalized_path,
+                size=int(candidate.get("size", 0)),
+                content_sha256=content_sha256,
+                file_type=candidate.get("type") or candidate.get("file_type"),
+                mtime=candidate.get("mtime"),
+                discovery_timestamp=candidate.get(
+                    "discovery_timestamp", now.isoformat()
+                ),
+                sensitive=bool(candidate.get("sensitive", False)),
+                oversized=bool(candidate.get("oversized", False)),
+                binary=bool(candidate.get("binary", False)),
+                status="discovered",
+                expires_at=expires_at,
+            )
+            db.add(entry)
+            inserted.append(entry)
+
+        await db.flush()
+        return inserted
+
+    async def list_discovered_candidates(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: int,
+        user_id: int,
+        device_id: int | None = None,
+        include_expired: bool = False,
+    ) -> list[SourceOfTruthCandidate]:
+        """List discovered (non-authoritative) candidates for a project."""
+        from app.devices.service import get_owned_project
+
+        project = await get_owned_project(
+            db, user_id=user_id, project_id=project_id
+        )
+        if project is None:
+            raise ValueError("Project not found or not owned by user.")
+
+        stmt = select(SourceOfTruthCandidate).where(
+            SourceOfTruthCandidate.project_id == project_id
+        )
+        if device_id is not None:
+            stmt = stmt.where(
+                SourceOfTruthCandidate.device_id == device_id
+            )
+        if not include_expired:
+            stmt = stmt.where(
+                SourceOfTruthCandidate.status == "discovered"
+            )
+        stmt = stmt.order_by(
+            SourceOfTruthCandidate.normalized_path.asc()
+        )
+        result = await db.execute(stmt)
         return list(result.scalars().all())
 
     # ----------------------------------------------------------

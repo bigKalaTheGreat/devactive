@@ -722,8 +722,11 @@ async def test_submit_invalid_status_rejected(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_evaluate_run_returns_decision(tmp_path, monkeypatch):
-    """Submitted results produce a VERIFIED decision when all
-    mandatory criteria pass."""
+    """Device-submitted passing claims alone cannot establish VERIFIED:
+    only independent (backend_observed) evidence establishes PASS, so an
+    evaluation based solely on device claims resolves to UNVERIFIED
+    (mandatory criteria unresolved), demonstrating fail-closed evidence
+    integrity."""
     import os
 
     (tmp_path / "src").mkdir(parents=True, exist_ok=True)
@@ -752,7 +755,7 @@ async def test_evaluate_run_returns_decision(tmp_path, monkeypatch):
             run_id = resp.json()["run_id"]
             criteria = resp.json()["criteria"]
 
-            # Submit passing results for all checks
+            # Submit passing results for all checks (device-submitted claims)
             results = []
             for c in criteria:
                 for ch in c["checks"]:
@@ -787,9 +790,11 @@ async def test_evaluate_run_returns_decision(tmp_path, monkeypatch):
             body = resp.json()
             assert body["run_id"] == run_id
             assert body["evaluation_id"] is not None
-            assert body["decision"] == "VERIFIED"
-            assert body["score"] == 1.0
-            assert body["coverage"] == 1.0
+            # Device-submitted claims cannot establish PASS: mandatory
+            # criteria remain unresolved -> UNVERIFIED (fail-closed).
+            assert body["decision"] == "UNVERIFIED"
+            assert body["score"] is None or body["score"] == 0.0
+            assert body["coverage"] == 0.0
     finally:
         await delete_test_user(user.id)
 

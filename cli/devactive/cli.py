@@ -1,13 +1,18 @@
-"""DevActive command-line interface (Stage 3.1 foundation).
+"""DevActive command-line interface.
 
-Minimal, extensible command surface: top-level flags plus a
-``config`` group. Authentication, discovery, tasks, and execution
-belong to later stages and are intentionally absent.
+Device task flows include authenticated delivery, explicitly approved
+local execution requests, and evidence submission through the existing
+Verification Engine lifecycle.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import json
+import os
+import stat
 import sys
 
 from devactive import __version__
@@ -30,7 +35,13 @@ from devactive.credentials import (
     get_secret,
     store_secret,
 )
-from devactive.discovery import discover_projects
+from devactive.discovery import (
+    MAX_DISCOVER_FILE_BYTES,
+    SENSITIVE_FILE_PATTERNS,
+    discover_projects,
+    discover_project_files,
+    _is_sensitive_path,
+)
 from devactive import execution
 
 
@@ -175,6 +186,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Engineering objective to investigate (for example "
         '"Identify all programming languages used in this project").',
     )
+    sot_parser = subparsers.add_parser(
+        "source-of-truth",
+        help="Manage Source of Truth candidates for an authorized project.",
+    )
+    sot_sub = sot_parser.add_subparsers(dest="source_of_truth_command")
+    sot_discover = sot_sub.add_parser(
+        "discover",
+        help="Discover candidate Source of Truth files in a project.",
+    )
+    sot_discover.add_argument("project_id", help="Project ID.")
+    sot_discover.add_argument(
+        "--root",
+        default=None,
+        help="Local project root (defaults to the project's local_path).",
+    )
+    sot_submit = sot_sub.add_parser(
+        "submit",
+        help="Submit a discovered file for Source of Truth approval.",
+    )
+    sot_submit.add_argument("project_id", help="Project ID.")
+    sot_submit.add_argument("path", help="Relative file path to submit.")
+    sot_submit.add_argument(
+        "--scope",
+        default="requirements",
+        help="Authority scope (requirements, architecture, api_contract, "
+        "security_policy, other).",
+    )
+    sot_sync = sot_sub.add_parser(
+        "sync",
+        help="Synchronize approved Source of Truth file hashes.",
+    )
+    sot_sync.add_argument("project_id", help="Project ID.")
     return parser
 
 
@@ -1411,7 +1454,453 @@ def cmd_investigate(objective: str) -> int:
     return 0
 
 
-def _owner_token(config: dict) -> str | None:
+def _sot_device_credentials(config: dict):
+    """Return (device_uuid, secret) for device-authenticated SOT calls."""
+    device = config.get("device") or {}
+    device_uuid = device.get("device_uuid")
+    if not device_uuid:
+        return None, None
+    try:
+        secret = get_secret(device_uuid)
+    except CredentialStorageError:
+        return device_uuid, None
+    return device_uuid, secret
+
+
+def _sot_find_authorized_project(api_url, device_uuid, secret, project_id):
+    """Find an authorized device project matching ``project_id``.
+
+    Returns the project dict or None. Uses device auth (the CLI's
+    connection model); the backend enforces project ownership.
+    """
+    from devactive.api import list_device_projects as api_list_projects
+
+    try:
+        projects = api_list_projects(api_url, device_uuid, secret)
+    except ApiError as exc:
+        print(f"error: cannot list device projects: {exc}", file=sys.stderr)
+        return None
+    for project in projects:
+        if (
+            str(project.get("id")) == str(project_id)
+            and project.get("status") == "authorized"
+        ):
+            return project
+    print(
+        f"error: no owner-authorized managed project #{project_id} found "
+        "for this device. Run `devactive projects authorize <id>`.",
+        file=sys.stderr,
+    )
+    return None
+
+
+def _sot_resolve_root(config, project, explicit_root):
+    """Resolve the local project root for discovery/submission."""
+    if explicit_root:
+        return os.path.abspath(explicit_root)
+    local_path = project.get("local_path") or ""
+    if not local_path:
+        print(
+            "error: project has no local_path recorded. Use --root to "
+            "specify the local project directory.",
+            file=sys.stderr,
+        )
+        return None
+    root = os.path.abspath(local_path)
+    if not os.path.isdir(root):
+        print(
+            f"error: project root does not exist on this machine: {root}",
+            file=sys.stderr,
+        )
+        return None
+    return root
+
+
+def cmd_source_of_truth_discover(project_id: str, root: str | None) -> int:
+    """Discover candidate Source of Truth files in an authorized project.
+
+    Discovers files from the local project filesystem (metadata only,
+    no content upload) and reports them to the backend as short-lived,
+    non-authoritative candidates.
+    """
+    from devactive import discovery as discovery_module
+    from devactive.api import (
+        report_discovered_candidates as api_report_discovered_candidates,
+    )
+
+    config = load_config()
+    api_url = config.get("api_url", "")
+    device_uuid, secret = _sot_device_credentials(config)
+    if not device_uuid or not secret:
+        print("error: not logged in (run `devactive login`).", file=sys.stderr)
+        return 1
+
+    project = _sot_find_authorized_project(
+        api_url, device_uuid, secret, project_id
+    )
+    if project is None:
+        return 1
+
+    resolved_root = _sot_resolve_root(config, project, root)
+    if resolved_root is None:
+        return 1
+
+    try:
+        candidates = discover_project_files(resolved_root)
+    except (OSError, ValueError) as exc:
+        print(f"error: discovery failed: {exc}", file=sys.stderr)
+        return 1
+
+    if not candidates:
+        print("no discoverable files found in the project root.")
+        return 0
+
+    try:
+        reported = api_report_discovered_candidates(
+            api_url, device_uuid, secret, int(project_id), candidates
+        )
+    except ApiError as exc:
+        print(f"error: cannot report candidates: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"discovered {len(candidates)} candidate file(s) in "
+        f"{resolved_root}; reported {len(reported)} to the backend."
+    )
+    for c in candidates:
+        markers = []
+        if c.get("sensitive"):
+            markers.append("SENSITIVE")
+        if c.get("binary"):
+            markers.append("BINARY")
+        if c.get("oversized"):
+            markers.append("OVERSIZED")
+        tag = (" [" + ",".join(markers) + "]") if markers else ""
+        print(
+            f"  {c['path']}  ({c['size']} bytes, {c.get('type') or '-'} "
+            f"sha256={c.get('content_sha256') or '-'}){tag}"
+        )
+    return 0
+
+
+def cmd_source_of_truth_submit(
+    project_id: str, path: str, scope: str
+) -> int:
+    """Submit a file's content for Source of Truth approval.
+
+    Reads the file from the local project root, computes its SHA-256,
+    and submits it through the verified submission endpoint. The backend
+    rejects the submission if the recomputed hash does not match or the
+    file is sensitive. The entry is not authoritative until approved.
+    """
+    from devactive.api import (
+        submit_source_of_truth_verified as api_submit_source_of_truth,
+    )
+
+    config = load_config()
+    api_url = config.get("api_url", "")
+    device_uuid, secret = _sot_device_credentials(config)
+    if not device_uuid or not secret:
+        print("error: not logged in (run `devactive login`).", file=sys.stderr)
+        return 1
+
+    project = _sot_find_authorized_project(
+        api_url, device_uuid, secret, project_id
+    )
+    if project is None:
+        return 1
+
+    resolved_root = _sot_resolve_root(config, project, None)
+    if resolved_root is None:
+        return 1
+
+    target = os.path.join(resolved_root, path)
+    # Confinement: the resolved target must remain inside the project root.
+    try:
+        target_real = os.path.realpath(target)
+        root_real = os.path.realpath(resolved_root)
+    except OSError as exc:
+        print(f"error: cannot resolve path: {exc}", file=sys.stderr)
+        return 1
+    if target_real != root_real and not target_real.startswith(
+        root_real + os.sep
+    ):
+        print(
+            f"error: path {path!r} escapes the project root.",
+            file=sys.stderr,
+        )
+        return 1
+    if not os.path.isfile(target):
+        print(f"error: file not found: {path}", file=sys.stderr)
+        return 1
+
+    try:
+        with open(target, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        print(f"error: cannot read {path}: {exc}", file=sys.stderr)
+        return 1
+    if len(data) == 0:
+        print(f"error: {path} is empty; refusing submission.", file=sys.stderr)
+        return 1
+
+    content_hash = hashlib.sha256(data).hexdigest()
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        print(
+            f"error: {path} is not valid UTF-8 and cannot be stored as "
+            "authority.",
+            file=sys.stderr,
+        )
+        return 1
+    snapshot = data.decode("utf-8")
+    if len(snapshot) > 10_000:
+        snapshot = snapshot[:10_000] + "\n…(truncated)"
+    content_b64 = base64.b64encode(data).decode("ascii")
+    normalized_path = path.replace(os.sep, "/")
+
+    try:
+        entry = api_submit_source_of_truth(
+            api_url,
+            device_uuid,
+            secret,
+            int(project_id),
+            path,
+            normalized_path,
+            scope,
+            content_hash,
+            snapshot,
+            content_b64,
+        )
+    except ApiError as exc:
+        print(f"error: submission rejected: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"submitted {path} for Source of Truth approval (entry "
+        f"#{entry.get('id')}, status={entry.get('status')})."
+    )
+    print("It is not authoritative until explicitly approved by the owner.")
+    return 0
+
+
+def cmd_source_of_truth_sync(project_id: str) -> int:
+    """Synchronize approved Source of Truth file hashes.
+
+    Computes the current hash of each approved Source of Truth path from
+    the local project and reports it to the backend for change detection.
+    Files whose hash changed are marked review_required; missing files are
+    recorded distinctly; unavailable files produce an unknown result.
+    """
+    from devactive.api import (
+        get_approved_source_of_truth as api_get_approved_source_of_truth,
+        sync_source_of_truth_verified as api_sync_source_of_truth,
+    )
+
+    config = load_config()
+    api_url = config.get("api_url", "")
+    device_uuid, secret = _sot_device_credentials(config)
+    if not device_uuid or not secret:
+        print("error: not logged in (run `devactive login`).", file=sys.stderr)
+        return 1
+
+    project = _sot_find_authorized_project(
+        api_url, device_uuid, secret, project_id
+    )
+    if project is None:
+        return 1
+
+    resolved_root = _sot_resolve_root(config, project, None)
+    if resolved_root is None:
+        return 1
+
+    try:
+        entries = api_get_approved_source_of_truth(
+            api_url, device_uuid, secret, int(project_id)
+        )
+    except ApiError as exc:
+        print(f"error: cannot list approved entries: {exc}", file=sys.stderr)
+        return 1
+
+    items = []
+    for entry in entries:
+        normalized_path = entry.get("normalized_path")
+        if not normalized_path:
+            continue
+        target = os.path.join(resolved_root, normalized_path)
+
+        # Never follow a symlink when hashing an approved Source of Truth
+        # file: a substituted symlink must not be read as the file's content.
+        if os.path.islink(target):
+            items.append(
+                {
+                    "normalized_path": normalized_path,
+                    "current_hash": None,
+                    "status": "unavailable",
+                }
+            )
+            continue
+
+        # Confinement: the resolved target must remain inside the project root.
+        try:
+            target_real = os.path.realpath(target)
+            root_real = os.path.realpath(resolved_root)
+            in_root = (
+                target_real == root_real
+                or target_real.startswith(root_real + os.sep)
+            )
+        except OSError:
+            in_root = False
+        if not in_root:
+            items.append(
+                {
+                    "normalized_path": normalized_path,
+                    "current_hash": None,
+                    "status": "unavailable",
+                }
+            )
+            continue
+
+        # Sensitive files must not be hashed or trusted as authority.
+        if _is_sensitive_path(normalized_path):
+            items.append(
+                {
+                    "normalized_path": normalized_path,
+                    "current_hash": None,
+                    "status": "unavailable",
+                }
+            )
+            continue
+
+        # Read the actual current bytes through a descriptor opened with
+        # O_NOFOLLOW so a symlink substituted at the target is refused at
+        # open time (closing the islink()->open() time-of-check race).
+        # Confirm the opened object is a regular file via fstat before
+        # reading, then read a bounded number of bytes from the fd.
+        data = b""
+        fd = None
+        try:
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                items.append(
+                    {
+                        "normalized_path": normalized_path,
+                        "current_hash": None,
+                        "status": "missing",
+                    }
+                )
+                continue
+            except OSError:
+                # Covers symlinks (ELOOP), permission errors, and any
+                # other open failure: treat as unavailable rather than
+                # reading an unexpected inode.
+                items.append(
+                    {
+                        "normalized_path": normalized_path,
+                        "current_hash": None,
+                        "status": "unavailable",
+                    }
+                )
+                continue
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                items.append(
+                    {
+                        "normalized_path": normalized_path,
+                        "current_hash": None,
+                        "status": "unavailable",
+                    }
+                )
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                items.append(
+                    {
+                        "normalized_path": normalized_path,
+                        "current_hash": None,
+                        "status": "unavailable",
+                    }
+                )
+                continue
+            remaining = MAX_DISCOVER_FILE_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                data += chunk
+                remaining -= len(chunk)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        if len(data) > MAX_DISCOVER_FILE_BYTES:
+            items.append(
+                {
+                    "normalized_path": normalized_path,
+                    "current_hash": None,
+                    "status": "unavailable",
+                }
+            )
+            continue
+
+        # Refuse to treat non-text (binary / NUL-containing) files as
+        # reviewable authority; hash-based comparison alone is not enough.
+        if b"\x00" in data[:8192]:
+            items.append(
+                {
+                    "normalized_path": normalized_path,
+                    "current_hash": None,
+                    "status": "unavailable",
+                }
+            )
+            continue
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            items.append(
+                {
+                    "normalized_path": normalized_path,
+                    "current_hash": None,
+                    "status": "unavailable",
+                }
+            )
+            continue
+
+        current_hash = hashlib.sha256(data).hexdigest()
+        items.append(
+            {
+                "normalized_path": normalized_path,
+                "current_hash": current_hash,
+                "status": "current",
+            }
+        )
+
+    try:
+        summary = api_sync_source_of_truth(
+            api_url, device_uuid, secret, int(project_id), items
+        )
+    except ApiError as exc:
+        print(f"error: synchronization rejected: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"synchronized {summary.get('approved_current', 0)} current, "
+        f"{summary.get('review_required', 0)} review-required, "
+        f"{summary.get('missing', 0)} missing, "
+        f"{summary.get('unavailable', 0)} unavailable."
+    )
+    for e in summary.get("entries", []):
+        reason = e.get("reason") or ""
+        print(
+            f"  {e['normalized_path']}: {e.get('previous_status')} -> "
+            f"{e.get('new_status')} ({reason})"
+        )
+    return 0
     """Authenticate the owner for one operation; JWT stays in memory."""
     import getpass
 
@@ -2045,6 +2534,823 @@ def _verify_all_targets(exec_mod, root: str, entries: list) -> list:
     return targets
 
 
+def _execution_request_entries(exec_mod, root: str, request: dict) -> tuple[list, list]:
+    """Validate a canonical request and preflight its exact file manifest."""
+    import hashlib
+    import os
+    import re
+
+    if request.get("state") != "issued":
+        raise exec_mod.ExecutionError(
+            f"Execution request is {request.get('state')}; a fresh review is "
+            "required."
+        )
+    if request.get("publish_disabled") is not True:
+        raise exec_mod.ExecutionError(
+            "Request does not disable publishing; refusing execution."
+        )
+    if not re.fullmatch(r"[a-f0-9]{48}", str(request.get("request_id") or "")):
+        raise exec_mod.ExecutionError("Request id is malformed.")
+    if not re.fullmatch(r"[a-f0-9]{48}", str(request.get("nonce") or "")):
+        raise exec_mod.ExecutionError("Request identity is incomplete.")
+    if request.get("execution_attempt_id") is None:
+        raise exec_mod.ExecutionError("Request has no reserved attempt.")
+    for field in (
+        "correction_run_id",
+        "execution_attempt_id",
+        "user_id",
+        "device_id",
+        "managed_project_id",
+        "delivery_id",
+        "review_id",
+        "reviewer_user_id",
+    ):
+        value = request.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise exec_mod.ExecutionError(
+                f"Request binding {field!r} is invalid."
+            )
+    if exec_mod.execution_request_digest(request) != request.get(
+        "request_digest"
+    ):
+        raise exec_mod.ExecutionError(
+            "Execution request digest does not match its manifest."
+        )
+    operations = request.get("operations")
+    if not isinstance(operations, list) or not 1 <= len(operations) <= 200:
+        raise exec_mod.ExecutionError("Request operation count is invalid.")
+    allowed = request.get("allowed_operation_types")
+    source_hashes = request.get("source_hashes")
+    proposed_hashes = request.get("proposed_hashes")
+    if (
+        not isinstance(allowed, list)
+        or not all(isinstance(item, str) for item in allowed)
+        or not isinstance(source_hashes, dict)
+        or not isinstance(proposed_hashes, dict)
+    ):
+        raise exec_mod.ExecutionError("Request operation allowlist is invalid.")
+    ordered = sorted(operations, key=lambda operation: operation.get("order", -1))
+    expected_paths = [operation.get("target") for operation in ordered]
+    if request.get("target_paths") != expected_paths:
+        raise exec_mod.ExecutionError(
+            "Request target list does not match the ordered operations."
+        )
+    entries = []
+    seen_targets = set()
+    total_bytes = 0
+    for operation in ordered:
+        if not isinstance(operation, dict):
+            raise exec_mod.ExecutionError("Request operation is malformed.")
+        op = operation.get("op")
+        path = operation.get("target")
+        order = operation.get("order")
+        if (
+            op not in ("write", "create", "replace", "delete")
+            or op not in allowed
+            or not isinstance(path, str)
+            or isinstance(order, bool)
+            or not isinstance(order, int)
+            or order < 0
+            or path in seen_targets
+        ):
+            raise exec_mod.ExecutionError(
+                "Request contains an unsupported or duplicate operation."
+            )
+        seen_targets.add(path)
+        content = operation.get("proposed_content")
+        if op == "delete" and content is None:
+            content = ""
+        if not isinstance(content, str):
+            raise exec_mod.ExecutionError(
+                f"Approved content for {path!r} is missing."
+            )
+        proposed = content.encode("utf-8")
+        total_bytes += len(proposed)
+        if (
+            len(proposed) > exec_mod.APPLY_MAX_FILE_BYTES
+            or total_bytes > exec_mod.APPLY_MAX_TOTAL_BYTES
+        ):
+            raise exec_mod.ExecutionError(
+                "Approved operation content exceeds local limits."
+            )
+        proposed_hash = hashlib.sha256(proposed).hexdigest()
+        if proposed_hash != operation.get("proposed_hash"):
+            raise exec_mod.ExecutionError(
+                f"Approved content hash mismatch for {path!r}."
+            )
+        if proposed_hashes.get(path) != proposed_hash:
+            raise exec_mod.ExecutionError(
+                f"Request proposed hash map mismatch for {path!r}."
+            )
+        source_hash = operation.get("source_hash")
+        if source_hashes.get(path) != source_hash:
+            raise exec_mod.ExecutionError(
+                f"Request source hash map mismatch for {path!r}."
+            )
+        mode = operation.get("mode", 0o644)
+        if isinstance(mode, bool) or not isinstance(mode, int) or mode & ~0o777:
+            raise exec_mod.ExecutionError(
+                f"Approved file mode is invalid for {path!r}."
+            )
+        if op == "create":
+            original_content = ""
+            original_hash = exec_mod.hash_bytes(b"")
+            if source_hash != original_hash:
+                raise exec_mod.ExecutionError(
+                    f"Create source hash mismatch for {path!r}."
+                )
+        else:
+            located = exec_mod.locate_apply_target(root, path)
+            if os.path.islink(located["target"]):
+                raise exec_mod.ExecutionError(
+                    f"Refusing symlink target {path!r}."
+                )
+            try:
+                with open(located["target"], "rb") as source:
+                    original_bytes = source.read(
+                        exec_mod.APPLY_MAX_FILE_BYTES + 1
+                    )
+            except OSError as exc:
+                raise exec_mod.ExecutionError(
+                    f"Cannot read approved source {path!r}: {exc}"
+                ) from exc
+            if len(original_bytes) > exec_mod.APPLY_MAX_FILE_BYTES:
+                raise exec_mod.ExecutionError(
+                    f"Source file {path!r} exceeds local size limits."
+                )
+            try:
+                original_content = original_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise exec_mod.ExecutionError(
+                    f"Source file {path!r} is not valid UTF-8."
+                ) from exc
+            original_hash = hashlib.sha256(original_bytes).hexdigest()
+            if original_hash != source_hash:
+                raise exec_mod.ExecutionError(
+                    f"Source hash mismatch for {path!r}."
+                )
+        entries.append(
+            {
+                "path": path,
+                "op": op,
+                "original_content": original_content,
+                "original_sha256": original_hash,
+                "proposed_content": content,
+                "proposed_sha256": proposed_hash,
+                "mode": mode,
+                "order": order,
+            }
+        )
+    if set(allowed) != {entry["op"] for entry in entries}:
+        raise exec_mod.ExecutionError(
+            "Request operation allowlist does not match the manifest."
+        )
+    if set(source_hashes) != seen_targets:
+        raise exec_mod.ExecutionError("Request source manifest is inconsistent.")
+    if set(proposed_hashes) != seen_targets:
+        raise exec_mod.ExecutionError("Request proposal manifest is inconsistent.")
+    return entries, _verify_all_targets(exec_mod, root, entries)
+
+
+def _render_full_execution_diff(path: str, original: bytes, proposed: bytes) -> str:
+    import difflib
+
+    old_lines = original.decode("utf-8", errors="replace").splitlines()
+    new_lines = proposed.decode("utf-8", errors="replace").splitlines()
+    return "\n".join(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            lineterm="",
+        )
+    )
+
+
+def _execution_report(
+    request: dict,
+    *,
+    state: str,
+    results: list,
+    before_hashes: dict,
+    after_hashes: dict,
+    backup_reference: str | None,
+    backup_hash: str | None,
+    rollback_state: str,
+    error: str | None,
+    started_at: str,
+    completed_at: str,
+) -> dict:
+    import secrets
+
+    return {
+        "nonce": request["nonce"],
+        "execution_attempt_id": request["execution_attempt_id"],
+        "managed_project_id": request["managed_project_id"],
+        "plan_digest": request["plan_digest"],
+        "proposal_digest": request["proposal_digest"],
+        "idempotency_key": secrets.token_hex(24),
+        "operation_results": results,
+        "before_hashes": before_hashes,
+        "after_hashes": after_hashes,
+        "backup_reference": backup_reference,
+        "backup_hash": backup_hash,
+        "rollback_state": rollback_state,
+        "redacted_error": error,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "state": state,
+    }
+
+
+def _interrupted_execution_report(
+    request: dict, started_at: str | None
+) -> dict:
+    from datetime import datetime, timezone
+    import secrets
+
+    operations = sorted(
+        request.get("operations") or [],
+        key=lambda operation: operation.get("order", -1),
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    return {
+        "nonce": request.get("nonce"),
+        "execution_attempt_id": request.get("execution_attempt_id"),
+        "managed_project_id": request.get("managed_project_id"),
+        "plan_digest": request.get("plan_digest"),
+        "proposal_digest": request.get("proposal_digest"),
+        "idempotency_key": secrets.token_hex(24),
+        "operation_results": [
+            {
+                "order": operation.get("order"),
+                "op": operation.get("op"),
+                "target": operation.get("target"),
+                "ok": False,
+                "before_hash": operation.get("source_hash"),
+                "after_hash": None,
+                "error": (
+                    "Process ended before the operation outcome was recorded."
+                ),
+            }
+            for operation in operations
+        ],
+        "before_hashes": request.get("source_hashes") or {},
+        "after_hashes": {},
+        "backup_reference": None,
+        "backup_hash": None,
+        "rollback_state": "partial",
+        "redacted_error": (
+            "Local process ended unexpectedly; execution outcome is unknown."
+        ),
+        "started_at": started_at or now,
+        "completed_at": now,
+        "state": "interrupted",
+    }
+
+
+def _apply_execution_request_local(
+    exec_mod, root: str, delivery_id: int, request: dict, entries: list,
+    verified: list, record: dict,
+) -> dict:
+    """Apply the already-approved manifest using confined apply primitives."""
+    import os
+
+    from datetime import datetime, timezone
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    request_id = request["request_id"]
+    quarantine = exec_mod.request_quarantine_dir(delivery_id, request_id)
+    backups: dict[str, str] = {}
+    backup_bytes: dict[str, bytes] = {}
+    written: list[dict] = []
+    before_hashes = {
+        entry["path"]: entry["original_sha256"] for entry in entries
+    }
+    results_by_path = {
+        entry["path"]: {
+            "order": entry["order"],
+            "op": entry["op"],
+            "target": entry["path"],
+            "ok": False,
+            "before_hash": entry["original_sha256"],
+            "after_hash": None,
+            "error": "Operation was not completed.",
+        }
+        for entry in entries
+    }
+    try:
+        for index, target in enumerate(verified):
+            if target["op"] == "create":
+                continue
+            backup = exec_mod.backup_to_quarantine(
+                quarantine, index, target["original"]
+            )
+            backups[target["path"]] = backup
+            backup_bytes[target["path"]] = target["original"]
+        record["execution_request"].update(
+            {
+                "status": "executing",
+                "backups": backups,
+                "started_at": started_at,
+            }
+        )
+        record["apply"] = {
+            "state": "applying",
+            "at": started_at,
+            "files": [target["path"] for target in verified],
+            "backups": backups,
+        }
+        exec_mod.save_record(record)
+        for target in verified:
+            entry = next(item for item in entries if item["path"] == target["path"])
+            written.append(target)
+            if target["op"] == "create":
+                exec_mod.create_file_confined(
+                    target["target"],
+                    target["proposed"],
+                    target["mode"],
+                )
+                after_hash = entry["proposed_sha256"]
+            elif target["op"] == "delete":
+                # Revalidate the exact inode immediately before mutation,
+                # then unlink it. Fail closed on substitution.
+                exec_mod.delete_verified_target(
+                    target["target"], entry["original_sha256"]
+                )
+                after_hash = None
+            else:
+                # Revalidate the exact inode and write through the same
+                # fd, closing the check-to-write race; post-verify the
+                # resulting bytes against the approved proposed hash.
+                exec_mod.write_verified_target(target["target"], entry)
+                after_hash = entry["proposed_sha256"]
+            results_by_path[target["path"]] = {
+                "order": entry["order"],
+                "op": entry["op"],
+                "target": entry["path"],
+                "ok": True,
+                "before_hash": entry["original_sha256"],
+                "after_hash": after_hash,
+                "error": None,
+            }
+            record["execution_request"]["completed_operations"] = [
+                results_by_path[path]
+                for path in (item["path"] for item in entries)
+                if results_by_path[path]["ok"]
+            ]
+            exec_mod.save_record(record)
+    except (OSError, exec_mod.ExecutionError) as exc:
+        rollback_ok = True
+        for target in reversed(written):
+            try:
+                if target["op"] == "create":
+                    if os.path.lexists(target["target"]):
+                        exec_mod.remove_created_file(
+                            target["target"], target["proposed"]
+                        )
+                else:
+                    exec_mod.restore_from_backup(
+                        target["target"],
+                        backups[target["path"]],
+                        target["mode"],
+                        target["original"],
+                    )
+            except (OSError, exec_mod.ExecutionError, KeyError):
+                rollback_ok = False
+        rollback_state = "rolled_back" if rollback_ok else "partial"
+        for entry in entries:
+            item = results_by_path[entry["path"]]
+            item["ok"] = False
+            item["error"] = "Execution failed; outcome is not verified."
+            path = os.path.join(root, entry["path"])
+            if os.path.isfile(path) and not os.path.islink(path):
+                try:
+                    with open(path, "rb") as current:
+                        item["after_hash"] = exec_mod.hash_bytes(
+                            current.read(exec_mod.APPLY_MAX_FILE_BYTES + 1)
+                        )
+                except OSError:
+                    item["after_hash"] = None
+        completed_at = datetime.now(timezone.utc).isoformat()
+        report = _execution_report(
+            request,
+            state="failed",
+            results=[results_by_path[e["path"]] for e in entries],
+            before_hashes=before_hashes,
+            after_hashes={
+                path: item["after_hash"]
+                for path, item in results_by_path.items()
+                if item["after_hash"] is not None
+            },
+            backup_reference=f"local-quarantine:{request_id}",
+            backup_hash=exec_mod.hash_bytes(
+                b"".join(backup_bytes[path] for path in sorted(backup_bytes))
+            ) if backup_bytes else None,
+            rollback_state=rollback_state,
+            error=exec_mod.redact_secrets(str(exc))[:2000],
+            started_at=started_at,
+            completed_at=completed_at,
+        )
+        record["apply"] = {
+            "state": "rolled-back" if rollback_ok else "rollback-incomplete",
+            "reason": exec_mod.redact_secrets(str(exc))[:2000],
+            "at": completed_at,
+            "backups": backups,
+        }
+        record["execution_request"].update(
+            {"status": "report_pending", "report": report}
+        )
+        exec_mod.save_record(record)
+        return report
+
+    completed_at = datetime.now(timezone.utc).isoformat()
+    after_hashes = {
+        path: item["after_hash"]
+        for path, item in results_by_path.items()
+        if item["after_hash"] is not None
+    }
+    report = _execution_report(
+        request,
+        state="completed",
+        results=[results_by_path[e["path"]] for e in entries],
+        before_hashes=before_hashes,
+        after_hashes=after_hashes,
+        backup_reference=f"local-quarantine:{request_id}",
+        backup_hash=exec_mod.hash_bytes(
+            b"".join(backup_bytes[path] for path in sorted(backup_bytes))
+        ) if backup_bytes else None,
+        rollback_state="none",
+        error=None,
+        started_at=started_at,
+        completed_at=completed_at,
+    )
+    record["apply"] = {
+        "state": "applied",
+        "at": completed_at,
+        "files": [target["path"] for target in verified],
+        "backups": backups,
+    }
+    record["execution_request"].update(
+        {"status": "report_pending", "report": report}
+    )
+    exec_mod.save_record(record)
+    return report
+
+
+def _cmd_apply_execution_request(
+    delivery_id: int,
+    config: dict,
+    device_uuid: str,
+    secret: str,
+    record: dict | None,
+) -> int | None:
+    """Run the M3 request lifecycle; None means no M3 request exists."""
+    import os
+    from datetime import datetime, timezone
+
+    from devactive import execution as exec_mod
+    from devactive.api import (
+        ApiError,
+        get_delivery as api_get_delivery,
+        get_execution_request,
+        start_execution_request,
+        submit_execution_request_report,
+    )
+
+    api_url = config.get("api_url", "")
+    try:
+        request = get_execution_request(
+            api_url, device_uuid, secret, delivery_id
+        )
+    except ApiError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if request is None:
+        return None
+    if request.get("state") != "issued":
+        print(
+            f"error: execution request is {request.get('state')}; "
+            "a fresh review is required.",
+            file=sys.stderr,
+        )
+        return 1
+    if record is None:
+        record = exec_mod._blank_record(
+            delivery_id, int(request.get("managed_project_id", 0))
+        )
+    elif int(record.get("project_id", -1)) != int(
+        request.get("managed_project_id", -2)
+    ):
+        print(
+            "error: journal project does not match the authorized request.",
+            file=sys.stderr,
+        )
+        return 1
+    prior = record.get("execution_request")
+    if isinstance(prior, dict) and prior.get("request_id") == request.get(
+        "request_id"
+    ):
+        if prior.get("report") is not None:
+            print(
+                "error: this request already has a stored report; "
+                "use `devactive tasks report` or `devactive tasks verify`.",
+                file=sys.stderr,
+            )
+            return 1
+        if prior.get("status") in ("executing", "report_pending"):
+            print(
+                "error: this request was already started; refusing replay. "
+                "Reconcile its stored outcome before proceeding.",
+                file=sys.stderr,
+            )
+            return 1
+    if request.get("delivery_id") != delivery_id:
+        print("error: request is bound to another delivery.", file=sys.stderr)
+        return 1
+    try:
+        item = api_get_delivery(api_url, device_uuid, secret, delivery_id)
+        if item.get("status") not in ("claimed", "delivered"):
+            raise exec_mod.ExecutionError(
+                f"Delivery is {item.get('status')}; refusing execution."
+            )
+        if int(item.get("managed_project_id", -1)) != int(
+            request.get("managed_project_id", -2)
+        ):
+            raise exec_mod.ExecutionError(
+                "Delivery does not match the execution request project."
+            )
+        project = exec_mod.fetch_authorized_project(
+            api_url,
+            device_uuid,
+            secret,
+            int(request["managed_project_id"]),
+        )
+        root = exec_mod.resolve_project_root(
+            registered_local_path=str(project.get("local_path") or ""),
+            scan_roots=[str(value) for value in (config.get("scan_roots") or [])],
+        )
+        entries, verified = _execution_request_entries(
+            exec_mod, root, request
+        )
+    except (ApiError, KeyError, TypeError, ValueError,
+            exec_mod.ExecutionError) as exc:
+        print(f"error: refusing execution request: {exc}", file=sys.stderr)
+        return 1
+    expiry = request.get("expires_at")
+    try:
+        expires_at = datetime.fromisoformat(str(expiry))
+        if expires_at.tzinfo is None or expires_at <= datetime.now(timezone.utc):
+            raise ValueError("expired")
+    except ValueError:
+        print("error: execution request is expired or has invalid expiry.",
+              file=sys.stderr)
+        return 1
+
+    print(
+        f"Authorized execution request {request['request_id']} for "
+        f"project #{request['managed_project_id']} under {root}"
+    )
+    operation_types = sorted({entry["op"] for entry in entries})
+    risk = (
+        "destructive (delete/replace)"
+        if {"delete", "replace"} & set(operation_types)
+        else "file modification"
+    )
+    print(
+        f"  task/delivery: #{delivery_id}; user: {request['user_id']}; "
+        f"device: {request['device_id']}"
+    )
+    print(
+        f"  correction run: {request['correction_run_id']}; attempt: "
+        f"{request['execution_attempt_id']}"
+    )
+    print(
+        f"  review: {request.get('review_id')} by "
+        f"{request.get('reviewer_user_id')}; plan digest: "
+        f"{request['plan_digest']}"
+    )
+    print(
+        f"  proposal digest: {request['proposal_digest']}; "
+        f"source fingerprint: {request['source_state_fingerprint']}"
+    )
+    print(
+        f"  operations: {len(entries)} ({', '.join(operation_types)}); "
+        f"risk: {risk}; expires: {expiry}"
+    )
+    print("Approved operations and complete proposed changes:")
+    for target in verified:
+        entry = next(value for value in entries if value["path"] == target["path"])
+        print(f"--- {entry['op']} {entry['path']}")
+        print(
+            f"source sha256: {entry['original_sha256']}; "
+            f"proposed sha256: {entry['proposed_sha256']}"
+        )
+        if entry["op"] == "delete":
+            print(exec_mod.redact_secrets(
+                entry["original_content"]
+            ))
+        else:
+            print(exec_mod.redact_secrets(
+                _render_full_execution_diff(
+                    entry["path"],
+                    target["original"],
+                    target["proposed"],
+                )
+            ))
+    try:
+        answer = input(
+            f"Type APPLY {delivery_id} {request['proposal_digest']} "
+            "to execute exactly this request: "
+        )
+    except (EOFError, KeyboardInterrupt):
+        print("\nnot applied; request remains unstarted.")
+        return 1
+    if answer.strip() != f"APPLY {delivery_id} {request['proposal_digest']}":
+        print("not applied; request remains unstarted.")
+        return 1
+    for entry in entries:
+        if entry["op"] in ("delete", "replace"):
+            verb = "DELETE" if entry["op"] == "delete" else "REPLACE"
+            try:
+                specific = input(
+                    f"Type {verb} {delivery_id} {entry['path']} to confirm: "
+                )
+            except (EOFError, KeyboardInterrupt):
+                print("\nnot applied; request remains unstarted.")
+                return 1
+            if specific.strip() != f"{verb} {delivery_id} {entry['path']}":
+                print("not applied; request remains unstarted.")
+                return 1
+
+    record["project_id"] = int(request["managed_project_id"])
+    record["execution_request"] = {
+        "request_id": request["request_id"],
+        "request": request,
+        "status": "approved_locally",
+        "report": None,
+    }
+    exec_mod.save_record(record)
+    try:
+        with exec_mod.checkout_lock(root):
+            fresh = get_execution_request(
+                api_url, device_uuid, secret, delivery_id
+            )
+            if (
+                fresh is None
+                or fresh.get("state") != "issued"
+                or fresh.get("request_digest") != request.get("request_digest")
+                or exec_mod.execution_request_digest(fresh)
+                != request.get("request_digest")
+            ):
+                raise exec_mod.ExecutionError(
+                    "Request changed, expired, or was invalidated after approval."
+                )
+            fresh_item = api_get_delivery(
+                api_url, device_uuid, secret, delivery_id
+            )
+            fresh_project = exec_mod.fetch_authorized_project(
+                api_url,
+                device_uuid,
+                secret,
+                int(request["managed_project_id"]),
+            )
+            fresh_root = exec_mod.resolve_project_root(
+                registered_local_path=str(
+                    fresh_project.get("local_path") or ""
+                ),
+                scan_roots=[
+                    str(value) for value in (config.get("scan_roots") or [])
+                ],
+            )
+            if (
+                int(fresh_item.get("managed_project_id", -1))
+                != int(request["managed_project_id"])
+                or fresh.get("delivery_id") != delivery_id
+                or fresh.get("execution_attempt_id")
+                != request.get("execution_attempt_id")
+                or fresh.get("device_id") != request.get("device_id")
+                or fresh.get("user_id") != request.get("user_id")
+            ):
+                raise exec_mod.ExecutionError(
+                    "Refreshed request bindings changed after approval."
+                )
+            if (
+                fresh_item.get("status") not in ("claimed", "delivered")
+                or int(fresh_item.get("managed_project_id", -1))
+                != int(request["managed_project_id"])
+                or fresh_root != root
+            ):
+                raise exec_mod.ExecutionError(
+                    "Delivery or project authorization changed after approval."
+                )
+            fresh_entries, fresh_targets = _execution_request_entries(
+                exec_mod, fresh_root, fresh
+            )
+            if fresh_entries != entries:
+                raise exec_mod.ExecutionError(
+                    "Operation manifest changed after approval."
+                )
+            record["execution_request"]["status"] = "start_pending"
+            exec_mod.save_record(record)
+            start = start_execution_request(
+                api_url, device_uuid, secret, request["request_id"]
+            )
+            if (
+                start.get("duplicate") is True
+                or start.get("state") != "executing"
+                or start.get("request_id") != request.get("request_id")
+                or start.get("execution_attempt_id")
+                != request.get("execution_attempt_id")
+                or start.get("managed_project_id")
+                != request.get("managed_project_id")
+                or start.get("delivery_id") != delivery_id
+                or start.get("proposal_digest")
+                != request.get("proposal_digest")
+            ):
+                raise exec_mod.ExecutionError(
+                    "Backend did not grant a new start for this attempt."
+                )
+            record["execution_request"].update(
+                {"status": "executing", "started_at": exec_mod._utcnow()}
+            )
+            exec_mod.save_record(record)
+            report = _apply_execution_request_local(
+                exec_mod,
+                root,
+                delivery_id,
+                request,
+                fresh_entries,
+                fresh_targets,
+                record,
+            )
+    except (ApiError, exec_mod.ExecutionError) as exc:
+        current = record.get("execution_request") or {}
+        if current.get("status") == "start_pending":
+            current["status"] = "start_uncertain"
+            exec_mod.save_record(record)
+            print(
+                f"error: request start could not be confirmed: {exc}; "
+                "do not retry execution. Use `devactive tasks report "
+                f"{delivery_id}` to reconcile.",
+                file=sys.stderr,
+            )
+            return 1
+        if current.get("status") != "executing":
+            print(f"error: request was not executed: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"error: execution outcome is uncertain; do not retry: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        report_result = submit_execution_request_report(
+            api_url,
+            device_uuid,
+            secret,
+            request["request_id"],
+            report,
+        )
+    except ApiError as exc:
+        print(
+            f"error: local report is saved but not acknowledged: {exc}; "
+            "retry with `devactive tasks report "
+            f"{delivery_id}`.",
+            file=sys.stderr,
+        )
+        return 1
+    if report_result.get("request_id") != request.get("request_id"):
+        print(
+            "error: backend report acknowledgement is for another request.",
+            file=sys.stderr,
+        )
+        return 1
+    record["execution_request"].update(
+        {
+            "status": "reported",
+            "report_ack": report_result,
+            "report": report,
+        }
+    )
+    exec_mod.save_record(record)
+    if report.get("state") != "completed":
+        print(
+            f"execution request reported as {report.get('state')}; "
+            "independent verification was not run.",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"reported execution request {request['request_id']} "
+        f"(attempt {request['execution_attempt_id']}); device report is "
+        "a claim, not verification."
+    )
+    return cmd_tasks_verify(str(delivery_id))
+
+
 def cmd_tasks_apply(task_id: str) -> int:
     """Apply an accepted proposal after re-verification and approval."""
     import hashlib as hashlib_module
@@ -2065,6 +3371,11 @@ def cmd_tasks_apply(task_id: str) -> int:
     device_uuid, secret = creds
     api_url = config.get("api_url", "")
     record = exec_mod.load_record(delivery_id)
+    m3_result = _cmd_apply_execution_request(
+        delivery_id, config, device_uuid, secret, record
+    )
+    if m3_result is not None:
+        return m3_result
     proposal = (record or {}).get("proposal")
     if (
         record is None
@@ -2740,6 +4051,34 @@ def cmd_tasks_verify(task_id: str) -> int:
         return 1
 
     project_id = int(item.get("managed_project_id"))
+    record = exec_mod.load_record(delivery_id) or exec_mod._blank_record(
+        delivery_id, project_id
+    )
+    m3 = record.get("execution_request")
+    request_id = None
+    attempt_id = None
+    if isinstance(m3, dict):
+        stored_request = m3.get("request")
+        if (
+            m3.get("status") != "reported"
+            or not isinstance(m3.get("report"), dict)
+            or m3["report"].get("state") != "completed"
+            or not isinstance(stored_request, dict)
+        ):
+            print(
+                "error: exact-attempt verification requires a completed "
+                "execution report.",
+                file=sys.stderr,
+            )
+            return 1
+        request_id = str(m3.get("request_id") or "")
+        attempt_id = stored_request.get("execution_attempt_id")
+        if not request_id or attempt_id is None:
+            print(
+                "error: stored execution request binding is incomplete.",
+                file=sys.stderr,
+            )
+            return 1
 
     # Reauthorize project and resolve the local root using CLI-side
     # scan-root validation. Never trust a backend-returned path to
@@ -2758,9 +4097,15 @@ def cmd_tasks_verify(task_id: str) -> int:
 
     # Create the backend verification run and immutable snapshot.
     try:
-        run_info = request_verification_run(
-            api_url, device_uuid, secret, delivery_id
-        )
+        run_info = m3.get("verification_run_info") if request_id else None
+        if not isinstance(run_info, dict):
+            run_info = request_verification_run(
+                api_url,
+                device_uuid,
+                secret,
+                delivery_id,
+                request_id=request_id,
+            )
     except ApiError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -2770,6 +4115,20 @@ def cmd_tasks_verify(task_id: str) -> int:
         print("error: backend did not return a valid run id.",
               file=sys.stderr)
         return 1
+    if request_id and (
+        run_info.get("request_id") != request_id
+        or run_info.get("execution_attempt_id") != attempt_id
+    ):
+        print(
+            "error: verification run is not bound to the exact execution "
+            "attempt.",
+            file=sys.stderr,
+        )
+        return 1
+    if request_id:
+        m3["verification_run_info"] = run_info
+        m3["verification_run_id"] = run_id
+        exec_mod.save_record(record)
     criteria = run_info.get("criteria") or []
 
     # Collect read-only evidence for every check in the snapshot.
@@ -2929,7 +4288,13 @@ def cmd_tasks_verify(task_id: str) -> int:
     # Submit check results to the backend.
     try:
         submit_check_results(
-            api_url, device_uuid, secret, delivery_id, run_id, results
+            api_url,
+            device_uuid,
+            secret,
+            delivery_id,
+            run_id,
+            results,
+            request_id=request_id,
         )
     except ApiError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -2938,16 +4303,28 @@ def cmd_tasks_verify(task_id: str) -> int:
     # Trigger the existing evaluation engine.
     try:
         eval_report = evaluate_verification_run(
-            api_url, device_uuid, secret, delivery_id, run_id
+            api_url,
+            device_uuid,
+            secret,
+            delivery_id,
+            run_id,
+            request_id=request_id,
         )
     except ApiError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    if request_id and (
+        eval_report.get("request_id") != request_id
+        or eval_report.get("execution_attempt_id") != attempt_id
+    ):
+        print(
+            "error: Verification Engine result is not linked to the exact "
+            "execution attempt.",
+            file=sys.stderr,
+        )
+        return 1
 
     # Persist verification linkage in the journal.
-    record = exec_mod.load_record(delivery_id) or exec_mod._blank_record(
-        delivery_id, project_id
-    )
     exec_mod.store_verification_result(
         delivery_id,
         project_id,
@@ -2955,6 +4332,18 @@ def cmd_tasks_verify(task_id: str) -> int:
         eval_report.get("evaluation_id"),
         eval_report.get("decision"),
     )
+    if request_id:
+        record = exec_mod.load_record(delivery_id) or record
+        m3 = record.get("execution_request") or m3
+        m3.update(
+            {
+                "verification_run_id": run_id,
+                "evaluation_id": eval_report.get("evaluation_id"),
+                "verification_decision": eval_report.get("decision"),
+                "verification_exact_attempt": True,
+            }
+        )
+        exec_mod.save_record(record)
 
     # Display the decision.
     decision = eval_report.get("decision")
@@ -2963,6 +4352,12 @@ def cmd_tasks_verify(task_id: str) -> int:
     coverage = eval_report.get("coverage")
     print(f"Verification run #{run_id} for delivery #{delivery_id}:")
     print(f"  decision: {decision}")
+    if request_id:
+        print(f"  execution attempt: {attempt_id} (exact request bound)")
+        print(
+            "  evidence provenance: device-submitted claims evaluated by "
+            "the backend Verification Engine"
+        )
     print(f"  reason: {reason}")
     if score is not None:
         print(f"  score: {score}")
@@ -3132,6 +4527,10 @@ def _collect_static_analysis(target: str, target_ref: str) -> dict:
 def cmd_tasks_report(task_id: str) -> int:
     """Retry submitting a stored terminal outcome (no re-execution)."""
     from devactive import execution as exec_mod
+    from devactive.api import (
+        ApiError,
+        submit_execution_request_report,
+    )
 
     try:
         delivery_id = int(task_id)
@@ -3144,6 +4543,75 @@ def cmd_tasks_report(task_id: str) -> int:
         return 1
     device_uuid, secret = creds
     record = exec_mod.load_record(delivery_id)
+    m3 = (record or {}).get("execution_request")
+    if isinstance(m3, dict) and isinstance(m3.get("request"), dict):
+        if m3.get("status") == "reported":
+            print(f"execution request for #{delivery_id} already reported.")
+            return 0
+        report = m3.get("report")
+        if (
+            not isinstance(report, dict)
+            and m3.get("status")
+            in ("executing", "start_pending", "start_uncertain")
+        ):
+            from devactive.api import get_execution_request
+
+            try:
+                status = get_execution_request(
+                    config.get("api_url", ""),
+                    device_uuid,
+                    secret,
+                    delivery_id,
+                )
+            except ApiError as exc:
+                print(f"error: cannot reconcile request start: {exc}",
+                      file=sys.stderr)
+                return 1
+            if status is not None and status.get("state") == "report_received":
+                print(
+                    "error: backend has a report but the local journal does "
+                    "not; refusing to synthesize a replacement.",
+                    file=sys.stderr,
+                )
+                return 1
+            if not status or status.get("is_executed") is not True:
+                print(
+                    "error: backend does not confirm that this request "
+                    "started; no report was submitted.",
+                    file=sys.stderr,
+                )
+                return 1
+            report = _interrupted_execution_report(
+                m3["request"], m3.get("started_at")
+            )
+            m3["report"] = report
+            m3["status"] = "report_pending"
+            exec_mod.save_record(record)
+        if not isinstance(report, dict):
+            print(
+                f"error: no stored execution report for #{delivery_id}.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            ack = submit_execution_request_report(
+                config.get("api_url", ""),
+                device_uuid,
+                secret,
+                str(m3.get("request_id")),
+                report,
+            )
+        except ApiError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        m3["report_ack"] = ack
+        m3["status"] = "reported"
+        exec_mod.save_record(record)
+        print(
+            f"execution request for #{delivery_id} reported as "
+            f"{report.get('state')} (device claim only)."
+        )
+        return 0
     if record is None or record.get("result") is None:
         print(
             f"error: no stored execution result for #{task_id} "
@@ -3456,6 +4924,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "investigate":
         return cmd_investigate(args.objective)
+    if args.command == "source-of-truth":
+        if args.source_of_truth_command == "discover":
+            return cmd_source_of_truth_discover(
+                args.project_id, args.root
+            )
+        if args.source_of_truth_command == "submit":
+            return cmd_source_of_truth_submit(
+                args.project_id, args.path, args.scope
+            )
+        if args.source_of_truth_command == "sync":
+            return cmd_source_of_truth_sync(args.project_id)
+        parser.parse_args(["source-of-truth", "--help"])
+        return 2
     parser.print_help()
     return 0
 

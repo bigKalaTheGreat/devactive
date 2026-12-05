@@ -933,6 +933,7 @@ class LifecycleController:
                 status=outcome.status,
                 message=outcome.message,
                 evidence=outcome.evidence,
+                source="backend_observed",
             )
         run = await verification_service.finish_run(db, run)
         report = await verification_service.evaluate_run(
@@ -969,6 +970,137 @@ class LifecycleController:
             .limit(1)
         )
         return result.scalar_one_or_none()
+
+    async def associate_device_verification_run(
+        self,
+        db: AsyncSession,
+        *,
+        experience: EngineeringExperience,
+        attempt: ExperienceAttempt,
+        request,
+        run_id: int,
+    ):
+        """Bind a device verification run to its exact reserved attempt."""
+        from app.verification.models import VerificationRun
+
+        request_id = getattr(request, "request_id", None)
+        if (
+            experience.verification_task_id is None
+            or attempt.experience_id != experience.id
+            or attempt.id != getattr(request, "execution_attempt_id", None)
+            or attempt.evidence is None
+            or attempt.evidence.get("execution_request_id") != request_id
+        ):
+            raise LifecycleError(
+                "Verification request, experience, and attempt do not match."
+            )
+        task = await verification_service.get_task(
+            db, experience.verification_task_id
+        )
+        run = (
+            await db.execute(
+                select(VerificationRun).where(
+                    VerificationRun.id == run_id,
+                    VerificationRun.task_id
+                    == experience.verification_task_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if task is None or run is None:
+            raise LifecycleError(
+                "Verification run does not belong to this task."
+            )
+        existing = await db.execute(
+            select(ExperienceAttempt.id).where(
+                ExperienceAttempt.verification_run_id == run_id,
+                ExperienceAttempt.id != attempt.id,
+            )
+        )
+        if existing.scalar_one_or_none() is not None:
+            raise LifecycleError(
+                "Verification run is already linked to another attempt."
+            )
+        if attempt.verification_run_id not in (None, run_id):
+            raise LifecycleError(
+                "This attempt is already linked to another verification run."
+            )
+        evidence = dict(attempt.evidence or {})
+        linked_request = evidence.get("verification_request_id")
+        if linked_request not in (None, request_id):
+            raise LifecycleError(
+                "Attempt verification is bound to another request."
+            )
+        evidence["verification_request_id"] = request_id
+        attempt.verification_run_id = run_id
+        attempt.evidence = evidence
+        await db.commit()
+        await db.refresh(attempt)
+        return task, run
+
+    async def evaluate_device_attempt(
+        self,
+        db: AsyncSession,
+        *,
+        experience: EngineeringExperience,
+        attempt: ExperienceAttempt,
+        request,
+        run_id: int,
+    ) -> dict[str, Any]:
+        """Evaluate and link only the run already bound to this attempt."""
+        from app.verification.models import CriterionEvaluation, Evaluation
+
+        task, run = await self.associate_device_verification_run(
+            db,
+            experience=experience,
+            attempt=attempt,
+            request=request,
+            run_id=run_id,
+        )
+        report = None
+        if attempt.evaluation_id is not None:
+            evaluation_result = await db.execute(
+                select(Evaluation).where(
+                    Evaluation.id == attempt.evaluation_id,
+                    Evaluation.task_id == task.id,
+                    Evaluation.run_id == run.id,
+                )
+            )
+            evaluation = evaluation_result.scalar_one_or_none()
+            if evaluation is None:
+                raise LifecycleError(
+                    "Attempt evaluation does not belong to its exact run."
+                )
+            criterion_result = await db.execute(
+                select(CriterionEvaluation)
+                .where(CriterionEvaluation.evaluation_id == evaluation.id)
+                .order_by(CriterionEvaluation.id)
+            )
+            report = {
+                "evaluation": evaluation,
+                "criterion_evaluations": list(criterion_result.scalars()),
+            }
+        else:
+            report = await verification_service.evaluate_run(
+                db, task=task, run_id=run.id
+            )
+        evaluation = report.get("evaluation")
+        if (
+            evaluation is None
+            or evaluation.run_id != run.id
+            or evaluation.task_id != task.id
+        ):
+            raise LifecycleError(
+                "Verification Engine returned an evaluation for another run."
+            )
+        if attempt.evaluation_id not in (None, evaluation.id):
+            raise LifecycleError(
+                "Attempt is already linked to another evaluation."
+            )
+        attempt.verification_run_id = run.id
+        attempt.evaluation_id = evaluation.id
+        await db.commit()
+        await db.refresh(attempt)
+        return report
 
     # ----------------------------------------------------------
     # Status aggregation for the console

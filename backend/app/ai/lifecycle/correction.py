@@ -50,6 +50,7 @@ from app.database.models import (
     CorrectionRun,
     ExperienceAttempt,
 )
+from app.verification.models import Evaluation
 from app.verification.projects import resolve_authorized_root
 
 _UNRESOLVED = ("fail", "blocked", "needs_human_review", "incomplete")
@@ -123,6 +124,82 @@ class CorrectionController:
         await db.flush()
         return attempt
 
+    async def finalize_device_attempt(
+        self,
+        db: AsyncSession,
+        *,
+        experience,
+        correction_run: CorrectionRun,
+        attempt: ExperienceAttempt,
+        request,
+    ) -> CorrectionRun:
+        """Finalize a device correction from its exact linked evaluation."""
+        request_id = getattr(request, "request_id", None)
+        if (
+            correction_run.experience_id != experience.id
+            or correction_run.id != getattr(request, "correction_run_id", None)
+            or correction_run.correction_attempt_id not in (None, attempt.id)
+            or attempt.experience_id != experience.id
+            or attempt.id != getattr(request, "execution_attempt_id", None)
+            or attempt.verification_run_id is None
+            or attempt.evaluation_id is None
+            or (attempt.evidence or {}).get("execution_request_id")
+            != request_id
+            or (attempt.evidence or {}).get("verification_request_id")
+            != request_id
+        ):
+            raise LifecycleError(
+                "Device correction attempt is not bound to this request."
+            )
+        evaluation = (
+            await db.execute(
+                select(Evaluation).where(
+                    Evaluation.id == attempt.evaluation_id,
+                    Evaluation.task_id == experience.verification_task_id,
+                    Evaluation.run_id == attempt.verification_run_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if evaluation is None:
+            raise LifecycleError(
+                "Exact-attempt Verification Engine evaluation is unavailable."
+            )
+        if correction_run.evaluation_id not in (None, evaluation.id):
+            raise LifecycleError(
+                "Correction run is linked to another evaluation."
+            )
+        if correction_run.stop_reason not in (
+            "approval_required",
+            "verified",
+            "completed_unresolved",
+        ):
+            raise LifecycleError(
+                "Correction run is not eligible for device finalization."
+            )
+        correction_run.correction_attempt_id = attempt.id
+        correction_run.evaluation_id = evaluation.id
+        correction_run.stop_reason = (
+            "verified"
+            if evaluation.decision == "VERIFIED"
+            else "completed_unresolved"
+        )
+        correction_run.detail = (
+            "Exact reserved attempt passed independent Verification Engine "
+            "evaluation."
+            if evaluation.decision == "VERIFIED"
+            else "Exact reserved attempt remains unresolved after "
+            "Verification Engine evaluation."
+        )
+        attempt.outcome = (
+            "success" if evaluation.decision == "VERIFIED" else "failed"
+        )
+        if attempt.finished_at is None:
+            attempt.finished_at = datetime.now(timezone.utc)
+        correction_run.finished_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(correction_run)
+        return correction_run
+
     async def run_cycle(
         self,
         db: AsyncSession,
@@ -145,10 +222,17 @@ class CorrectionController:
             if budget_s is not None
             else float(settings.agent_correction_budget_seconds)
         )
-        evaluation = await lifecycle_controller.latest_evaluation(
-            db, experience=experience
-        )
         parent = await self._latest_attempt(db, experience.id)
+        evaluation = None
+        if parent is not None and parent.evaluation_id is not None:
+            evaluation_result = await db.execute(
+                select(Evaluation).where(
+                    Evaluation.id == parent.evaluation_id,
+                    Evaluation.run_id == parent.verification_run_id,
+                    Evaluation.task_id == experience.verification_task_id,
+                )
+            )
+            evaluation = evaluation_result.scalar_one_or_none()
         record = CorrectionRun(
             experience_id=experience.id,
             parent_attempt_id=(

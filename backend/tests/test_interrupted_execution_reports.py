@@ -7,6 +7,7 @@ import pytest
 
 from app.ai.lifecycle import execution_requests
 from app.ai.lifecycle.execution_policy import (
+    REQUEST_EXPIRED,
     REQUEST_EXECUTING,
     REQUEST_INTERRUPTED,
     REQUEST_ISSUED,
@@ -20,6 +21,7 @@ from app.database.models import (
     ExecutionProtocolRequest,
     ExperienceAttempt,
     ManagedProject,
+    ReviewInvalidation,
     TaskDelivery,
 )
 
@@ -46,6 +48,7 @@ class FakeSession:
         self.state = state
         self._transaction = False
         self._request_lock_held = False
+        self._pending_review_invalidation = False
 
     async def execute(self, statement):
         entity = statement.column_descriptions[0]["entity"]
@@ -75,13 +78,25 @@ class FakeSession:
 
     async def get(self, model, identity, **kwargs):
         if model is ExperienceAttempt:
-            return self.state.attempt
+            return (
+                self.state.attempt
+                if self.state.attempt.id == identity
+                else None
+            )
         raise AssertionError(f"Unexpected model lookup: {model}")
+
+    async def scalar(self, statement):
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is ReviewInvalidation:
+            return 1 if self.state.review_invalidated else None
+        raise AssertionError(f"Unexpected scalar query entity: {entity}")
 
     def add(self, value):
         if isinstance(value, ExecutionProtocolReport):
             value.id = len(self.state.reports) + 1
             self.state.reports.append(value)
+        elif isinstance(value, ReviewInvalidation):
+            self._pending_review_invalidation = True
         else:
             raise AssertionError(f"Unexpected added record: {value}")
 
@@ -90,12 +105,16 @@ class FakeSession:
 
     async def commit(self):
         self._transaction = False
+        if self._pending_review_invalidation:
+            self.state.review_invalidated = True
+            self._pending_review_invalidation = False
         if self._request_lock_held:
             self.state.request_lock.release()
             self._request_lock_held = False
 
     async def rollback(self):
         self._transaction = False
+        self._pending_review_invalidation = False
         if self._request_lock_held:
             self.state.request_lock.release()
             self._request_lock_held = False
@@ -190,6 +209,7 @@ def _lifecycle_state(request_state=REQUEST_EXECUTING):
             correction_attempt_id=None,
         ),
         reports=[],
+        review_invalidated=False,
         request_lock=asyncio.Lock(),
     )
     return state
@@ -325,6 +345,129 @@ async def test_expired_interrupted_request_stays_interrupted_without_late_report
     assert state.attempt.finished_at == invalidated_at
     assert state.attempt.evidence == original_evidence
     assert not state.reports
+
+
+@pytest.mark.asyncio
+async def test_expiry_boundary_before_start_preserves_not_started_and_blocks_restart(
+    monkeypatch,
+):
+    state = _lifecycle_state(REQUEST_ISSUED)
+    state.request.is_executed = False
+    state.request.executed_at = None
+    expiry_boundary = datetime.now(timezone.utc)
+    state.request.expires_at = expiry_boundary
+    state.attempt.started_at = None
+    monkeypatch.setattr(execution_requests, "_utcnow", lambda: expiry_boundary)
+    db = FakeSession(state)
+
+    with pytest.raises(execution_requests.ExecutionRequestExpired):
+        await execution_requests.start_request(
+            db, device=state.device, request_id=state.request.request_id
+        )
+
+    assert state.request.state == REQUEST_EXPIRED
+    assert state.attempt.started_at is None
+    assert state.attempt.finished_at is not None
+    assert state.attempt.evidence["execution_outcome"] == "not_started"
+    assert state.review_invalidated is True
+
+    with pytest.raises(execution_requests.ExecutionRequestConflict):
+        await execution_requests.start_request(
+            db, device=state.device, request_id=state.request.request_id
+        )
+    assert state.request.state == REQUEST_EXPIRED
+    assert state.attempt.started_at is None
+
+
+@pytest.mark.asyncio
+async def test_expiry_after_start_preserves_start_and_unknown_outcome():
+    state = _lifecycle_state(REQUEST_EXECUTING)
+    started_at = state.attempt.started_at
+    state.request.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db = FakeSession(state)
+
+    await execution_requests._expire_request(
+        db, state.request, reason="Execution request expired."
+    )
+    await db.commit()
+
+    assert state.request.state == REQUEST_EXPIRED
+    assert state.attempt.started_at == started_at
+    assert state.attempt.finished_at is not None
+    assert state.attempt.evidence["execution_outcome"] == "unknown_after_expiry"
+    assert state.attempt.outcome == "attempted"
+
+
+@pytest.mark.asyncio
+async def test_expired_started_request_accepts_idempotent_claim_without_success():
+    state = _lifecycle_state(REQUEST_EXECUTING)
+    state.request.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    expires_at = state.request.expires_at
+    executed_at = state.request.executed_at
+    state.request.request_digest = request_digest(
+        execution_requests._request_contract(state.request)
+    )
+    started_at = state.attempt.started_at
+    db = FakeSession(state)
+    payload = _report_payload(state.request)
+
+    report, created = await execution_requests.receive_report(
+        db,
+        device=state.device,
+        request_id=state.request.request_id,
+        payload=payload,
+    )
+    duplicate, duplicate_created = await execution_requests.receive_report(
+        db,
+        device=state.device,
+        request_id=state.request.request_id,
+        payload=payload,
+    )
+
+    assert created is True
+    assert duplicate_created is False
+    assert duplicate is report
+    assert len(state.reports) == 1
+    assert report.state == "completed"
+    assert state.request.state == REQUEST_EXPIRED
+    assert state.request.expires_at == expires_at
+    assert state.request.executed_at == executed_at
+    assert state.attempt.started_at == started_at
+    assert state.attempt.finished_at is not None
+    assert state.attempt.outcome == "attempted"
+    assert state.attempt.evidence["execution_outcome"] == "unknown_after_expiry"
+    assert state.attempt.evidence["device_report_claim_received_after_expiry"]
+    assert state.attempt.evidence["device_report_claim_state"] == "completed"
+    assert state.review_invalidated is True
+
+    conflicting = {**payload, "state": "failed"}
+    with pytest.raises(execution_requests.ExecutionRequestConflict):
+        await execution_requests.receive_report(
+            db,
+            device=state.device,
+            request_id=state.request.request_id,
+            payload=conflicting,
+        )
+    assert len(state.reports) == 1
+    assert state.request.state == REQUEST_EXPIRED
+    assert state.attempt.started_at == started_at
+    assert state.attempt.outcome == "attempted"
+
+
+@pytest.mark.asyncio
+async def test_expired_started_request_cannot_be_restarted():
+    state = _lifecycle_state(REQUEST_EXPIRED)
+    original_started_at = state.attempt.started_at
+
+    with pytest.raises(execution_requests.ExecutionRequestConflict):
+        await execution_requests.start_request(
+            FakeSession(state),
+            device=state.device,
+            request_id=state.request.request_id,
+        )
+
+    assert state.request.state == REQUEST_EXPIRED
+    assert state.attempt.started_at == original_started_at
 
 
 @pytest.mark.asyncio
@@ -512,3 +655,25 @@ async def test_bulk_invalidation_reconciles_reserved_attempt():
     assert state.request.state == execution_requests.REQUEST_INVALIDATED
     assert state.attempt.finished_at is not None
     assert state.attempt.evidence["execution_outcome"] == "not_started"
+
+
+@pytest.mark.asyncio
+async def test_bulk_invalidation_after_start_preserves_start_and_unknown_outcome():
+    state = _lifecycle_state(REQUEST_EXECUTING)
+    started_at = state.attempt.started_at
+
+    count = await execution_requests.invalidate_requests(
+        FakeSession(state),
+        device_id=state.request.device_id,
+        reason="Device authorization was revoked.",
+    )
+
+    assert count == 1
+    assert state.request.state == REQUEST_INTERRUPTED
+    assert state.attempt.started_at == started_at
+    assert state.attempt.finished_at is not None
+    assert state.attempt.outcome == "attempted"
+    assert (
+        state.attempt.evidence["execution_outcome"]
+        == "unknown_after_interruption"
+    )

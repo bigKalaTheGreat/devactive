@@ -45,6 +45,16 @@ import {
   type DeliveryWithReports,
   type DiscoveryWithReportsResult,
 } from "@/lib/api/delivery-discovery";
+import {
+  approveSourceOfTruthEntry,
+  createSourceOfTruthEntry,
+  getApprovedSourceOfTruth,
+  listSourceOfTruth,
+  revokeSourceOfTruthEntry,
+  syncSourceOfTruth,
+  type SourceOfTruthEntry,
+  type SourceOfTruthSyncResponse,
+} from "@/lib/api/source-of-truth";
 
 type Tab =
   | "overview"
@@ -464,6 +474,33 @@ function DeliverSection({ taskId }: { taskId: number }) {
   const [deliveriesWithReports, setDeliveriesWithReports] =
     useState<DeliveryWithReports[]>([]);
   const inflight = useRef(false);
+  const [sourceOfTruthProjectId, setSourceOfTruthProjectId] =
+    useState<number | null>(null);
+  const [sourceOfTruthEntries, setSourceOfTruthEntries] =
+    useState<SourceOfTruthEntry[]>([]);
+  const [sourceOfTruthLoading, setSourceOfTruthLoading] =
+    useState(false);
+  const [sourceOfTruthError, setSourceOfTruthError] =
+    useState<string | null>(null);
+  const [sourceOfTruthForm, setSourceOfTruthForm] = useState<{
+    file_path: string;
+    normalized_path: string;
+    scope: string;
+    content_hash: string;
+    content_snapshot: string;
+  }>({
+    file_path: "",
+    normalized_path: "",
+    scope: "requirements",
+    content_hash: "",
+    content_snapshot: "",
+  });
+  const [sourceOfTruthFormError, setSourceOfTruthFormError] =
+    useState<string | null>(null);
+  const [sourceOfTruthSyncInFlight, setSourceOfTruthSyncInFlight] =
+    useState(false);
+  const [sourceOfTruthSyncResult, setSourceOfTruthSyncResult] =
+    useState<SourceOfTruthSyncResponse | null>(null);
 
   useEffect(() => {
     const t = getToken();
@@ -477,9 +514,11 @@ function DeliverSection({ taskId }: { taskId: number }) {
         setProjects(result.projects);
         setDiscoveryError(result.error);
         setDeliveriesWithReports(result.deliveriesWithReports);
-        setSelectedId(
-          result.deliveriesWithReports[0]?.delivery.managed_project_id ?? null,
-        );
+        const primaryProject =
+          result.deliveriesWithReports[0]?.delivery.managed_project_id ??
+          null;
+        setSelectedId(primaryProject);
+        setSourceOfTruthProjectId(primaryProject);
 
         if (result.deliveriesWithReports.length > 0) {
           setPhase({
@@ -503,6 +542,31 @@ function DeliverSection({ taskId }: { taskId: number }) {
       cancelled = true;
     };
   }, [taskId]);
+
+  useEffect(() => {
+    const t = getToken();
+    if (!t || sourceOfTruthProjectId == null) return;
+    let cancelled = false;
+    (async () => {
+      setSourceOfTruthLoading(true);
+      setSourceOfTruthError(null);
+      try {
+        const entries = await listSourceOfTruth(t, sourceOfTruthProjectId);
+        if (cancelled) return;
+        setSourceOfTruthEntries(entries);
+      } catch (err) {
+        if (cancelled) return;
+        setSourceOfTruthError(
+          err instanceof Error ? err.message : "Failed to load Source of Truth entries.",
+        );
+      } finally {
+        if (!cancelled) setSourceOfTruthLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceOfTruthProjectId]);
 
   async function refreshTaskDeliveries() {
     const t = getToken();
@@ -778,6 +842,387 @@ function DeliverSection({ taskId }: { taskId: number }) {
           to deliver it to a registered device.
         </p>
       )}
+      {sourceOfTruthProjectId != null && (
+        <SourceOfTruthSection
+          projectId={sourceOfTruthProjectId}
+          entries={sourceOfTruthEntries}
+          loading={sourceOfTruthLoading}
+          error={sourceOfTruthError}
+          onError={setSourceOfTruthError}
+          onRefresh={setSourceOfTruthEntries}
+          form={sourceOfTruthForm}
+          setForm={setSourceOfTruthForm}
+          formError={sourceOfTruthFormError}
+          setFormError={setSourceOfTruthFormError}
+        />
+      )}
+    </div>
+  );
+}
+
+function SourceOfTruthSection({
+  projectId,
+  entries,
+  loading,
+  error,
+  onError,
+  onRefresh,
+  form,
+  setForm,
+  formError,
+  setFormError,
+}: {
+  projectId: number;
+  entries: SourceOfTruthEntry[];
+  loading: boolean;
+  error: string | null;
+  onError: (msg: string) => void;
+  onRefresh: (entries: SourceOfTruthEntry[]) => void;
+  form: {
+    file_path: string;
+    normalized_path: string;
+    scope: string;
+    content_hash: string;
+    content_snapshot: string;
+  };
+  setForm: React.Dispatch<
+    React.SetStateAction<{
+      file_path: string;
+      normalized_path: string;
+      scope: string;
+      content_hash: string;
+      content_snapshot: string;
+    }>
+  >;
+  formError: string | null;
+  setFormError: React.Dispatch<React.SetStateAction<string | null>>;
+}) {
+  const [approveInFlight, setApproveInFlight] = useState<Set<number>>(
+    new Set(),
+  );
+  const [revokeInFlight, setRevokeInFlight] = useState<Set<number>>(
+    new Set(),
+  );
+  const [createInFlight, setCreateInFlight] = useState(false);
+
+  const token = () => getToken();
+
+  const approved = entries.filter((e) => e.status === "approved");
+  const pending = entries.filter((e) => e.status === "pending");
+  const reviewRequired = entries.filter(
+    (e) => e.status === "review_required" || e.review_required,
+  );
+
+  async function handleCreate(e: React.FormEvent) {
+    e.preventDefault();
+    const t = token();
+    if (!t) return;
+    setCreateInFlight(true);
+    setFormError(null);
+    try {
+      await createSourceOfTruthEntry(t, projectId, {
+        file_path: form.file_path,
+        normalized_path: form.normalized_path,
+        scope: form.scope,
+        content_hash: form.content_hash,
+        content_snapshot: form.content_snapshot || undefined,
+      });
+      setForm({
+        file_path: "",
+        normalized_path: "",
+        scope: "requirements",
+        content_hash: "",
+        content_snapshot: "",
+      });
+      // Refresh entries.
+      const updated = await listSourceOfTruth(t, projectId);
+      onRefresh(updated);
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : "Failed to create entry.",
+      );
+    } finally {
+      setCreateInFlight(false);
+    }
+  }
+
+  async function handleApprove(entryId: number, basis: string) {
+    const t = token();
+    if (!t) return;
+    setApproveInFlight((s) => new Set([...s, entryId]));
+    try {
+      await approveSourceOfTruthEntry(t, projectId, entryId, {
+        approval_basis: basis,
+      });
+      const updated = await listSourceOfTruth(t, projectId);
+      onRefresh(updated);
+    } catch (err) {
+      onError(
+        err instanceof Error ? err.message : "Failed to approve entry.",
+      );
+    } finally {
+      setApproveInFlight((s) => {
+        const n = new Set(s);
+        n.delete(entryId);
+        return n;
+      });
+    }
+  }
+
+  async function handleRevoke(entryId: number) {
+    const t = token();
+    if (!t) return;
+    setRevokeInFlight((s) => new Set([...s, entryId]));
+    try {
+      await revokeSourceOfTruthEntry(t, projectId, entryId);
+      const updated = await listSourceOfTruth(t, projectId);
+      onRefresh(updated);
+    } catch (err) {
+      onError(
+        err instanceof Error ? err.message : "Failed to revoke entry.",
+      );
+    } finally {
+      setRevokeInFlight((s) => {
+        const n = new Set(s);
+        n.delete(entryId);
+        return n;
+      });
+    }
+  }
+
+  async function handleSourceOfTruthSync() {
+    const t = getToken();
+    if (!t || sourceOfTruthProjectId == null) return;
+    setSourceOfTruthSyncInFlight(true);
+    setSourceOfTruthSyncResult(null);
+    try {
+      const items = sourceOfTruthEntries
+        .filter((e) => e.status === "approved")
+        .map((e) => ({
+          normalized_path: e.normalized_path,
+          current_hash: e.content_hash,
+          status: "current" as const,
+        }));
+      const result = await syncSourceOfTruth(
+        t,
+        sourceOfTruthProjectId,
+        items,
+      );
+      if (result) setSourceOfTruthSyncResult(result);
+      // Refresh entries so any review_required transitions are reflected.
+      const updated = await listSourceOfTruth(t, sourceOfTruthProjectId);
+      setSourceOfTruthEntries(updated);
+    } catch (err) {
+      setSourceOfTruthError(
+        err instanceof Error
+          ? err.message
+          : "Failed to synchronize Source of Truth entries.",
+      );
+    } finally {
+      setSourceOfTruthSyncInFlight(false);
+    }
+  }
+
+  return (
+    <div className="mt-8 border-t pt-6">
+      <h3 className="font-medium mb-3">Project Source of Truth</h3>
+      <p className="text-xs text-gray-500 mb-4">
+        Authoritative files explicitly approved by the project owner.
+        Verification uses these approved snapshots as ground truth. A
+        changed file requires fresh approval before it is trusted again.
+      </p>
+
+      {error && (
+        <p role="alert" className="mb-3 rounded bg-red-50 p-2 text-sm text-red-700">
+          {error}
+        </p>
+      )}
+
+      <div className="mb-4">
+        <h4 className="text-sm font-semibold mb-2">Approved authoritative files</h4>
+        <div className="flex items-center gap-2 mb-2">
+          <button
+            disabled={sourceOfTruthSyncInFlight || approved.length === 0}
+            onClick={handleSourceOfTruthSync}
+            className="rounded border px-2 py-1 text-xs disabled:opacity-50"
+          >
+            {sourceOfTruthSyncInFlight ? "Syncing…" : "Sync hashes"}
+          </button>
+          <p className="text-[10px] text-gray-500">
+            Compares submitted hashes against approved hashes. Changed or
+            missing files require fresh owner approval. The browser cannot
+            read local project files; run
+            <code className="text-[10px]">devactive source-of-truth sync</code>
+            from the CLI for real change detection.
+          </p>
+        </div>
+        {sourceOfTruthSyncResult && (
+          <div className="mb-2 rounded bg-amber-50 p-2 text-xs text-amber-800 border border-amber-200">
+            {`Sync: ${sourceOfTruthSyncResult.approved_current} unchanged, ${sourceOfTruthSyncResult.review_required} review-required, ${sourceOfTruthSyncResult.missing} missing, ${sourceOfTruthSyncResult.unavailable} unavailable.`}
+          </div>
+        )}
+        {approved.length === 0 ? (
+          <p className="text-xs text-gray-500">No approved files yet.</p>
+        ) : (
+          <ul className="space-y-1 text-xs">
+            {approved.map((e) => (
+              <li key={e.id} className="border rounded p-2">
+                <p className="font-medium">{e.file_path}</p>
+                <p className="text-[10px] text-gray-500">
+                  scope: {e.scope} &middot; version {e.version} &middot;
+                  hash: {e.content_hash}
+                </p>
+                {e.approved_by_username && (
+                  <p className="text-[10px] text-gray-500">
+                    approved by {e.approved_by_username} at{" "}
+                    {e.approved_at ?? "—"}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="mb-4">
+        <h4 className="text-sm font-semibold mb-2">Pending approval</h4>
+        {pending.length === 0 ? (
+          <p className="text-xs text-gray-500">No pending entries.</p>
+        ) : (
+          <ul className="space-y-1 text-xs">
+            {pending.map((e) => (
+              <li key={e.id} className="border rounded p-2">
+                <p className="font-medium">{e.file_path}</p>
+                <p className="text-[10px] text-gray-500">
+                  scope: {e.scope} &middot; hash: {e.content_hash}
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    className="border rounded px-2 py-1 text-xs"
+                    defaultValue="Owner reviewed and approved the content above."
+                  />
+                  <button
+                    disabled={approveInFlight.has(e.id)}
+                    onClick={() =>
+                      handleApprove(
+                        e.id,
+                        "Owner reviewed and approved the content above.",
+                      )
+                    }
+                    className="rounded bg-black px-2 py-1 text-xs text-white disabled:opacity-50"
+                  >
+                    {approveInFlight.has(e.id) ? "Approving…" : "Approve"}
+                  </button>
+                  <button
+                    disabled={revokeInFlight.has(e.id)}
+                    onClick={() => handleRevoke(e.id)}
+                    className="rounded border px-2 py-1 text-xs disabled:opacity-50"
+                  >
+                    {revokeInFlight.has(e.id) ? "Revoking…" : "Revoke"}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {reviewRequired.length > 0 && (
+        <div className="mb-4 rounded bg-yellow-50 p-3 border border-yellow-200">
+          <h4 className="text-sm font-semibold text-yellow-800 mb-2">
+            Files requiring re-review
+          </h4>
+          <p className="text-xs text-yellow-700 mb-2">
+            The following approved files no longer match their recorded
+            content hash. They require fresh owner approval before being
+            trusted again.
+          </p>
+          <ul className="space-y-1 text-xs">
+            {reviewRequired.map((e) => (
+              <li key={e.id} className="border border-yellow-200 rounded p-2">
+                <p className="font-medium text-yellow-800">
+                  {e.file_path}
+                </p>
+                <p className="text-[10px] text-yellow-700">
+                  hash: {e.content_hash}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="mt-6 border-t pt-4">
+        <h4 className="text-sm font-semibold mb-2">Register a new authoritative file</h4>
+        <form onSubmit={handleCreate} className="space-y-2">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="text-xs font-medium block mb-1">
+              File path (relative to project root)
+            </label>
+            <input
+              value={form.file_path}
+              onChange={(e) =>
+                setForm({ ...form, file_path: e.target.value })
+              }
+              placeholder="e.g. AGENTS.md"
+              className="border rounded px-2 py-1 text-xs"
+            />
+            <label className="text-xs font-medium block mb-1">Scope</label>
+            <select
+              value={form.scope}
+              onChange={(e) => setForm({ ...form, scope: e.target.value })}
+              className="border rounded px-2 py-1 text-xs"
+            >
+              <option value="requirements">requirements</option>
+              <option value="architecture">architecture</option>
+              <option value="api_contract">api_contract</option>
+              <option value="security_policy">security_policy</option>
+              <option value="other">other</option>
+            </select>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="text-xs font-medium block mb-1">
+              Content hash (SHA-256)
+            </label>
+            <input
+              value={form.content_hash}
+              onChange={(e) =>
+                setForm({ ...form, content_hash: e.target.value })
+              }
+              placeholder="64 hex chars"
+              className="border rounded px-2 py-1 text-xs"
+            />
+            <label className="text-xs font-medium block mb-1">
+              Content snapshot (excerpt)
+            </label>
+            <textarea
+              value={form.content_snapshot}
+              onChange={(e) =>
+                setForm({ ...form, content_snapshot: e.target.value })
+              }
+              placeholder="Bounded excerpt of the approved content"
+              className="border rounded px-2 py-1 text-xs"
+              rows={2}
+            />
+          </div>
+          {formError && (
+            <p className="text-[10px] text-red-700">{formError}</p>
+          )}
+          <button
+            type="submit"
+            disabled={createInFlight}
+            className="rounded bg-black px-3 py-1.5 text-xs text-white disabled:opacity-50"
+          >
+            {createInFlight ? "Registering…" : "Register pending entry"}
+          </button>
+          <p className="text-[10px] text-gray-500 mt-1">
+            Registering creates a pending entry. It becomes authoritative
+            only after explicit approval above. The content hash must be
+            computed from the actual file (e.g. by the connected CLI) and
+            must match the file at approval time.
+          </p>
+        </form>
+      </div>
     </div>
   );
 }

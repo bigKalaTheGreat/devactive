@@ -15,6 +15,7 @@ provider.generate would raise instead of reaching Baseten.
 
 import tempfile
 import uuid
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from app.security.password import hash_password
 from app.verification.evaluation import (
     DuplicateEvaluationError,
     EvidenceIntegrityError,
+    _apply_source_of_truth_requirement,
     check_eligibility,
     evaluate_criterion,
 )
@@ -1811,7 +1813,7 @@ def test_evaluate_criterion_pure_outcomes():
     results = [
         _Result(
             id=100, run_id=5, task_id=6, criterion_id=10,
-            check_id=1, status="pass",
+            check_id=1, status="pass", source="backend_observed",
             evidence={"method": "file_presence"},
         )
     ]
@@ -1841,3 +1843,65 @@ def test_evaluate_criterion_pure_outcomes():
 
     with pytest.raises(EvidenceIntegrityError):
         evaluate_criterion(criterion, checks, [], run_id=5, task_id=6)
+
+
+def _sot_entry(review_required: bool, status: str = "approved") -> SimpleNamespace:
+    return SimpleNamespace(
+        id=9,
+        project_id=1,
+        normalized_path="REQUIREMENTS.md",
+        content_hash="deadbeef" * 8,
+        content_snapshot=None,
+        status=status,
+        version=1,
+        review_required=review_required,
+        changed_at=None,
+        approved_by_user_id=7,
+        approved_by_username="owner",
+        approved_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        approval_basis="Owner reviewed and approved.",
+        scope="requirements",
+        superseded_by_id=None,
+    )
+
+
+def test_sot_entry_not_reported_escalated_to_human_review():
+    # A Source of Truth entry omitted from synchronization is marked
+    # review_required (currency unconfirmed). The Evaluation Engine must
+    # not silently treat it as confirmed current authority.
+    criterion = {
+        "id": 10,
+        "source_of_truth_entry_id": 9,
+        "source_of_truth_content_hash": "deadbeef" * 8,
+        "requirement_class": "existence",
+        "is_mandatory": True,
+    }
+    decided = {
+        "outcome": "pass",
+        "supporting_check_ids": [1],
+        "contradictory_check_ids": [],
+        "evidence_refs": [],
+        "reason": "pass",
+    }
+
+    # Not reported -> review_required=True -> escalated to human review,
+    # not treated as current authority.
+    entry_not_reported = _sot_entry(review_required=True)
+    out = _apply_source_of_truth_requirement(
+        criterion, dict(decided), {9: entry_not_reported}, {}
+    )
+    assert out is not None
+    assert out["outcome"] == "needs_human_review"
+    assert out["reason"] == "source_of_truth_entry_not_current"
+
+    # Current -> review_required=False, status=approved -> authority satisfied,
+    # decision passed through unchanged.
+    entry_current = _sot_entry(review_required=False)
+    out = _apply_source_of_truth_requirement(
+        criterion, dict(decided), {9: entry_current}, {}
+    )
+    assert out is not None
+    assert out["outcome"] == "pass"
+    assert out["source_of_truth_entry_id"] == 9
+    assert out["source_of_truth_version"] == 1
+

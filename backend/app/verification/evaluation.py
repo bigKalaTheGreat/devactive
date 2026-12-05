@@ -43,6 +43,7 @@ from app.verification.models import (
     VerificationRun,
     VerificationTask,
 )
+from app.database.models import ProjectSourceOfTruth
 from app.verification.policy import (
     DEFAULT_CRITERION_WEIGHT,
     EVALUATION_MIN_COVERAGE,
@@ -85,6 +86,17 @@ def _agent_sources() -> frozenset[str]:
     from app.verification.service import AGENT_SOURCES
 
     return AGENT_SOURCES
+
+
+def _independent_sources() -> frozenset[str]:
+    """Sources whose machine verdicts independently establish PASS.
+
+    ``backend_observed`` = independently evaluated by the trusted
+    Verification Engine runner. ``device_submitted`` and ``None`` are
+    untrusted/unprovenanced claims: they can signal a failure but can
+    never by themselves establish a PASS.
+    """
+    return frozenset({"backend_observed"})
 
 
 def check_eligibility(
@@ -299,6 +311,7 @@ def evaluate_criterion(
                 "check_id": check_id,
                 "method": method,
                 "status": status,
+                "source": getattr(result, "source", None),
             }
         )
         executable = method in EXECUTABLE_METHODS
@@ -316,7 +329,10 @@ def evaluate_criterion(
             blocked_required_ids.append(check_id)
         elif status == "needs_human_review":
             nhr_ids.append(check_id)
-        elif status == "pass" and capable and executable:
+        elif status == "pass" and capable and executable and getattr(result, "source", None) in _independent_sources():
+            # A capable executable check that passes from an independent
+            # source establishes PASS. Device-submitted or legacy
+            # unprovenanced passes are claims, not proof.
             pass_ids.append(check_id)
         elif status not in (
             "pass",
@@ -549,6 +565,104 @@ def decide_overall(
     }
 
 
+def _apply_source_of_truth_requirement(
+    criterion: dict[str, Any],
+    decided: dict[str, Any],
+    sot_by_id: dict[int, ProjectSourceOfTruth],
+    sot_by_path: dict[str, ProjectSourceOfTruth],
+) -> dict[str, Any] | None:
+    """Apply a criterion's declared Source of Truth requirement.
+
+    A snapshot criterion may declare an authoritative document it
+    depends on via ``source_of_truth_entry_id`` or
+    ``source_of_truth_path`` (optionally with an expected
+    ``source_of_truth_content_hash``). If the referenced document is
+    not approved and current, the criterion cannot be treated as
+    satisfied: it is escalated to ``needs_human_review``. Demonstrated
+    violations (fail) are not masked by a missing document.
+
+    Returns a replacement ``decided`` dict when the Source of Truth
+    requirement changes the outcome, or ``None`` when the criterion
+    has no Source of Truth requirement or the requirement is satisfied.
+    """
+    entry_id = criterion.get("source_of_truth_entry_id")
+    path = criterion.get("source_of_truth_path")
+    if entry_id is None and not path:
+        return None
+
+    entry: ProjectSourceOfTruth | None = None
+    if entry_id is not None:
+        entry = sot_by_id.get(int(entry_id))
+    elif path:
+        entry = sot_by_path.get(path)
+
+    expected_hash = criterion.get("source_of_truth_content_hash")
+
+    if entry is None:
+        # Required authority has no approved current entry.
+        return {
+            "outcome": "needs_human_review",
+            "supporting_check_ids": [],
+            "contradictory_check_ids": decided.get(
+                "contradictory_check_ids", []
+            ),
+            "evidence_refs": decided.get("evidence_refs", []),
+            "reason": "source_of_truth_entry_unavailable",
+        }
+
+    if entry.review_required or entry.status != "approved":
+        return {
+            "outcome": "needs_human_review",
+            "supporting_check_ids": [],
+            "contradictory_check_ids": decided.get(
+                "contradictory_check_ids", []
+            ),
+            "evidence_refs": decided.get("evidence_refs", []),
+            "reason": "source_of_truth_entry_not_current",
+        }
+
+    if (
+        expected_hash is not None
+        and entry.content_hash != expected_hash
+    ):
+        return {
+            "outcome": "needs_human_review",
+            "supporting_check_ids": [],
+            "contradictory_check_ids": decided.get(
+                "contradictory_check_ids", []
+            ),
+            "evidence_refs": decided.get("evidence_refs", []),
+            "reason": "source_of_truth_content_conflict",
+        }
+
+    # Authority is satisfied: annotate the decision with the exact
+    # version and hash used, without overriding a demonstrated fail.
+    decided = dict(decided)
+    decided["source_of_truth_entry_id"] = entry.id
+    decided["source_of_truth_version"] = entry.version
+    decided["source_of_truth_content_hash"] = entry.content_hash
+    decided["source_of_truth_path"] = entry.normalized_path
+    evidence_refs = list(decided.get("evidence_refs", []))
+    evidence_refs.append(
+        {
+            "kind": "source_of_truth",
+            "entry_id": entry.id,
+            "normalized_path": entry.normalized_path,
+            "scope": entry.scope,
+            "content_hash": entry.content_hash,
+            "version": entry.version,
+            "approved_by_user_id": entry.approved_by_user_id,
+            "approved_at": (
+                entry.approved_at.isoformat()
+                if entry.approved_at
+                else None
+            ),
+        }
+    )
+    decided["evidence_refs"] = evidence_refs
+    return decided
+
+
 async def evaluate_run(
     db: AsyncSession,
     *,
@@ -637,6 +751,33 @@ async def evaluate_run(
 
     excluded: list[dict[str, Any]] = []
     criterion_rows: list[dict[str, Any]] = []
+
+    # Load applicable approved Source of Truth entries BEFORE the
+    # verification decision is calculated, so they can influence the
+    # outcome as ground truth rather than being recorded after the fact.
+    sot_entries: list[ProjectSourceOfTruth] = []
+    sot_project_id: int | None = None
+    try:
+        from app.verification.service import verification_service
+
+        sot_entries, sot_project_id = (
+            await verification_service.get_source_of_truth_basis_for_task(
+                db, task_id=task.id
+            )
+        )
+    except Exception:
+        # Best-effort: Source of Truth resolution must never fail an
+        # evaluation. An unresolved basis is recorded as empty.
+        sot_entries = []
+        sot_project_id = None
+
+    sot_by_id: dict[int, ProjectSourceOfTruth] = {
+        entry.id: entry for entry in sot_entries
+    }
+    sot_by_path: dict[str, ProjectSourceOfTruth] = {
+        entry.normalized_path: entry for entry in sot_entries
+    }
+
     try:
         for criterion in criteria:
             eligible, reason = check_eligibility(criterion)
@@ -658,6 +799,19 @@ async def evaluate_run(
                 run_id=run.id,
                 task_id=task.id,
             )
+            # Source of Truth integration: a criterion may declare an
+            # authoritative document it depends on. If that document is
+            # not approved and current, the criterion cannot be treated
+            # as satisfied — escalate to human review rather than pass.
+            sot_decided = _apply_source_of_truth_requirement(
+                criterion,
+                decided,
+                sot_by_id,
+                sot_by_path,
+            )
+            if sot_decided is not None:
+                decided = sot_decided
+
             approved_by = criterion.get("approved_by_user_id")
             criterion_rows.append(
                 {
@@ -674,6 +828,38 @@ async def evaluate_run(
             criterion_rows, excluded, policy_snapshot
         )
 
+        # Historical binding: record the exact Source of Truth basis
+        # (versions, hashes, snapshots, approval provenance) used to
+        # decide this evaluation, so it remains interpretable even if
+        # the entries are later changed, superseded, or revoked.
+        source_of_truth_basis: list[dict[str, Any]] = []
+        for entry in sot_entries:
+            source_of_truth_basis.append(
+                {
+                    "id": entry.id,
+                    "project_id": entry.project_id,
+                    "normalized_path": entry.normalized_path,
+                    "file_path": entry.file_path,
+                    "scope": entry.scope,
+                    "content_hash": entry.content_hash,
+                    "content_snapshot": entry.content_snapshot,
+                    "status": entry.status,
+                    "version": entry.version,
+                    "review_required": entry.review_required,
+                    "approved_by_user_id": entry.approved_by_user_id,
+                    "approved_by_username": entry.approved_by_username,
+                    "approved_at": (
+                        entry.approved_at.isoformat()
+                        if entry.approved_at
+                        else None
+                    ),
+                    "approval_basis": entry.approval_basis,
+                    "superseded_by_id": entry.superseded_by_id,
+                    "created_at": entry.created_at.isoformat(),
+                }
+            )
+        source_of_truth_entry_ids = [entry.id for entry in sot_entries]
+
         evaluation = Evaluation(
             task_id=task.id,
             run_id=run.id,
@@ -687,6 +873,8 @@ async def evaluate_run(
             coverage_counts=overall["coverage_counts"],
             excluded_criteria=excluded,
             mandatory_summary=overall["mandatory_summary"],
+            source_of_truth_entry_ids=source_of_truth_entry_ids,
+            source_of_truth_basis=source_of_truth_basis,
         )
         db.add(evaluation)
         await db.flush()

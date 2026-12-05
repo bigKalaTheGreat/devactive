@@ -99,8 +99,9 @@ class ExecutionRequestForbidden(ExecutionRequestError):
 async def _expire_request(
     db: AsyncSession, request: ExecutionProtocolRequest, *, reason: str
 ) -> None:
+    expired_at = _utcnow()
     request.state = REQUEST_EXPIRED
-    request.invalidated_at = _utcnow()
+    request.invalidated_at = expired_at
     request.terminal_reason = reason[:2000]
     if request.review_id is not None:
         exists_already = await db.scalar(
@@ -113,7 +114,7 @@ async def _expire_request(
                 ReviewInvalidation(
                     original_review_id=request.review_id,
                     reason="Execution request expired; fresh review required.",
-                    created_at=_utcnow(),
+                    created_at=expired_at,
                 )
             )
     if request.execution_attempt_id is not None:
@@ -121,9 +122,17 @@ async def _expire_request(
         if attempt is not None and attempt.finished_at is None:
             evidence = dict(attempt.evidence or {})
             evidence["request_state"] = REQUEST_EXPIRED
+            execution_started = attempt.started_at is not None or (
+                request.is_executed
+            )
+            evidence["execution_outcome"] = (
+                "unknown_after_expiry" if execution_started else "not_started"
+            )
+            evidence["execution_expired_at"] = expired_at.isoformat()
             attempt.evidence = evidence
-            attempt.started_at = None
-            attempt.finished_at = _utcnow()
+            # This closes the server-side attempt record; it does not prove
+            # that an already-started device process stopped or completed.
+            attempt.finished_at = expired_at
 
 
 async def _reconcile_revoked_attempt(
@@ -320,6 +329,8 @@ async def _validate_authorization(
     request: ExecutionProtocolRequest,
     authenticated_device: Device,
     lock: bool = False,
+    validate_review: bool = True,
+    allow_finalized: bool = False,
 ) -> tuple[ManagedProject, TaskDelivery, CorrectionRun, ExperienceAttempt]:
     if (
         authenticated_device.id != request.device_id
@@ -369,11 +380,22 @@ async def _validate_authorization(
         raise ExecutionRequestForbidden(
             "The existing delivery is not valid for this request."
         )
+    run_is_open = (
+        run is not None
+        and run.stop_reason == "approval_required"
+        and run.correction_attempt_id is None
+    )
+    run_is_finalized_for_attempt = (
+        allow_finalized
+        and run is not None
+        and attempt is not None
+        and run.correction_attempt_id == attempt.id
+        and run.stop_reason in ("verified", "completed_unresolved")
+    )
     if (
         run is None
         or run.experience_id != delivery.experience_id
-        or run.stop_reason != "approval_required"
-        or run.correction_attempt_id is not None
+        or not (run_is_open or run_is_finalized_for_attempt)
     ):
         raise ExecutionRequestForbidden("Correction run is no longer eligible.")
     if (
@@ -384,7 +406,8 @@ async def _validate_authorization(
         != request.request_id
     ):
         raise ExecutionRequestForbidden("Execution attempt binding is invalid.")
-    await _load_review(db, request=request)
+    if validate_review:
+        await _load_review(db, request=request)
     return project, delivery, run, attempt
 
 
@@ -761,28 +784,117 @@ async def issue_request(
 
 
 async def get_request_for_delivery(
-    db: AsyncSession, *, device: Device, delivery_id: int
+    db: AsyncSession,
+    *,
+    device: Device,
+    delivery_id: int,
+    include_status: bool = False,
 ) -> ExecutionProtocolRequest | None:
     result = await db.execute(
         select(ExecutionProtocolRequest)
         .where(
             ExecutionProtocolRequest.delivery_id == delivery_id,
-            ExecutionProtocolRequest.device_id == device.id,
         )
         .order_by(ExecutionProtocolRequest.created_at.desc())
         .limit(1)
         .with_for_update()
     )
     request = result.scalar_one_or_none()
-    if request is None or request.state != REQUEST_ISSUED:
+    if request is None:
         return None
-    if _aware(request.expires_at) <= _utcnow():
+    if (
+        request.device_id != device.id
+        or request.user_id != device.user_id
+    ):
+        raise ExecutionRequestForbidden(
+            "Execution request belongs to another device."
+        )
+    if (
+        request.state == REQUEST_ISSUED
+        and _aware(request.expires_at) <= _utcnow()
+    ):
         await _expire_request(
             db, request, reason="Execution request expired before retrieval."
         )
         await db.commit()
+    if request.state != REQUEST_ISSUED and not include_status:
         return None
     return request
+
+
+async def get_request_for_verification(
+    db: AsyncSession,
+    *,
+    device: Device,
+    delivery_id: int,
+    request_id: str,
+) -> tuple[
+    ExecutionProtocolRequest,
+    ManagedProject,
+    TaskDelivery,
+    CorrectionRun,
+    ExperienceAttempt,
+]:
+    """Load a reported request and its exact reserved attempt for verification."""
+    row = (
+        await db.execute(
+            select(ExecutionProtocolRequest)
+            .where(
+                ExecutionProtocolRequest.request_id == request_id,
+                ExecutionProtocolRequest.delivery_id == delivery_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None or row.device_id != device.id:
+        raise ExecutionRequestNotFound("Execution request not found.")
+    if row.execution_attempt_id is None or not row.is_executed:
+        raise ExecutionRequestConflict(
+            "Execution request has not been started."
+        )
+    if row.request_digest is None or request_digest(
+        _request_contract(row)
+    ) != row.request_digest:
+        raise ExecutionRequestForbidden(
+            "Execution request snapshot digest is invalid."
+        )
+    if row.state not in (
+        REQUEST_REPORT_RECEIVED,
+        REQUEST_EXPIRED,
+        REQUEST_INTERRUPTED,
+    ):
+        raise ExecutionRequestConflict(
+            "A device report is required before verification."
+        )
+    report_result = await db.execute(
+        select(ExecutionProtocolReport).where(
+            ExecutionProtocolReport.request_id == row.request_id
+        )
+    )
+    report = report_result.scalar_one_or_none()
+    if report is None:
+        raise ExecutionRequestConflict(
+            "A device report is required before verification."
+        )
+    if (
+        report.execution_attempt_id != row.execution_attempt_id
+        or report.device_id != row.device_id
+        or report.managed_project_id != row.managed_project_id
+        or report.plan_digest != row.plan_digest
+        or report.proposal_digest != row.proposal_digest
+    ):
+        raise ExecutionRequestForbidden(
+            "Stored device report does not match the execution request."
+        )
+    project, delivery, correction_run, attempt = await _validate_authorization(
+        db,
+        request=row,
+        authenticated_device=device,
+        lock=True,
+        validate_review=False,
+        allow_finalized=True,
+    )
+    return row, project, delivery, correction_run, attempt
 
 
 async def start_request(
@@ -1049,6 +1161,22 @@ def _validate_report_payload(
             )
         if after_hash is not None:
             after_hash = validate_sha256(after_hash, field_name="after_hash")
+        if reported["ok"]:
+            if before_hash != approved["source_hash"]:
+                raise ExecutionRequestForbidden(
+                    "Successful operation source hash does not match "
+                    "the approved request."
+                )
+            if approved["op"] == "delete":
+                if after_hash is not None:
+                    raise ExecutionRequestForbidden(
+                        "A successful delete must not report an after hash."
+                    )
+            elif after_hash != approved["proposed_hash"]:
+                raise ExecutionRequestForbidden(
+                    "Successful operation after hash does not match "
+                    "the approved request."
+                )
         error = reported.get("error")
         if error is not None and (
             not isinstance(error, str) or len(error) > 2000
@@ -1187,12 +1315,28 @@ async def receive_report(
         ).scalar_one_or_none()
         if row is None or row.device_id != device.id:
             raise ExecutionRequestNotFound("Execution request not found.")
+        now = _utcnow()
+        expired_now = _aware(row.expires_at) <= now
         interrupted = row.state == REQUEST_INTERRUPTED
+        started = row.is_executed
+        expired_started = row.state == REQUEST_EXPIRED and started
+        expiring_started = (
+            row.state == REQUEST_EXECUTING and expired_now and started
+        )
+
+        async def persist_expiry() -> None:
+            await _expire_request(
+                db,
+                row,
+                reason="Execution request expired before report.",
+            )
+            await db.commit()
+
         if row.state not in {
             REQUEST_EXECUTING,
             REQUEST_REPORT_RECEIVED,
             REQUEST_INTERRUPTED,
-        }:
+        } and not expired_started:
             raise ExecutionRequestConflict(
                 f"Execution request is {row.state}, not reportable."
             )
@@ -1201,14 +1345,12 @@ async def receive_report(
                 "An interrupted request without a recorded start cannot "
                 "receive a late report."
             )
-        if _aware(row.expires_at) <= _utcnow():
-            if not interrupted:
-                await _expire_request(
-                    db,
-                    row,
-                    reason="Execution request expired before report.",
-                )
-                await db.commit()
+        if row.state == REQUEST_EXECUTING and expired_now and not started:
+            await persist_expiry()
+            raise ExecutionRequestExpired(
+                "Execution request expired before report receipt."
+            )
+        if interrupted and expired_now:
             raise ExecutionRequestExpired(
                 "Execution request expired before report receipt."
             )
@@ -1219,13 +1361,27 @@ async def receive_report(
                 "Execution request snapshot digest is invalid."
             )
         _, _, _, attempt = await _validate_authorization(
-            db, request=row, authenticated_device=device, lock=True
+            db,
+            request=row,
+            authenticated_device=device,
+            lock=True,
+            validate_review=not (
+                expired_started
+                or expiring_started
+                or (
+                    row.state == REQUEST_REPORT_RECEIVED and expired_now
+                )
+            ),
         )
         try:
             report, fields = _validate_report_payload(payload, row)
         except ExecutionRequestError:
+            if expiring_started:
+                await persist_expiry()
             raise
         except (TypeError, ValueError) as exc:
+            if expiring_started:
+                await persist_expiry()
             raise ExecutionRequestError(
                 f"Malformed execution report: {exc}"
             ) from exc
@@ -1241,17 +1397,30 @@ async def receive_report(
                 existing.idempotency_key == report.idempotency_key
                 and existing.report_digest == report_digest(report)
             ):
+                if expiring_started:
+                    await persist_expiry()
                 return existing, False
+            if expiring_started:
+                await persist_expiry()
             raise ExecutionRequestConflict(
                 "A conflicting report already exists for this request."
             )
         if (
             not interrupted
+            and not expired_started
+            and not expiring_started
             and (row.state != REQUEST_EXECUTING or not row.is_executed)
         ):
             raise ExecutionRequestConflict(
                 f"Execution request is {row.state}, not executing."
             )
+        if expiring_started:
+            await _expire_request(
+                db,
+                row,
+                reason="Execution request expired before report.",
+            )
+            expired_started = True
         report_hash = report_digest(report)
         stored = ExecutionProtocolReport(
             request_id=row.request_id,
@@ -1274,10 +1443,18 @@ async def receive_report(
         )
         attempt_evidence["device_report_claim_digest"] = report_hash
         attempt_evidence["device_report_claim_state"] = report.state
-        if interrupted:
+        if interrupted or expired_started:
             attempt_evidence[
-                "device_report_claim_received_after_interruption"
+                (
+                    "device_report_claim_received_after_expiry"
+                    if expired_started
+                    else "device_report_claim_received_after_interruption"
+                )
             ] = True
+            if expired_started:
+                attempt_evidence["execution_outcome"] = (
+                    "unknown_after_expiry"
+                )
             if attempt.finished_at is None:
                 attempt.finished_at = received_at
         else:
@@ -1286,7 +1463,7 @@ async def receive_report(
         attempt.evidence = attempt_evidence
         # A device report is a claim only. Do not mark the correction
         # successful or attach independent-verification evidence here.
-        # A late claim also leaves the revoked request interrupted.
+        # A late claim leaves interrupted/expired request state unchanged.
         await db.flush()
         await db.commit()
         await db.refresh(stored)

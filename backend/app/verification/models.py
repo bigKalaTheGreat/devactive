@@ -377,6 +377,15 @@ class CheckResult(Base):
     # pass | fail | blocked | needs_human_review
     status: Mapped[str] = mapped_column(String(30), nullable=False)
 
+    # Evidence provenance: ``backend_observed`` = independently evaluated
+    # by the trusted Verification Engine runner; ``device_submitted`` =
+    # an untrusted claim from the connected CLI/device; ``None`` =
+    # legacy (pre-provenance). Device-submitted results can never
+    # establish an independent PASS.
+    source: Mapped[str | None] = mapped_column(
+        String(30), nullable=True, index=True
+    )
+
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     evidence: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -531,6 +540,24 @@ class Evaluation(Base):
     # 3C mandatory-gate aggregation. Read from the snapshot, never
     # from live rows.
     mandatory_summary: Mapped[dict | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    # IDs of the Source of Truth entries that were currently approved
+    # for the task's project at evaluation time. Historical binding:
+    # records which authoritative source snapshots were in effect when
+    # this evaluation was decided. Empty list when no project/Source
+    # Of Truth chain could be resolved, or when none were approved.
+    source_of_truth_entry_ids: Mapped[list | None] = mapped_column(
+        JSONB, nullable=True
+    )
+
+    # Immutable historical snapshot of the exact Source of Truth basis
+    # used to decide this evaluation: versions, paths, scopes, content
+    # hashes, snapshots, and approval provenance. Preserved so the
+    # evaluation remains interpretable even if the underlying entries
+    # are later changed, superseded, or revoked.
+    source_of_truth_basis: Mapped[list | None] = mapped_column(
         JSONB, nullable=True
     )
 

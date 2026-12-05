@@ -24,6 +24,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.planning.models import EngineeringPlan, PlanStep
 from app.ai.planning.planner import RepairContentValidationError
+from app.ai.lifecycle.controller import (
+    LifecycleError,
+    lifecycle_controller,
+)
+from app.ai.lifecycle.correction import correction_controller
 from app.ai.lifecycle import execution_requests as execution_request_service
 from app.ai.lifecycle.execution_requests import (
     ExecutionRequestConflict,
@@ -285,17 +290,34 @@ async def ack_my_delivery(
 )
 async def get_my_execution_request(
     delivery_id: int,
+    include_status: bool = False,
     device=Depends(get_current_device),
     db: AsyncSession = Depends(get_database),
 ):
     """Fetch the request assigned to this authenticated device delivery."""
     row = await execution_request_service.get_request_for_delivery(
-        db, device=device, delivery_id=delivery_id
+        db,
+        device=device,
+        delivery_id=delivery_id,
+        include_status=include_status,
     )
     if row is None:
         raise HTTPException(
             status_code=404, detail="Execution request not found."
         )
+    if include_status and row.state != "issued":
+        return {
+            "request_id": row.request_id,
+            "state": row.state,
+            "expires_at": row.expires_at.isoformat(),
+            "is_executed": row.is_executed,
+            "executed_at": (
+                row.executed_at.isoformat()
+                if row.executed_at is not None
+                else None
+            ),
+            "terminal_reason": row.terminal_reason,
+        }
     return execution_request_service.request_response(row)
 
 
@@ -539,6 +561,10 @@ async def request_repair_proposal(
     }
 
 
+class VerifyRunRequest(BaseModel):
+    request_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
 class VerifyResultsRequest(BaseModel):
     """CLI-submitted check results for one verification run.
 
@@ -549,20 +575,48 @@ class VerifyResultsRequest(BaseModel):
 
     run_id: int = Field(gt=0)
     results: list[dict] = Field(default_factory=list)
+    request_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _shape_check_for_client(check) -> dict:
+    value = (
+        check.get
+        if isinstance(check, dict)
+        else lambda key, default=None: getattr(check, key, default)
+    )
     return {
-        "id": check.id,
-        "criterion_id": check.criterion_id,
-        "description": check.description,
-        "method": check.method,
-        "target_ref": check.target_ref,
-        "is_mandatory": check.is_mandatory,
-        "weight": check.weight,
-        "expected_result": check.expected_result,
-        "evidence_required": check.evidence_required,
+        "id": value("id"),
+        "criterion_id": value("criterion_id"),
+        "description": value("description"),
+        "method": value("method"),
+        "target_ref": value("target_ref"),
+        "is_mandatory": value("is_mandatory"),
+        "weight": value("weight"),
+        "expected_result": value("expected_result"),
+        "evidence_required": value("evidence_required"),
     }
+
+
+def _shape_verification_criteria(criteria: list, checks: list) -> list[dict]:
+    return [
+        {
+            "id": criterion.get("id"),
+            "description": criterion.get("description"),
+            "source_type": criterion.get("source_type"),
+            "source_ref": criterion.get("source_ref"),
+            "authority": criterion.get("authority"),
+            "is_mandatory": criterion.get("is_mandatory"),
+            "requirement_class": criterion.get("requirement_class"),
+            "weight": criterion.get("weight"),
+            "status": criterion.get("status"),
+            "checks": [
+                _shape_check_for_client(check)
+                for check in checks
+                if check.get("criterion_id") == criterion.get("id")
+            ],
+        }
+        for criterion in criteria
+    ]
 
 
 @router.post(
@@ -572,6 +626,7 @@ def _shape_check_for_client(check) -> dict:
 )
 async def create_delivery_verification_run(
     delivery_id: int,
+    payload: VerifyRunRequest | None = None,
     device=Depends(get_current_device),
     db: AsyncSession = Depends(get_database),
 ) -> dict:
@@ -612,6 +667,70 @@ async def create_delivery_verification_run(
             detail="This task has no verification ground truth.",
         )
 
+    verification_context = None
+    if payload is not None and payload.request_id is not None:
+        try:
+            verification_context = (
+                await execution_request_service.get_request_for_verification(
+                    db,
+                    device=device,
+                    delivery_id=delivery_id,
+                    request_id=payload.request_id,
+                )
+            )
+        except Exception as exc:
+            raise _execution_request_error(exc) from exc
+        request, _, context_delivery, correction_run, attempt = (
+            verification_context
+        )
+        if context_delivery.experience_id != experience.id:
+            raise HTTPException(
+                status_code=403,
+                detail="Execution request belongs to another task.",
+            )
+        if attempt.verification_run_id is not None:
+            if (
+                (attempt.evidence or {}).get("verification_request_id")
+                != request.request_id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Attempt verification is bound to another request."
+                    ),
+                )
+            existing_run = await verification_service.get_run(
+                db,
+                experience.verification_task_id,
+                attempt.verification_run_id,
+            )
+            existing_snapshot = await verification_service.get_snapshot(
+                db,
+                experience.verification_task_id,
+                attempt.verification_run_id,
+            )
+            if existing_run is None or existing_snapshot is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The attempt's verification run is incomplete."
+                    ),
+                )
+            snapshot = existing_snapshot.snapshot
+            return {
+                "delivery_id": delivery.id,
+                "verification_task_id": experience.verification_task_id,
+                "run_id": existing_run.id,
+                "project_root": existing_run.project_root,
+                "request_id": request.request_id,
+                "execution_attempt_id": attempt.id,
+                "evidence_provenance": "device_submitted_claims",
+                "criteria": _shape_verification_criteria(
+                    snapshot.get("criteria", []),
+                    snapshot.get("checks", []),
+                ),
+            }
+
     task = await verification_service.get_task(
         db, experience.verification_task_id
     )
@@ -643,31 +762,63 @@ async def create_delivery_verification_run(
         criteria=criteria,
         checks=checks,
     )
+    if verification_context is not None:
+        request, _, _, _, attempt = verification_context
+        try:
+            await lifecycle_controller.associate_device_verification_run(
+                db,
+                experience=experience,
+                attempt=attempt,
+                request=request,
+                run_id=run.id,
+            )
+        except LifecycleError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return {
         "delivery_id": delivery.id,
         "verification_task_id": task.id,
         "run_id": run.id,
-        "project_root": run.project_root,
-        "criteria": [
+        **(
             {
-                "id": c.id,
-                "description": c.description,
-                "source_type": c.source_type,
-                "source_ref": c.source_ref,
-                "authority": c.authority,
-                "is_mandatory": c.is_mandatory,
-                "requirement_class": c.requirement_class,
-                "weight": c.weight,
-                "status": c.status,
-                "checks": [
-                    _shape_check_for_client(ch)
-                    for ch in checks
-                    if ch.criterion_id == c.id
-                ],
+                "request_id": payload.request_id,
+                "execution_attempt_id": attempt.id,
+                "evidence_provenance": "device_submitted_claims",
             }
-            for c in criteria
-        ],
+            if verification_context is not None
+            else {}
+        ),
+        "project_root": run.project_root,
+        "criteria": _shape_verification_criteria(
+            [
+                {
+                    "id": c.id,
+                    "description": c.description,
+                    "source_type": c.source_type,
+                    "source_ref": c.source_ref,
+                    "authority": c.authority,
+                    "is_mandatory": c.is_mandatory,
+                    "requirement_class": c.requirement_class,
+                    "weight": c.weight,
+                    "status": c.status,
+                }
+                for c in criteria
+            ],
+            [
+                {
+                    "id": ch.id,
+                    "criterion_id": ch.criterion_id,
+                    "description": ch.description,
+                    "method": ch.method,
+                    "target_ref": ch.target_ref,
+                    "is_mandatory": ch.is_mandatory,
+                    "weight": ch.weight,
+                    "expected_result": ch.expected_result,
+                    "evidence_required": ch.evidence_required,
+                }
+                for ch in checks
+            ],
+        ),
     }
 
 
@@ -704,6 +855,33 @@ async def submit_delivery_verification_results(
         raise HTTPException(
             status_code=404, detail="Verification task not found."
         )
+
+    verification_context = None
+    if payload.request_id is not None:
+        try:
+            verification_context = (
+                await execution_request_service.get_request_for_verification(
+                    db,
+                    device=device,
+                    delivery_id=delivery_id,
+                    request_id=payload.request_id,
+                )
+            )
+        except Exception as exc:
+            raise _execution_request_error(exc) from exc
+        request, _, context_delivery, _, attempt = verification_context
+        if (
+            context_delivery.experience_id != experience.id
+            or attempt.verification_run_id != payload.run_id
+            or (attempt.evidence or {}).get("verification_request_id")
+            != request.request_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Verification run is not linked to this execution attempt."
+                ),
+            )
 
     task = await verification_service.get_task(
         db, experience.verification_task_id
@@ -744,6 +922,7 @@ class VerifyEvaluateRequest(BaseModel):
     """Request to evaluate a verification run."""
 
     run_id: int = Field(gt=0)
+    request_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 @router.post(
@@ -779,6 +958,35 @@ async def evaluate_delivery_verification(
             status_code=404, detail="Verification task not found."
         )
 
+    verification_context = None
+    if payload.request_id is not None:
+        try:
+            verification_context = (
+                await execution_request_service.get_request_for_verification(
+                    db,
+                    device=device,
+                    delivery_id=delivery_id,
+                    request_id=payload.request_id,
+                )
+            )
+        except Exception as exc:
+            raise _execution_request_error(exc) from exc
+        request, _, context_delivery, correction_run, attempt = (
+            verification_context
+        )
+        if (
+            context_delivery.experience_id != experience.id
+            or attempt.verification_run_id != payload.run_id
+            or (attempt.evidence or {}).get("verification_request_id")
+            != request.request_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Verification run is not linked to this execution attempt."
+                ),
+            )
+
     task = await verification_service.get_task(
         db, experience.verification_task_id
     )
@@ -791,14 +999,33 @@ async def evaluate_delivery_verification(
         raise HTTPException(status_code=404, detail="Verification run not found.")
 
     try:
-        report = await evaluate_run(
-            db, task=task, run_id=run.id
-        )
+        if verification_context is not None:
+            request, _, _, correction_run, attempt = verification_context
+            report = await lifecycle_controller.evaluate_device_attempt(
+                db,
+                experience=experience,
+                attempt=attempt,
+                request=request,
+                run_id=run.id,
+            )
+            await correction_controller.finalize_device_attempt(
+                db,
+                experience=experience,
+                correction_run=correction_run,
+                attempt=attempt,
+                request=request,
+            )
+        else:
+            report = await evaluate_run(
+                db, task=task, run_id=run.id
+            )
     except MissingSnapshotError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except UnknownPolicyError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except DuplicateEvaluationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LifecycleError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except EvidenceIntegrityError as exc:
         raise HTTPException(
@@ -817,6 +1044,16 @@ async def evaluate_delivery_verification(
         "decision_reason": evaluation.decision_reason,
         "score": evaluation.score,
         "coverage": evaluation.coverage,
+        **(
+            {
+                "request_id": payload.request_id,
+                "execution_attempt_id": attempt.id,
+                "correction_run_id": correction_run.id,
+                "evidence_provenance": "device_submitted_claims",
+            }
+            if verification_context is not None
+            else {}
+        ),
         "criterion_evaluations": [
             {
                 "id": ce.id,

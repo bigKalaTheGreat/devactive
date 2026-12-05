@@ -388,6 +388,109 @@ def test_execution_report_must_match_approved_operations():
         _validate_report_payload(payload, request)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("before_hash", hashlib.sha256(b"unexpected source").hexdigest()),
+        ("after_hash", hashlib.sha256(b"unexpected result").hexdigest()),
+    ],
+)
+def test_successful_report_hashes_must_match_approved_operation(field, value):
+    source_hash = hashlib.sha256(b"before").hexdigest()
+    proposed_hash = hashlib.sha256(b"after").hexdigest()
+    request = SimpleNamespace(
+        request_id="request-1",
+        nonce="01" * 24,
+        execution_attempt_id=27,
+        user_id=7,
+        device_id=3,
+        managed_project_id=5,
+        plan_digest="aa" * 32,
+        proposal_digest="bb" * 32,
+        operations=[
+            {
+                "order": 0,
+                "op": "replace",
+                "target": "src/fix.py",
+                "source_hash": source_hash,
+                "proposed_hash": proposed_hash,
+                "proposed_content": "after",
+                "mode": 0o644,
+            }
+        ],
+    )
+    payload = {
+        "nonce": request.nonce,
+        "execution_attempt_id": request.execution_attempt_id,
+        "managed_project_id": request.managed_project_id,
+        "plan_digest": request.plan_digest,
+        "proposal_digest": request.proposal_digest,
+        "idempotency_key": "01" * 24,
+        "operation_results": [
+            {
+                "order": 0,
+                "op": "replace",
+                "target": "src/fix.py",
+                "ok": True,
+                "before_hash": source_hash,
+                "after_hash": proposed_hash,
+            }
+        ],
+        "state": "completed",
+    }
+
+    payload["operation_results"][0][field] = value
+    with pytest.raises(ExecutionRequestError, match="hash"):
+        _validate_report_payload(payload, request)
+
+
+def test_successful_delete_report_must_not_include_after_hash():
+    source_hash = hashlib.sha256(b"before").hexdigest()
+    request = SimpleNamespace(
+        request_id="request-1",
+        nonce="01" * 24,
+        execution_attempt_id=27,
+        user_id=7,
+        device_id=3,
+        managed_project_id=5,
+        plan_digest="aa" * 32,
+        proposal_digest="bb" * 32,
+        operations=[
+            {
+                "order": 0,
+                "op": "delete",
+                "target": "src/fix.py",
+                "source_hash": source_hash,
+                "proposed_hash": hashlib.sha256(b"").hexdigest(),
+                "proposed_content": "",
+                "mode": 0o644,
+            }
+        ],
+    )
+    payload = {
+        "nonce": request.nonce,
+        "execution_attempt_id": request.execution_attempt_id,
+        "managed_project_id": request.managed_project_id,
+        "plan_digest": request.plan_digest,
+        "proposal_digest": request.proposal_digest,
+        "idempotency_key": "01" * 24,
+        "operation_results": [
+            {
+                "order": 0,
+                "op": "delete",
+                "target": "src/fix.py",
+                "ok": True,
+                "before_hash": source_hash,
+                "after_hash": hashlib.sha256(b"").hexdigest(),
+            }
+        ],
+        "state": "completed",
+    }
+
+    with pytest.raises(ExecutionRequestError, match="delete"):
+        _validate_report_payload(payload, request)
+
+
 # -------------------------------------------------------------------
 # Policy: expiry and single-use
 # -------------------------------------------------------------------

@@ -22,7 +22,7 @@ import asyncpg
 import pytest
 from sqlalchemy.engine import make_url
 
-HEAD_REVISION = "4a6b8c0d2e1f"
+HEAD_REVISION = "d4e5f6a7b8c9_add_source_of_truth_candidates"
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(BACKEND_DIR, "scripts", "init_devactive_db.py")
@@ -277,78 +277,7 @@ async def test_bootstrap_then_upgrade_reaches_head():
 
         conn = await asyncpg.connect(target_pg, timeout=10)
         try:
-            assert await _tables(conn) == [
-                "conversations",
-                "messages",
-                "users",
-            ]
-
-            users = await _columns(conn, "users")
-            assert set(users) == {
-                "id",
-                "email",
-                "username",
-                "password_hash",
-                "created_at",
-            }
-            assert users["email"][:3] == ("character varying", 255, "NO")
-            assert users["username"][:3] == ("character varying", 100, "NO")
-            assert users["password_hash"][:3] == (
-                "character varying",
-                255,
-                "NO",
-            )
-            assert users["created_at"][0] == "timestamp with time zone"
-
-            conv = await _columns(conn, "conversations")
-            assert set(conv) == {"id", "user_id", "title", "created_at"}
-            assert conv["user_id"][0] == "integer"
-
-            msg = await _columns(conn, "messages")
-            assert set(msg) == {
-                "id",
-                "conversation_id",
-                "role",
-                "content",
-                "created_at",
-            }
-            assert msg["role"][:3] == ("character varying", 20, "NO")
-
-            constraints = await conn.fetch(
-                "SELECT con.conname, cl.relname AS table_name, "
-                "con.contype, con.confdeltype FROM pg_constraint con "
-                "JOIN pg_class cl ON cl.oid = con.conrelid "
-                "JOIN pg_namespace ns ON ns.oid = cl.relnamespace "
-                "WHERE ns.nspname = 'public' AND con.contype IN ('p','u','f') "
-                "ORDER BY 1"
-            )
-            def _text(value):
-                return (
-                    value.decode()
-                    if isinstance(value, (bytes, bytearray))
-                    else value
-                )
-
-            by_name = {
-                r["conname"]: {
-                    "contype": _text(r["contype"]),
-                    "confdeltype": _text(r["confdeltype"]),
-                }
-                for r in constraints
-            }
-            assert by_name["users_pkey"]["contype"] == "p"
-            assert by_name["users_email_key"]["contype"] == "u"
-            assert by_name["users_username_key"]["contype"] == "u"
-            assert by_name["conversations_user_id_fkey"]["confdeltype"] == "c"
-            assert by_name["messages_conversation_id_fkey"]["confdeltype"] == "c"
-
-            indexes = await conn.fetch(
-                "SELECT indexname FROM pg_indexes "
-                "WHERE schemaname = 'public' ORDER BY 1"
-            )
-            names = {r["indexname"] for r in indexes}
-            assert "ix_conversations_user_id" in names
-            assert "ix_messages_conversation_id" in names
+            assert await _tables(conn) == []
         finally:
             await conn.close()
 
@@ -367,6 +296,13 @@ async def test_bootstrap_then_upgrade_reaches_head():
                 "WHERE ns.nspname = 'public' AND con.contype IN ('p','u','f') "
                 "ORDER BY 1"
             )
+            def _text(value):
+                return (
+                    value.decode()
+                    if isinstance(value, (bytes, bytearray))
+                    else value
+                )
+
             by_name = {
                 r["conname"]: {
                     "contype": _text(r["contype"]),

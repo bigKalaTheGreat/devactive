@@ -1685,3 +1685,187 @@ class CorrectionRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class ProjectSourceOfTruth(Base):
+    """User-approved authoritative source files for a managed project.
+
+    A project owner explicitly selects files as authoritative documents
+    (requirements, architecture, API contracts, security policies, etc.)
+    and approves them. The backend persists the exact content version
+    (SHA-256 hash plus a bounded redacted snapshot) at approval time.
+    The Verification Engine uses these approved snapshots as ground
+    truth when evaluating engineering work.
+
+    Lifecycle: a row is created ``pending``, becomes ``approved`` only
+    through explicit owner approval, moves to ``review_required`` when
+    the live file no longer matches the approved hash, and is
+    ``revoked`` when superseded by a new approved version. Historical
+    rows are never overwritten; verification runs reference the exact
+    row (version) they evaluated against.
+    """
+
+    __tablename__ = "project_source_of_truth"
+    __table_args__ = (
+        Index("ix_source_of_truth_project_id", "project_id"),
+        Index(
+            "ix_source_of_truth_project_path",
+            "project_id",
+            "normalized_path",
+        ),
+        Index("ix_source_of_truth_status", "status"),
+        Index("ix_source_of_truth_review_required", "review_required"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Relative path within the project, normalized (no traversal, no
+    # absolute components). Confined to the project root at validation.
+    file_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    normalized_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+
+    # Purpose/scope classification chosen by the approver (e.g. requirements,
+    # architecture, api_contract, security_policy, other).
+    scope: Mapped[str] = mapped_column(String(50), nullable=False)
+
+    # Content hash (SHA-256) of the file content at approval time.
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Bounded redacted content excerpt persisted with the approval.
+    content_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Approval lifecycle: pending | approved | revoked | review_required
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="pending", index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+    # Approval provenance.
+    approved_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    approved_by_username: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    approval_basis: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # Supersede linkage: when a new version is approved, the previous
+    # approved row is marked revoked and linked to the replacement.
+    superseded_by_id: Mapped[int | None] = mapped_column(
+        ForeignKey("project_source_of_truth.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    # Set when the live file no longer matches the approved hash; the
+    # file requires fresh human approval before becoming authoritative
+    # again.
+    review_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class SourceOfTruthCandidate(Base):
+    """Candidate files discovered inside an authorized project.
+
+    Discovered by the CLI from the local project filesystem (the backend
+    never reads local paths) and reported through an authenticated,
+    project-scoped endpoint. A candidate is only a proposal: it becomes
+    authoritative only after explicit owner approval via the
+    ``project_source_of_truth`` approval flow. Rows are short-lived and
+    scoped to the discovering device; they are not the approval record.
+    """
+
+    __tablename__ = "source_of_truth_candidates"
+    __table_args__ = (
+        Index("ix_sot_candidate_project_id", "project_id"),
+        Index("ix_sot_candidate_device_id", "device_id"),
+        Index("ix_sot_candidate_status", "status"),
+        Index("ix_sot_candidate_expires_at", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("managed_projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    device_id: Mapped[int] = mapped_column(
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Relative, normalized path within the project (validated at report
+    # time: relative, no traversal, confined to project root).
+    normalized_path: Mapped[str] = mapped_column(
+        String(1024), nullable=False, index=True
+    )
+
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_sha256: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    file_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    mtime: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    discovery_timestamp: Mapped[str] = mapped_column(
+        String(64), nullable=False
+    )
+
+    sensitive: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    oversized: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    binary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="discovered", index=True
+    )
+    # Candidates expire so stale local discovery is not treated as
+    # current authority indefinitely.
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )

@@ -282,6 +282,7 @@ async def start_run(
             status=outcome.status,
             message=outcome.message,
             evidence=outcome.evidence,
+            source="backend_observed",
         )
 
     run = await verification_service.finish_run(db, run)
@@ -474,6 +475,7 @@ async def _evaluation_detail(
         "coverage_counts": evaluation.coverage_counts,
         "excluded_criteria": evaluation.excluded_criteria,
         "mandatory_summary": evaluation.mandatory_summary,
+        "source_of_truth_entry_ids": evaluation.source_of_truth_entry_ids,
         "evaluated_at": evaluation.evaluated_at,
         "criterion_evaluations": rows,
     }

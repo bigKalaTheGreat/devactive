@@ -1,11 +1,10 @@
-"""Supervised local execution foundation (Stages 3.6B/3.6F).
+"""Supervised local execution and inspection safeguards.
 
-Read-only runner plus gates: project-root confinement, explicit
-approval binding, durable execution journal, timeouts, output
-limits, and secret redaction. Execution is limited to an
-allowlisted read-only snapshot plus validated instruction bundles
-(``inspect_source``, ``review_structure``, ``inspect_dependency``,
-``inspect_migration``). No shell, no writes, no network, no AI.
+Read-only inspection is limited to validated bundles. Approved repair
+operations use confined file primitives, source-hash checks, private
+backups, rollback, and a durable journal. This module runs no shell
+commands or AI calls; authenticated network orchestration stays in the
+CLI/API layer.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -91,6 +91,7 @@ _REPORT_DEFAULTS = {
     "verification_run_id": None,
     "evaluation_id": None,
     "verification_decision": None,
+    "execution_request": None,
 }
 
 
@@ -114,6 +115,7 @@ def _blank_record(delivery_id: int, project_id: int) -> dict:
         "verification_run_id": None,
         "evaluation_id": None,
         "verification_decision": None,
+        "execution_request": None,
     }
 
 
@@ -509,20 +511,23 @@ def _resolve_step_target(root: str, path: str | None) -> str:
 
 
 def _read_text_file(path: str) -> tuple[str, bool]:
-    """Read a bounded preview; binary content is withheld."""
-    size = os.path.getsize(path)
-    if size > MAX_FILE_READ_BYTES:
-        raise ExecutionError(
-            f"File exceeds {MAX_FILE_READ_BYTES} bytes; refusing."
-        )
-    with open(path, "rb") as fh:
-        raw = fh.read(MAX_FILE_READ_BYTES + 1)
+    """Read a bounded preview; binary content is withheld.
+
+    Reads through a bound, no-symlink file descriptor so a path-swap or
+    symlink substitution between validation and the read cannot redirect
+    the read through a sensitive path. Reads are bounded and non-regular
+    files are rejected.
+    """
+    try:
+        raw = _read_regular_nosymlink_via_parent(path, MAX_FILE_READ_BYTES)
+    except ExecutionError:
+        raise
     if len(raw) > MAX_FILE_READ_BYTES:
         raise ExecutionError(
             f"File exceeds {MAX_FILE_READ_BYTES} bytes; refusing."
         )
     if b"\x00" in raw[:8192]:
-        return f"<binary file, {size} bytes, content withheld>", True
+        return f"<binary file, {len(raw)} bytes, content withheld>", True
     return raw.decode("utf-8", errors="replace"), False
 
 
@@ -964,6 +969,7 @@ def execute_inspection_request(
 # =========================================================
 
 APPLY_MAX_FILE_BYTES = 100_000
+APPLY_MAX_TOTAL_BYTES = 300_000
 APPLY_OUTPUT_LIMIT = 6000
 
 
@@ -1108,6 +1114,118 @@ def proposal_digest(files: list) -> str:
     ).hexdigest()[:12]
 
 
+def execution_request_digest(request: dict) -> str:
+    """Recompute the backend's canonical immutable request digest."""
+    operations = request.get("operations")
+    if not isinstance(operations, list) or not operations:
+        raise ExecutionError("Execution request has no operations.")
+    if any(not isinstance(item, dict) for item in operations):
+        raise ExecutionError("Execution request operation is malformed.")
+    ordered = sorted(operations, key=lambda operation: operation.get("order", -1))
+    canonical_operations = [
+        {
+            "order": operation.get("order"),
+            "op": operation.get("op"),
+            "target": operation.get("target"),
+            "source_hash": operation.get("source_hash"),
+            "proposed_hash": operation.get("proposed_hash"),
+            "mode": operation.get("mode"),
+        }
+        for operation in ordered
+    ]
+    contract = {
+        "request_id": request.get("request_id"),
+        "nonce": request.get("nonce"),
+        "correction_run_id": request.get("correction_run_id"),
+        "execution_attempt_id": request.get("execution_attempt_id"),
+        "user_id": request.get("user_id"),
+        "device_id": request.get("device_id"),
+        "managed_project_id": request.get("managed_project_id"),
+        "review_id": request.get("review_id"),
+        "reviewer_user_id": request.get("reviewer_user_id"),
+        "plan_digest": request.get("plan_digest"),
+        "proposal_digest": request.get("proposal_digest"),
+        "source_state_fingerprint": request.get("source_state_fingerprint"),
+        "operations": canonical_operations,
+        "target_paths": [operation.get("target") for operation in ordered],
+        "allowed_operation_types": request.get("allowed_operation_types"),
+        "source_hashes": request.get("source_hashes"),
+        "proposed_hashes": request.get("proposed_hashes"),
+        "verification_criteria_snapshot": request.get(
+            "verification_criteria_snapshot"
+        ),
+        "created_at": request.get("created_at"),
+        "expires_at": request.get("expires_at"),
+        "execution_budget_seconds": request.get("execution_budget_seconds"),
+        "publish_disabled": request.get("publish_disabled"),
+    }
+    return hashlib.sha256(
+        json.dumps(
+            contract,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+class CheckoutLock:
+    """Non-blocking per-checkout lock shared by cooperating CLI processes."""
+
+    def __init__(self, root: str):
+        canonical_root = os.path.realpath(root)
+        digest = hashlib.sha256(canonical_root.encode("utf-8")).hexdigest()
+        directory = os.path.join(config_dir(), "exec_locks")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        self.path = os.path.join(directory, f"{digest}.lock")
+        self.fd: int | None = None
+
+    def __enter__(self):
+        try:
+            self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            if os.name == "nt":
+                import msvcrt
+
+                os.write(self.fd, b"\0")
+                os.lseek(self.fd, 0, os.SEEK_SET)
+                msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.chmod(self.path, 0o600)
+        except (ImportError, OSError) as exc:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+            raise ExecutionError(
+                f"Could not acquire checkout execution lock: {exc}"
+            ) from exc
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.fd is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(self.fd, 0, os.SEEK_SET)
+                msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.fd = None
+
+
+def checkout_lock(root: str) -> CheckoutLock:
+    """Return a fail-closed advisory lock for one canonical checkout."""
+    return CheckoutLock(root)
+
+
 def verify_create_target(root: str, entry: dict) -> dict:
     """Verify a new-file creation without writing anything.
 
@@ -1214,6 +1332,17 @@ def quarantine_dir(delivery_id: int) -> str:
     return path
 
 
+def request_quarantine_dir(delivery_id: int, request_id: str) -> str:
+    """Create a private backup directory unique to an execution request."""
+    if not re.fullmatch(r"[a-fA-F0-9]{16,64}", request_id or ""):
+        raise ExecutionError("Execution request id is malformed.")
+    path = os.path.join(
+        journal_dir(), "quarantine", str(int(delivery_id)), request_id
+    )
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
 def backup_to_quarantine(
     quarantine: str, index: int, data: bytes
 ) -> str:
@@ -1295,7 +1424,9 @@ def create_file_confined(target: str, data: bytes, mode: int) -> None:
     filesystem calls only — no shell, no subprocess.
     """
     fd = os.open(
-        target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        target,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
     )
     try:
         view = memoryview(data)
@@ -1309,17 +1440,325 @@ def create_file_confined(target: str, data: bytes, mode: int) -> None:
 
 
 def write_file_confined(target: str, data: bytes, mode: int) -> None:
-    """Write bytes with pure filesystem calls. No shell, no subprocess."""
-    fd = os.open(target, os.O_WRONLY | os.O_TRUNC, 0o600)
+    """Write bytes with pure filesystem calls. No shell, no subprocess.
+
+    ``O_NOFOLLOW`` refuses to follow a symlink substituted at the target,
+    and the opened object is confirmed to be a regular file before any
+    byte is written. Fail closed on any error.
+    """
+    fd = os.open(target, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise ExecutionError(
+            f"Cannot stat write target {target!r}: {exc}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise ExecutionError(
+            f"Write target {target!r} is not a regular file."
+        )
+    try:
+        _write_via_fd(fd, data, mode)
     finally:
         os.close(fd)
-    os.chmod(target, mode)
+
+
+def _open_regular_nosymlink(target: str, *, write: bool) -> int:
+    """Open ``target`` rejecting symlinks and non-regular files.
+
+    ``O_NOFOLLOW`` binds the returned fd to the exact inode named at
+    open time; a later path swap cannot redirect a mutation through
+    this fd. Fail closed on any error.
+    """
+    flags = os.O_NOFOLLOW | (os.O_RDWR if write else os.O_RDONLY)
+    try:
+        fd = os.open(target, flags, 0o600)
+    except OSError as exc:
+        raise ExecutionError(
+            f"Cannot open apply target {target!r}: {exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise ExecutionError(
+            f"Cannot stat apply target {target!r}: {exc}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise ExecutionError(
+            f"Apply target {target!r} is not a regular file."
+        )
+    return fd
+
+
+def _open_regular_nosymlink_via_parent(
+    target: str, *, write: bool
+) -> tuple[int, int]:
+    """Open ``target`` via its parent directory file descriptor.
+
+    The parent directory is opened once with ``O_DIRECTORY | O_NOFOLLOW``
+    so a symlink substituted for any parent component is rejected before
+    the target is opened. The target is then opened relative to the
+    validated parent descriptor with ``O_NOFOLLOW``, binding the
+    returned fd to the exact inode named at open time. Returns
+    ``(parent_fd, target_fd)``; the caller closes both. Fail closed on
+    any error.
+    """
+    parent = os.path.dirname(target) or "."
+    name = os.path.basename(target)
+    try:
+        parent_fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, 0o600
+        )
+    except OSError as exc:
+        raise ExecutionError(
+            f"Cannot open parent directory of {target!r}: {exc}"
+        ) from exc
+    try:
+        try:
+            fd = os.open(
+                name,
+                os.O_NOFOLLOW | (os.O_RDWR if write else os.O_RDONLY),
+                0o600,
+                dir_fd=parent_fd,
+            )
+        except OSError as exc:
+            raise ExecutionError(
+                f"Cannot open apply target {target!r}: {exc}"
+            ) from exc
+    except OSError:
+        os.close(parent_fd)
+        raise
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        os.close(parent_fd)
+        raise ExecutionError(
+            f"Cannot stat apply target {target!r}: {exc}"
+        ) from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        os.close(parent_fd)
+        raise ExecutionError(
+            f"Apply target {target!r} is not a regular file."
+        )
+    return parent_fd, fd
+
+
+def _read_regular_nosymlink_via_parent(target: str, limit: int) -> bytes:
+    """Read up to ``limit`` bytes from ``target`` through a bound fd.
+
+    Opens the parent directory with ``O_DIRECTORY | O_NOFOLLOW`` and the
+    target relative to that validated parent descriptor with
+    ``O_NOFOLLOW | O_RDONLY``, so a symlink substituted for any path
+    component between lexical validation and the open is rejected.
+    ``fstat`` confirms the live inode is a regular file; reads are
+    bounded to ``limit`` bytes. Returns at most ``limit + 1`` bytes (the
+    extra byte signals an over-limit file). Fail closed on any error.
+    """
+    parent = os.path.dirname(target) or "."
+    name = os.path.basename(target)
+    try:
+        parent_fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, 0o600
+        )
+    except OSError as exc:
+        raise ExecutionError(
+            f"Cannot open parent directory of {target!r}: {exc}"
+        ) from exc
+    try:
+        try:
+            fd = os.open(
+                name, os.O_NOFOLLOW | os.O_RDONLY, 0o600, dir_fd=parent_fd
+            )
+        except OSError as exc:
+            raise ExecutionError(f"Cannot open {target!r}: {exc}") from exc
+    except OSError:
+        os.close(parent_fd)
+        raise
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise ExecutionError(f"Cannot stat {target!r}: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ExecutionError(f"{target!r} is not a regular file.")
+        data = b""
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            data += chunk
+            remaining -= len(chunk)
+        return data
+    finally:
+        os.close(fd)
+        os.close(parent_fd)
+
+
+def _fd_sha256(fd: int, limit: int) -> str:
+    """SHA-256 of up to ``limit`` bytes from an already-opened fd."""
+    digest = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    remaining = limit
+    while remaining > 0:
+        chunk = os.read(fd, min(65536, remaining))
+        if not chunk:
+            break
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def _write_via_fd(fd: int, data: bytes, mode: int) -> None:
+    """Truncate and write ``data`` through an already-open fd, then fsync.
+
+    Used by both ``write_file_confined`` (backward-compatible path-based
+    wrapper) and ``write_verified_target`` (single-descriptor validated
+    write). Writing through an existing descriptor avoids any re-open
+    by path, so no check-to-write race can redirect the mutation.
+    """
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+    os.fsync(fd)
+    os.fchmod(fd, mode)
+
+
+def write_verified_target(target: str, entry: dict) -> None:
+    """Write ``entry`` to ``target`` through a single bound file descriptor.
+
+    The parent directory is opened with ``O_DIRECTORY | O_NOFOLLOW`` and
+    the target is opened relative to that validated parent descriptor,
+    so a parent-directory symlink substitution between lexical validation
+    and ``os.open`` cannot redirect the write. Validation and mutation
+    share one fd bound to the exact inode; there is no re-open by path,
+    so no check-to-write race can redirect or corrupt the mutation. The
+    live inode's bytes are revalidated against the approved source hash
+    before writing, the write happens through the same descriptor, and a
+    post-write read-back hash verifies the approved proposed hash. Fail
+    closed on any mismatch.
+    """
+    parent_fd, fd = _open_regular_nosymlink_via_parent(target, write=True)
+    try:
+        if _fd_sha256(fd, APPLY_MAX_FILE_BYTES + 1) != entry["original_sha256"]:
+            raise ExecutionError(
+                f"Apply target {target!r} changed since preflight; "
+                "refusing write."
+            )
+        data = entry["proposed_content"].encode("utf-8")
+        _write_via_fd(fd, data, entry["mode"])
+        os.lseek(fd, 0, os.SEEK_SET)
+        after = b""
+        remaining = APPLY_MAX_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            after += chunk
+            remaining -= len(chunk)
+        if len(after) > APPLY_MAX_FILE_BYTES:
+            raise ExecutionError(
+                f"Apply target {target!r} is too large after write."
+            )
+        if hash_bytes(after) != entry["proposed_sha256"]:
+            raise ExecutionError(f"Post-write hash mismatch for {target!r}.")
+    finally:
+        os.close(fd)
+        os.close(parent_fd)
+
+
+def delete_verified_target(target: str, original_sha256: str) -> None:
+    """Delete ``target`` with directory-descriptor binding.
+
+    Opens the parent directory and the target through it with
+    ``O_NOFOLLOW`` so validation binds to the exact directory entry and
+    inode. Revalidates the live bytes against the approved source hash,
+    then unlinks the directory entry via the parent descriptor (atomic
+    with respect to the entry name, not a fresh path resolution).
+    Finally verifies the entry no longer resolves. Fail closed on any
+    mismatch or if the entry reappears under the same path.
+    """
+    parent = os.path.dirname(target) or "."
+    name = os.path.basename(target)
+    try:
+        parent_fd = os.open(
+            parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, 0o600
+        )
+    except OSError as exc:
+        raise ExecutionError(
+            f"Cannot open parent directory of {target!r}: {exc}"
+        ) from exc
+    try:
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd
+            )
+        except OSError as exc:
+            raise ExecutionError(
+                f"Cannot open delete target {target!r}: {exc}"
+            ) from exc
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            raise ExecutionError(
+                f"Cannot stat delete target {target!r}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise ExecutionError(
+                f"Delete target {target!r} is not a regular file."
+            )
+        validated_ino = st.st_ino
+        validated_dev = st.st_dev
+        if _fd_sha256(fd, APPLY_MAX_FILE_BYTES + 1) != original_sha256:
+            os.close(fd)
+            raise ExecutionError(
+                f"Delete target {target!r} changed since preflight; "
+                "refusing delete."
+            )
+        os.close(fd)
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise ExecutionError(
+                f"Cannot unlink delete target {target!r}: {exc}"
+            ) from exc
+        # Confirm the directory entry no longer resolves. If it does,
+        # a replacement was created after our unlink: fail closed.
+        try:
+            replacement = os.stat(
+                name, dir_fd=parent_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            replacement = None
+        except OSError as exc:
+            raise ExecutionError(
+                f"Cannot verify deletion of {target!r}: {exc}"
+            ) from exc
+        if replacement is not None:
+            same_inode = (
+                replacement.st_ino == validated_ino
+                and replacement.st_dev == validated_dev
+            )
+            raise ExecutionError(
+                f"Delete target {target!r} was replaced after unlink "
+                f"(same_inode={same_inode}); refusing."
+            )
+    finally:
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
 
 
 # -------------------------------------------------------------------

@@ -27,6 +27,7 @@ from app.database.models import (
     CorrectionRun,
     Device,
     EngineeringExperience,
+    ExperienceAttempt,
     ExecutionProtocolRequest,
     HumanReview,
     ManagedProject,
@@ -140,6 +141,9 @@ class FakeState:
         )
         self.reviews = {}
         self.requests = []
+        self.attempts = {}
+        self.attempt_locks = {}
+        self.next_attempt_id = 901
         self.invalidated_review_ids = set()
         self.run_lock = asyncio.Lock()
         self.add_review(
@@ -200,8 +204,31 @@ class FakeSession:
         self.delivery_id = delivery_id
         self.lookup_request_id = lookup_request_id
         self.pending_requests = []
+        self.pending_attempts = {}
         self._run_lock_held = False
+        self._attempt_locks_held = {}
         self._in_transaction = False
+
+    async def get(self, model, identity, **kwargs):
+        if model is not ExperienceAttempt:
+            raise AssertionError(f"Unexpected model lookup: {model!r}")
+
+        attempt = self.pending_attempts.get(identity)
+        if attempt is None:
+            attempt = self.state.attempts.get(identity)
+        if attempt is None:
+            return None
+
+        if (
+            kwargs.get("with_for_update")
+            and identity not in self._attempt_locks_held
+        ):
+            lock = self.state.attempt_locks.setdefault(
+                identity, asyncio.Lock()
+            )
+            await lock.acquire()
+            self._attempt_locks_held[identity] = lock
+        return attempt
 
     async def execute(self, statement):
         self._in_transaction = True
@@ -275,44 +302,70 @@ class FakeSession:
         )
 
     def add(self, row):
-        if not isinstance(row, ExecutionProtocolRequest):
+        if isinstance(row, ExecutionProtocolRequest):
+            self.pending_requests.append(row)
+        elif isinstance(row, ExperienceAttempt):
+            self.pending_attempts[row.id] = row
+            self.state.attempt_locks.setdefault(
+                row.id, asyncio.Lock()
+            )
+        else:
             raise AssertionError(f"Unexpected added row: {type(row)!r}")
-        self.pending_requests.append(row)
 
     async def flush(self):
         return None
 
     async def commit(self):
+        self.state.attempts.update(self.pending_attempts)
+        self.pending_attempts.clear()
         self.state.requests.extend(self.pending_requests)
         self.pending_requests.clear()
         self._in_transaction = False
-        self._release_run_lock()
+        self._release_locks()
 
     async def refresh(self, _row):
         return None
 
     async def rollback(self):
         self.pending_requests.clear()
+        self.pending_attempts.clear()
         self._in_transaction = False
-        self._release_run_lock()
+        self._release_locks()
 
     def in_transaction(self):
         return self._in_transaction
 
-    def _release_run_lock(self):
+    def _release_locks(self):
         if self._run_lock_held:
             self.state.run_lock.release()
             self._run_lock_held = False
+        for lock in self._attempt_locks_held.values():
+            lock.release()
+        self._attempt_locks_held.clear()
 
 
 @pytest.fixture
 def issue_dependencies(monkeypatch):
-    async def reserve_attempt(
-        _db, *, experience, correction_run, request_id
-    ):
+    async def reserve_attempt(db, *, experience, correction_run, request_id):
         assert experience.id == correction_run.experience_id
         assert request_id
-        return SimpleNamespace(id=901)
+        attempt_id = db.state.next_attempt_id
+        db.state.next_attempt_id += 1
+        attempt = ExperienceAttempt(
+            id=attempt_id,
+            experience_id=experience.id,
+            attempt_number=attempt_id - 900,
+            outcome="attempted",
+            attempt_kind="correction",
+            started_at=None,
+            finished_at=None,
+            evidence={
+                "execution_request_id": request_id,
+                "request_state": "issued",
+            },
+        )
+        db.add(attempt)
+        return attempt
 
     async def criteria_snapshot(_db, *, experience):
         assert experience.id == TASK_ID
@@ -392,6 +445,15 @@ async def test_invalidated_request_consumes_approval_and_rejects_reuse(
 
     assert invalidated.state == REQUEST_INVALIDATED
     assert state.invalidated_review_ids == set()
+    attempt = state.attempts[request.execution_attempt_id]
+    assert attempt.evidence["request_state"] == REQUEST_INVALIDATED
+    assert attempt.finished_at is not None
+    assert (
+        await FakeSession(state).get(
+            ExperienceAttempt, request.execution_attempt_id + 1
+        )
+        is None
+    )
     with pytest.raises(execution_requests.ExecutionRequestConflict):
         await issue(state)
     assert len(state.requests) == 1
@@ -438,6 +500,7 @@ async def test_fresh_human_approval_allows_bound_replacement_request(
     assert replacement.device_id == DEVICE_ID
     assert replacement.managed_project_id == PROJECT_ID
     assert replacement.delivery_id == DELIVERY_ID
+    assert replacement.execution_attempt_id != first.execution_attempt_id
     assert len(state.requests) == 2
 
 
