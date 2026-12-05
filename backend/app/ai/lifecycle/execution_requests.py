@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, exists, select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -124,6 +124,38 @@ async def _expire_request(
             attempt.evidence = evidence
             attempt.started_at = None
             attempt.finished_at = _utcnow()
+
+
+async def _reconcile_revoked_attempt(
+    db: AsyncSession,
+    request: ExecutionProtocolRequest,
+    *,
+    request_state: str,
+    revoked_at: datetime,
+) -> None:
+    if request.execution_attempt_id is None:
+        return
+    attempt = await db.get(
+        ExperienceAttempt,
+        request.execution_attempt_id,
+        with_for_update=True,
+    )
+    if attempt is None:
+        return
+
+    evidence = dict(attempt.evidence or {})
+    evidence["request_state"] = request_state
+    evidence["request_revoked_at"] = revoked_at.isoformat()
+    evidence["execution_outcome"] = (
+        "not_started"
+        if request_state == REQUEST_INVALIDATED
+        else "unknown_after_interruption"
+    )
+    attempt.evidence = evidence
+    # This closes the server-side attempt record; it does not attest that
+    # an already-running process stopped on the device.
+    if attempt.finished_at is None:
+        attempt.finished_at = revoked_at
 
 
 def _request_contract(row: ExecutionProtocolRequest) -> ExecutionRequest:
@@ -508,6 +540,14 @@ async def issue_request(
             await db.commit()
             raise ExecutionRequestExpired(
                 "An earlier execution request expired; request a fresh review."
+            )
+        if any(
+            previous.review_id == review.id
+            for previous in previous_requests
+        ):
+            raise ExecutionRequestConflict(
+                "This approval already authorized an execution request; "
+                "a fresh human review is required."
             )
         project = (
             await db.execute(
@@ -1147,17 +1187,28 @@ async def receive_report(
         ).scalar_one_or_none()
         if row is None or row.device_id != device.id:
             raise ExecutionRequestNotFound("Execution request not found.")
-        if row.state not in {REQUEST_EXECUTING, REQUEST_REPORT_RECEIVED}:
+        interrupted = row.state == REQUEST_INTERRUPTED
+        if row.state not in {
+            REQUEST_EXECUTING,
+            REQUEST_REPORT_RECEIVED,
+            REQUEST_INTERRUPTED,
+        }:
             raise ExecutionRequestConflict(
                 f"Execution request is {row.state}, not reportable."
             )
-        if _aware(row.expires_at) <= _utcnow():
-            await _expire_request(
-                db,
-                row,
-                reason="Execution request expired before report.",
+        if interrupted and not row.is_executed:
+            raise ExecutionRequestConflict(
+                "An interrupted request without a recorded start cannot "
+                "receive a late report."
             )
-            await db.commit()
+        if _aware(row.expires_at) <= _utcnow():
+            if not interrupted:
+                await _expire_request(
+                    db,
+                    row,
+                    reason="Execution request expired before report.",
+                )
+                await db.commit()
             raise ExecutionRequestExpired(
                 "Execution request expired before report receipt."
             )
@@ -1194,7 +1245,10 @@ async def receive_report(
             raise ExecutionRequestConflict(
                 "A conflicting report already exists for this request."
             )
-        if row.state != REQUEST_EXECUTING or not row.is_executed:
+        if (
+            not interrupted
+            and (row.state != REQUEST_EXECUTING or not row.is_executed)
+        ):
             raise ExecutionRequestConflict(
                 f"Execution request is {row.state}, not executing."
             )
@@ -1213,15 +1267,26 @@ async def receive_report(
             **fields,
         )
         db.add(stored)
-        row.state = REQUEST_REPORT_RECEIVED
         attempt_evidence = dict(attempt.evidence or {})
-        attempt_evidence["device_report_claim_received_at"] = _utcnow().isoformat()
+        received_at = _utcnow()
+        attempt_evidence["device_report_claim_received_at"] = (
+            received_at.isoformat()
+        )
         attempt_evidence["device_report_claim_digest"] = report_hash
         attempt_evidence["device_report_claim_state"] = report.state
+        if interrupted:
+            attempt_evidence[
+                "device_report_claim_received_after_interruption"
+            ] = True
+            if attempt.finished_at is None:
+                attempt.finished_at = received_at
+        else:
+            row.state = REQUEST_REPORT_RECEIVED
+            attempt.finished_at = received_at
         attempt.evidence = attempt_evidence
-        attempt.finished_at = _utcnow()
         # A device report is a claim only. Do not mark the correction
         # successful or attach independent-verification evidence here.
+        # A late claim also leaves the revoked request interrupted.
         await db.flush()
         await db.commit()
         await db.refresh(stored)
@@ -1258,18 +1323,28 @@ async def invalidate_requests(
     if review_id is not None:
         predicates.append(ExecutionProtocolRequest.review_id == review_id)
     result = await db.execute(
-        update(ExecutionProtocolRequest)
+        select(ExecutionProtocolRequest)
         .where(*predicates)
-        .values(
-            state=case(
-                (ExecutionProtocolRequest.state == REQUEST_ISSUED, REQUEST_INVALIDATED),
-                else_=REQUEST_INTERRUPTED,
-            ),
-            invalidated_at=_utcnow(),
-            terminal_reason=reason[:2000],
-        )
+        .order_by(ExecutionProtocolRequest.id.asc())
+        .with_for_update()
     )
-    return result.rowcount or 0
+    rows = result.scalars().all()
+    for row in rows:
+        revoked_at = _utcnow()
+        row.state = (
+            REQUEST_INVALIDATED
+            if row.state == REQUEST_ISSUED
+            else REQUEST_INTERRUPTED
+        )
+        row.invalidated_at = revoked_at
+        row.terminal_reason = reason[:2000]
+        await _reconcile_revoked_attempt(
+            db,
+            row,
+            request_state=row.state,
+            revoked_at=revoked_at,
+        )
+    return len(rows)
 
 
 async def invalidate_request(
@@ -1314,10 +1389,17 @@ async def invalidate_request(
             if row.state == REQUEST_ISSUED
             else REQUEST_INTERRUPTED
         )
-        row.invalidated_at = _utcnow()
+        revoked_at = _utcnow()
+        row.invalidated_at = revoked_at
         row.terminal_reason = (
             (reason or "").strip()[:2000]
             or "Execution request revoked by the task owner."
+        )
+        await _reconcile_revoked_attempt(
+            db,
+            row,
+            request_state=row.state,
+            revoked_at=revoked_at,
         )
         await db.commit()
         await db.refresh(row)
