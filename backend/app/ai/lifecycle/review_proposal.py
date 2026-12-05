@@ -364,20 +364,52 @@ class ProposalReviewService:
         return labels
 
     async def get_proposal_for_review(
-        self, db: AsyncSession, *, review_id: int
+        self, db: AsyncSession, *, review_id: int, user_id: int
     ) -> dict[str, Any] | None:
         """Return the proposal payload bound to a review, if any.
 
-        Used by the reviewer-facing interface to display the exact
-        proposal before approval. Returns None when the review does
-        not carry an execution proposal.
+        Pending proposals are visible to the task owner and to the
+        authenticated non-requester reviewer pool used by the console.
+        After a decision, access is limited to the task owner/requester
+        and the reviewer recorded on the review. Returns None for
+        unauthorized callers, missing reviews, and reviews without an
+        execution proposal so callers cannot distinguish those cases.
         """
         result = await db.execute(
-            select(HumanReview).where(HumanReview.id == review_id)
+            select(HumanReview, EngineeringExperience)
+            .join(
+                EngineeringExperience,
+                EngineeringExperience.id == HumanReview.experience_id,
+            )
+            .where(HumanReview.id == review_id)
         )
-        review = result.scalar_one_or_none()
-        if review is None:
+        row = result.one_or_none()
+        if row is None:
             return None
+        review, experience = row
+
+        if review.status not in {
+            "pending",
+            "approved",
+            "rejected",
+            "corrections_requested",
+        }:
+            return None
+
+        is_task_owner = experience.user_id == user_id
+        is_requester = review.requested_by_user_id == user_id
+        is_recorded_reviewer = review.reviewer_user_id == user_id
+        is_pending_reviewer = (
+            review.status == "pending" and not is_requester
+        )
+        if not (
+            is_task_owner
+            or is_requester
+            or is_recorded_reviewer
+            or is_pending_reviewer
+        ):
+            return None
+
         refs = review.evidence_refs or {}
         if not isinstance(refs, dict):
             return None

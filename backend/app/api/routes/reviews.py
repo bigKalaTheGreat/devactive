@@ -64,13 +64,13 @@ async def get_review_proposal(
 ):
     """Return the exact proposal bound to a review for reviewer display.
 
-    The reviewer must be able to inspect the complete proposal (diffs,
+    Authorized reviewers can inspect the complete proposal (diffs,
     files, operations, hashes, risks, evidence, verification criteria,
-    fingerprints) before approving it. If no execution proposal is
-    bound to the review, returns an empty proposal payload.
+    fingerprints) before approving it. Missing, unauthorized, or
+    non-proposal reviews share the same not-found response.
     """
     proposal = await proposal_review_service.get_proposal_for_review(
-        db, review_id=review_id
+        db, review_id=review_id, user_id=current_user.id
     )
     if proposal is None:
         return {
