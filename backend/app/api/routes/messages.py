@@ -3,7 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.connection import get_database
-from app.database.models import Conversation, Message
+from app.database.models import Conversation, EngineeringExperience, Message
 from app.security.dependencies import get_current_user
 from app.users.types import BaseUser
 from app.messages.types import MessageCreate
@@ -45,13 +45,33 @@ async def create_message(
         )
 
     # ---------------------------------------------------------
-    # 2. Save the user's message
+    # 2. Validate optional experience link (project-aware chat)
+    # ---------------------------------------------------------
+
+    experience = None
+    if message_data.experience_id is not None:
+        exp_result = await db.execute(
+            select(EngineeringExperience).where(
+                EngineeringExperience.id == message_data.experience_id,
+                EngineeringExperience.user_id == current_user.id,
+            )
+        )
+        experience = exp_result.scalar_one_or_none()
+        if experience is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Engineering experience not found.",
+            )
+
+    # ---------------------------------------------------------
+    # 3. Save the user's message
     # ---------------------------------------------------------
 
     user_message = Message(
         conversation_id=conversation.id,
         role="user",
         content=message_data.content,
+        experience_id=message_data.experience_id,
     )
 
     db.add(user_message)
@@ -88,6 +108,7 @@ async def create_message(
         conversation_id=conversation.id,
         role="assistant",
         content=ai_response,
+        experience_id=message_data.experience_id,
     )
 
     db.add(assistant_message)
@@ -113,6 +134,7 @@ async def create_message(
             "role": user_message.role,
             "content": user_message.content,
             "created_at": user_message.created_at,
+            "experience_id": user_message.experience_id,
         },
         "assistant_message": {
             "id": assistant_message.id,
@@ -120,6 +142,7 @@ async def create_message(
             "role": assistant_message.role,
             "content": assistant_message.content,
             "created_at": assistant_message.created_at,
+            "experience_id": assistant_message.experience_id,
         },
     }
 
@@ -174,6 +197,7 @@ async def get_messages(
             "role": message.role,
             "content": message.content,
             "created_at": message.created_at,
+            "experience_id": message.experience_id,
         }
         for message in messages
     ]

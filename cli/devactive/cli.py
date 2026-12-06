@@ -186,6 +186,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Engineering objective to investigate (for example "
         '"Identify all programming languages used in this project").',
     )
+    investigate_parser.add_argument(
+        "--continue",
+        action="store_true",
+        default=False,
+        help="Continue a previous investigation (requires --investigation-id).",
+    )
+    investigate_parser.add_argument(
+        "--investigation-id",
+        default=None,
+        help="Investigation identifier for continuation or resumption.",
+    )
+    investigate_parser.add_argument(
+        "--follow-up",
+        default=None,
+        help="Additional requirements or context for a continued investigation.",
+    )
+    investigate_parser.add_argument(
+        "--task-id",
+        default=None,
+        help="Backend task/experience ID to persist investigation results to "
+        "(enables Agent Console to see CLI investigation results).",
+    )
     sot_parser = subparsers.add_parser(
         "source-of-truth",
         help="Manage Source of Truth candidates for an authorized project.",
@@ -318,6 +340,7 @@ def cmd_login() -> int:
     config["device"] = {
         "device_uuid": device_uuid,
         "username": username,
+        "token": token,
     }
     save_config(config)
     print(f"logged in as {username}; device {device_uuid} registered.")
@@ -475,6 +498,7 @@ def _login_and_register(config: dict, api_url: str):
     config["device"] = {
         "device_uuid": device_uuid,
         "username": username,
+        "token": token,
     }
     save_config(config)
     print(f"Logged in as {username}; device {device_uuid} registered.")
@@ -1185,13 +1209,24 @@ def cmd_projects_list() -> int:
     return 0
 
 
-def cmd_investigate(objective: str) -> int:
+def cmd_investigate(
+    objective: str,
+    continue_investigate: bool = False,
+    investigation_id: str | None = None,
+    follow_up: str | None = None,
+    task_id: str | None = None,
+) -> int:
     """Investigate an engineering objective against the local project.
 
     Resolves the project root from CWD, validates scan-root confinement,
     finds the matching owner-authorized managed project, collects initial
     read-only evidence, and iterates with the backend reasoning interface
     until findings are sufficient or evidence is insufficient.
+
+    When ``continue_investigate`` is True, loads a previous investigation
+    state (identified by ``investigation_id``), adds ``follow_up`` as new
+    evidence/context, and continues the reasoning loop from where it left
+    off.
     """
     import json
     import os
@@ -1209,6 +1244,7 @@ def cmd_investigate(objective: str) -> int:
         execute_inspection_request,
         validate_inspection_request,
     )
+    from devactive.config import config_dir
 
     config = load_config()
     api_url = config.get("api_url", "")
@@ -1227,69 +1263,141 @@ def cmd_investigate(objective: str) -> int:
               file=sys.stderr)
         return 1
 
-    # 1. Resolve project root from CWD.
-    cwd = os.path.realpath(os.getcwd())
-    root = _detect_project_root(cwd)
-    if root is None:
-        print(
-            f"error: no project detected at or above {cwd}.",
-            file=sys.stderr,
+    # Investigation state persistence.
+    inv_dir = os.path.join(config_dir(), "investigations")
+    os.makedirs(inv_dir, mode=0o700, exist_ok=True)
+
+    def inv_path(inv_id: str) -> str:
+        return os.path.join(inv_dir, f"{inv_id}.json")
+
+    def load_inv(inv_id: str) -> dict | None:
+        try:
+            with open(inv_path(inv_id), "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return None
+
+    def save_inv(inv_id: str, state: dict) -> None:
+        state["updated_at"] = datetime.now(timezone.utc).isoformat()
+        tmp = inv_path(inv_id) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+        os.replace(tmp, inv_path(inv_id))
+
+    # Determine investigation ID and whether we are continuing.
+    if continue_investigate:
+        if not investigation_id:
+            print(
+                "error: --investigation-id is required with --continue.",
+                file=sys.stderr,
+            )
+            return 1
+        prev = load_inv(investigation_id)
+        if prev is None:
+            print(
+                f"error: investigation {investigation_id} not found.",
+                file=sys.stderr,
+            )
+            return 1
+        objective = prev.get("objective", objective)
+        evidence = prev.get("evidence", [])
+        iteration = prev.get("iteration", 0)
+        managed_project_id = prev.get("managed_project_id")
+        root = prev.get("root", "")
+        collected_ids = {
+            str(e["id"]) for e in evidence if e.get("status") == "success"
+        }
+        all_ids = {str(e["id"]) for e in evidence}
+        # Add follow-up as new evidence context.
+        if follow_up:
+            follow_id = str(len(evidence) + 1)
+            evidence.append(
+                {
+                    "id": follow_id,
+                    "action": "follow_up",
+                    "path": ".",
+                    "method": "user_follow_up",
+                    "excerpt": follow_up,
+                    "collected_at": datetime.now(timezone.utc).isoformat(),
+                    "truncated": False,
+                    "redacted": False,
+                    "status": "success",
+                }
+            )
+            collected_ids.add(follow_id)
+            all_ids.add(follow_id)
+    else:
+        # 1. Resolve project root from CWD.
+        cwd = os.path.realpath(os.getcwd())
+        root = _detect_project_root(cwd)
+        if root is None:
+            print(
+                f"error: no project detected at or above {cwd}.",
+                file=sys.stderr,
+            )
+            return 1
+
+        # 2. Validate scan-root confinement.
+        try:
+            resolved_root = execution.resolve_project_root(
+                registered_local_path=root, scan_roots=scan_roots
+            )
+        except execution.ExecutionError as exc:
+            print(
+                f"error: project root is not within configured scan roots: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
+        # 3. Discover project markers (metadata only).
+        project_entry = _project_entry(root)
+        if project_entry is None:
+            print(
+                f"error: {root} is not a recognized project.",
+                file=sys.stderr,
+            )
+            return 1
+
+        # 4. Find matching owner-authorized managed project.
+        try:
+            device_projects = api_list_projects(api_url, device_uuid, secret)
+        except ApiError as exc:
+            print(f"error: cannot list device projects: {exc}", file=sys.stderr)
+            return 1
+
+        authorized_project = None
+        for project in device_projects:
+            if project.get("status") == "authorized":
+                project_local = str(project.get("local_path") or "")
+                if project_local == root or project_local == resolved_root:
+                    authorized_project = project
+                    break
+
+        if authorized_project is None:
+            print(
+                "error: no owner-authorized managed project matches this "
+                "local project. Run `devactive projects authorize <id>`.",
+                file=sys.stderr,
+            )
+            return 1
+
+        managed_project_id = int(authorized_project["id"])
+
+        # 5. Collect initial evidence.
+        evidence = collect_initial_evidence(root)
+        collected_ids = {
+            str(e["id"]) for e in evidence if e.get("status") == "success"
+        }
+        all_ids = {str(e["id"]) for e in evidence}
+        iteration = 0
+
+    # Generate investigation ID if not continuing.
+    if not investigation_id:
+        investigation_id = (
+            f"inv-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
         )
-        return 1
-
-    # 2. Validate scan-root confinement.
-    try:
-        resolved_root = execution.resolve_project_root(
-            registered_local_path=root, scan_roots=scan_roots
-        )
-    except execution.ExecutionError as exc:
-        print(
-            f"error: project root is not within configured scan roots: {exc}",
-            file=sys.stderr,
-        )
-        return 1
-
-    # 3. Discover project markers (metadata only).
-    project_entry = _project_entry(root)
-    if project_entry is None:
-        print(
-            f"error: {root} is not a recognized project.",
-            file=sys.stderr,
-        )
-        return 1
-
-    # 4. Find matching owner-authorized managed project.
-    try:
-        device_projects = api_list_projects(api_url, device_uuid, secret)
-    except ApiError as exc:
-        print(f"error: cannot list device projects: {exc}", file=sys.stderr)
-        return 1
-
-    authorized_project = None
-    for project in device_projects:
-        if project.get("status") == "authorized":
-            project_local = str(project.get("local_path") or "")
-            if project_local == root or project_local == resolved_root:
-                authorized_project = project
-                break
-
-    if authorized_project is None:
-        print(
-            "error: no owner-authorized managed project matches this "
-            "local project. Run `devactive projects authorize <id>`.",
-            file=sys.stderr,
-        )
-        return 1
-
-    managed_project_id = int(authorized_project["id"])
-
-    # 5. Collect initial evidence.
-    evidence = collect_initial_evidence(root)
-    collected_ids = {str(e["id"]) for e in evidence if e.get("status") == "success"}
-    all_ids = {str(e["id"]) for e in evidence}
 
     # 6. Iterative reasoning loop with backend.
-    iteration = 0
     findings = []
     status = "collecting"
     remaining_budget = 120.0  # BUNDLE_TIMEOUT_S
@@ -1344,7 +1452,7 @@ def cmd_investigate(objective: str) -> int:
             permitted, reason = validate_inspection_request(
                 inspection,
                 collected_ids,
-                resolved_root,
+                root,
                 scan_roots,
                 remaining_budget,
             )
@@ -1367,7 +1475,7 @@ def cmd_investigate(objective: str) -> int:
                 all_ids.add(str(len(evidence)))
                 continue
 
-            ev, err = execute_inspection_request(inspection, resolved_root)
+            ev, err = execute_inspection_request(inspection, root)
             new_id = str(len(evidence) + 1)
             if ev is not None:
                 ev["id"] = new_id
@@ -1401,9 +1509,66 @@ def cmd_investigate(objective: str) -> int:
     if status in ("collecting", "continue"):
         status = "insufficient"
 
+    # Save investigation state.
+    save_inv(
+        investigation_id,
+        {
+            "investigation_id": investigation_id,
+            "objective": objective,
+            "evidence": evidence,
+            "findings": findings,
+            "iteration": iteration,
+            "status": status,
+            "managed_project_id": managed_project_id,
+            "root": root,
+            "device_uuid": device_uuid,
+        },
+    )
+
+    # Persist investigation results to the backend so Agent Console
+    # can see CLI investigation results (cross-interface continuity).
+    if task_id:
+        device = config.get("device") or {}
+        token = device.get("token")
+        if token:
+            try:
+                from devactive.api import _request as api_request
+                api_request(
+                    "POST",
+                    f"{api_url}/agent-tasks/{task_id}/investigate",
+                    body={
+                        "investigation_results": {
+                            "investigation_id": investigation_id,
+                            "objective": objective,
+                            "evidence": evidence,
+                            "findings": findings,
+                            "iteration": iteration,
+                            "status": status,
+                            "managed_project_id": managed_project_id,
+                            "root": root,
+                            "device_uuid": device_uuid,
+                        }
+                    },
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            except Exception as exc:
+                print(
+                    f"warning: could not persist investigation to "
+                    f"backend: {exc}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                "warning: no auth token available; investigation "
+                "results not persisted to backend. Run `devactive "
+                "login` to enable cross-interface continuity.",
+                file=sys.stderr,
+            )
+
     # 7. Display results.
     print(f"Investigation: {objective}")
     print(f"Project: {root}")
+    print(f"Investigation ID: {investigation_id}")
     print(f"Status: {status}")
     print()
 
@@ -3993,6 +4158,28 @@ def cmd_tasks_repair_propose(args) -> int:
                 "replace": "="}.get(op, "?")
         print(f"  {mark} {op}: {entry.get('path')}")
     print(f"  run: devactive tasks apply {delivery_id}")
+
+    # Persist proposal to backend for Agent Console visibility
+    # (cross-interface continuity).
+    device = config.get("device") or {}
+    token = device.get("token")
+    if token:
+        experience_id = item.get("experience_id")
+        if experience_id:
+            try:
+                from devactive.api import _request as api_request
+                api_request(
+                    "POST",
+                    f"{api_url}/agent-tasks/{experience_id}/propose",
+                    body={"proposal": proposal},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            except Exception as exc:
+                print(
+                    f"warning: could not persist proposal to backend: "
+                    f"{exc}",
+                    file=sys.stderr,
+                )
     return 0
 
 
@@ -4923,7 +5110,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.parse_args(["tasks", "--help"])
         return 2
     if args.command == "investigate":
-        return cmd_investigate(args.objective)
+        return cmd_investigate(
+            args.objective,
+            continue_investigate=args.continue_,
+            investigation_id=args.investigation_id,
+            follow_up=args.follow_up,
+            task_id=args.task_id,
+        )
     if args.command == "source-of-truth":
         if args.source_of_truth_command == "discover":
             return cmd_source_of_truth_discover(

@@ -240,6 +240,15 @@ class Conversation(Base):
         index=True,
     )
 
+    # Optional link to an engineering experience (task/investigation).
+    # When set, this conversation is project-aware: messages are scoped
+    # to the linked task's project, investigation, and proposal lifecycle.
+    experience_id: Mapped[int | None] = mapped_column(
+        ForeignKey("engineering_experiences.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -265,6 +274,15 @@ class Message(Base):
     conversation_id: Mapped[int] = mapped_column(
         ForeignKey("conversations.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
+    )
+
+    # Optional link to the engineering experience (task/investigation)
+    # this message is scoped to. When set, the message is part of a
+    # project-aware conversational engineering workflow.
+    experience_id: Mapped[int | None] = mapped_column(
+        ForeignKey("engineering_experiences.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
 

@@ -10,6 +10,7 @@ authorization, and it never writes approvals, policy, or thresholds.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -21,12 +22,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.lifecycle.execution import run_supervised
 from app.core.config import settings
 from app.database.models import (
+    CorrectionRun,
     Device,
     EngineeringExperience,
     ExperienceAttempt,
+    HumanReview,
     ManagedProject,
     WorkMemo,
 )
+from app.devices.proposals import repair_plan_to_proposal
 from app.devices.service import DEVICE_ACTIVE, PROJECT_AUTHORIZED
 from app.verification.projects import resolve_authorized_root
 from app.verification.runner import evaluate_check, redact_secrets
@@ -328,6 +332,7 @@ class LifecycleController:
         db: AsyncSession,
         *,
         experience: EngineeringExperience,
+        investigation_results: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Task-oriented project investigation, persisted on the task.
 
@@ -335,13 +340,36 @@ class LifecycleController:
         InvestigationEngine strategies. Engine failures are
         recorded, never raised: a failed investigation is a fact,
         not a crash.
+
+        For device-mode tasks, accepted investigation results from the
+        connected CLI are stored on the experience. When no results are
+        supplied, previously stored CLI results are returned so the
+        Agent Console and Terminal share the same investigation state.
         """
         from pathlib import Path
 
         from app.ai.investigation.engine import InvestigationEngine
 
         if _device_mode(experience):
-            investigation = experience.investigation or {}
+            # If the CLI supplied investigation results, persist them.
+            if investigation_results is not None:
+                experience.investigation = investigation_results
+                experience.investigation_summary = (
+                    f"Local project {experience.project_root}: "
+                    f"{len(investigation_results.get('evidence', []))} "
+                    f"evidence item(s), {len(investigation_results.get('findings', []))} "
+                    f"finding(s), status={investigation_results.get('status', 'unknown')}."
+                )
+                await db.commit()
+                await db.refresh(experience)
+                return investigation_results
+
+            # Otherwise, return any previously stored CLI results so the
+            # Agent Console and Terminal share the same investigation
+            # state instead of an empty bundle.
+            stored = experience.investigation or {}
+            if stored.get("evidence") or stored.get("findings"):
+                return stored
             bundle = {
                 "project_root": experience.project_root,
                 "entries": [],
@@ -457,30 +485,35 @@ class LifecycleController:
         from app.ai.planning.planner import EngineeringPlanner
 
         if _device_mode(experience):
-            plan = {
-                "objective": (
-                    objective or experience.title or "Complete the task"
-                ),
-                "plan": {
-                    "steps": [
-                        {
-                            "order": 1,
-                            "action": "inspect_source",
-                            "target": None,
-                            "description": "Inspect project sources on the connected device.",
-                            "reason": (
-                                "Local project files are only accessible "
-                                "on the connected device."
-                            ),
-                        }
-                    ]
-                },
-            }
-            experience.plan = plan
-            experience.proposed_solution = experience.title
+            investigation = experience.investigation or {}
+            findings = investigation.get("findings", []) or []
+            evidence = investigation.get("evidence", []) or []
+            status = investigation.get("status", "unknown")
+
+            # Use the existing EngineeringPlanner.plan_repair() to build
+            # an evidence-grounded repair plan from confirmed findings.
+            # Device mode cannot read local files directly (project_root
+            # is an opaque client-reported label), so proposed_content is
+            # left as None -- the CLI generates actual content when it
+            # converts the plan to a proposal via repair_plan_to_proposal().
+            planner = EngineeringPlanner(root=experience.project_root or "")
+            plan = planner.plan_repair(
+                investigation_findings=findings,
+                objective=objective or experience.title or "Complete the task",
+            )
+
+            plan_dict = plan.to_dict()
+            plan_dict["investigation_status"] = status
+            plan_dict["evidence_count"] = len(evidence)
+            plan_dict["finding_count"] = len(findings)
+            experience.plan = plan_dict
+            experience.proposed_solution = (
+                plan_dict.get("plan", {}).get("objective")
+                or experience.title
+            )
             await db.commit()
             await db.refresh(experience)
-            return plan
+            return plan_dict
         root = resolve_authorized_root(
             experience.project_root or "",
             allowlist=settings.verification_project_roots,
@@ -529,6 +562,163 @@ class LifecycleController:
         await db.commit()
         await db.refresh(experience)
         return bundle
+
+    async def propose(
+        self,
+        db: AsyncSession,
+        *,
+        experience: EngineeringExperience,
+        requester_id: int,
+        proposal: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Generate a repair proposal from the task's investigation
+        and plan, then submit it for human review.
+
+        Reads the original file contents from the authorized project
+        root (backend mode only) to bind source hashes to the proposal.
+        No files are modified; this only creates the review record.
+
+        In device mode, the connected CLI supplies the proposal payload
+        (operations, source hashes, proposed hashes) which is validated
+        and bound to the review via canonical digests.
+        """
+        from app.ai.lifecycle.review_proposal import (
+            proposal_review_service as _proposal_review_service,
+        )
+
+        if _device_mode(experience):
+            if proposal is None:
+                raise LifecycleError(
+                    "Device-mode proposal generation requires a "
+                    "proposal payload from the connected CLI. Use "
+                    "`devactive tasks propose` and submit the result."
+                )
+            result = await _proposal_review_service.submit_proposal_for_review(
+                db,
+                experience=experience,
+                requester_id=requester_id,
+                proposal=proposal,
+            )
+            return {
+                "review_id": result["review_id"],
+                "status": result["status"],
+                "plan_digest": result["plan_digest"],
+                "proposal_digest": result["proposal_digest"],
+                "source_state_fingerprint": result[
+                    "source_state_fingerprint"
+                ],
+            }
+
+        investigation = experience.investigation or {}
+        plan = experience.plan or {}
+        if not plan:
+            raise LifecycleError(
+                "No repair plan exists for this task. Run planning first."
+            )
+
+        plan_inner = plan.get("plan", {})
+        steps = plan_inner.get("steps", [])
+        if not steps:
+            raise LifecycleError(
+                "The repair plan has no steps to propose."
+            )
+
+        root = resolve_authorized_root(
+            experience.project_root or "",
+            allowlist=settings.verification_project_roots,
+        )
+
+        operations: list[dict[str, Any]] = []
+        source_hashes: dict[str, str] = {}
+        proposed_hashes: dict[str, str] = {}
+
+        for step in steps:
+            modification_type = step.get("modification_type")
+            if modification_type == "none":
+                continue
+            target = step.get("target") or step.get("path", "")
+            if not target:
+                continue
+
+            if modification_type == "replace":
+                op = "replace"
+            elif modification_type == "write":
+                op = "write" if step.get("source_content_hash") else "create"
+            elif modification_type == "delete":
+                op = "delete"
+            else:
+                continue
+
+            proposed_content = step.get("proposed_content", "")
+            source_hash = step.get("source_content_hash", "")
+            proposed_hash = (
+                step.get("proposed_content_hash")
+                or hashlib.sha256(proposed_content.encode("utf-8")).hexdigest()
+            )
+
+            # Read original content from disk for source-hash binding.
+            original_content = ""
+            target_path = os.path.join(root, target)
+            if os.path.isfile(target_path):
+                try:
+                    with open(target_path, "r", encoding="utf-8") as fh:
+                        original_content = fh.read()
+                except OSError:
+                    original_content = ""
+                if not source_hash:
+                    source_hash = hashlib.sha256(
+                        original_content.encode("utf-8")
+                    ).hexdigest()
+
+            operations.append(
+                {
+                    "order": step.get("order", len(operations)),
+                    "op": op,
+                    "target": target,
+                    "source_hash": source_hash,
+                    "proposed_hash": proposed_hash,
+                    "proposed_content": proposed_content,
+                    "original_content": original_content,
+                }
+            )
+            if source_hash:
+                source_hashes[target] = source_hash
+            proposed_hashes[target] = proposed_hash
+
+        if not operations:
+            raise LifecycleError(
+                "The repair plan has no applicable modification steps."
+            )
+
+        proposal = {
+            "operations": operations,
+            "source_hashes": source_hashes,
+            "proposed_hashes": proposed_hashes,
+            "verification_criteria_snapshot": investigation.get(
+                "verification_criteria_snapshot"
+            ),
+        }
+
+        from app.ai.lifecycle.review_proposal import (
+            proposal_review_service as _proposal_review_service,
+        )
+
+        result = await _proposal_review_service.submit_proposal_for_review(
+            db,
+            experience=experience,
+            requester_id=requester_id,
+            proposal=proposal,
+        )
+
+        return {
+            "review_id": result["review_id"],
+            "status": result["status"],
+            "plan_digest": result["plan_digest"],
+            "proposal_digest": result["proposal_digest"],
+            "source_state_fingerprint": result[
+                "source_state_fingerprint"
+            ],
+        }
 
     @staticmethod
     def _requirement_descriptions(

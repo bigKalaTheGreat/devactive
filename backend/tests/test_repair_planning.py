@@ -20,12 +20,25 @@ Covers:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
+import uuid
+
+from app.ai.lifecycle.controller import lifecycle_controller
 from app.ai.planning.models import EngineeringPlan, PlanStep
 from app.ai.planning.planner import (
     EngineeringPlanner,
     RepairPlanValidator,
     RepairPlanValidationError,
 )
+from app.database.connection import AsyncSessionLocal
+from app.database.models import (
+    Device,
+    EngineeringExperience,
+    ManagedProject,
+    User,
+)
+from app.security.password import hash_password
 
 # -------------------------------------------------------------------
 # Helpers
@@ -509,3 +522,303 @@ def test_repair_plan_validation_error_is_value_error():
     """RepairPlanValidationError is a ValueError for consistent error
     handling."""
     assert issubclass(RepairPlanValidationError, ValueError)
+
+
+# -------------------------------------------------------------------
+# Device-mode build_plan() integration tests
+# -------------------------------------------------------------------
+
+
+async def _create_test_user(db: AsyncSessionLocal, email: str | None = None) -> User:
+    """Create a test user in the database."""
+    email = email or f"rp_{uuid.uuid4().hex[:8]}@test.com"
+    user = User(
+        email=email,
+        username=f"rp_{uuid.uuid4().hex[:6]}",
+        password_hash=hash_password("TestPass123!"),
+        email_verified=True,
+        email_verified_at=datetime.now(timezone.utc),
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+async def _create_device_and_project(
+    db: AsyncSessionLocal, user: User
+) -> tuple[Device, ManagedProject]:
+    """Create a registered device and an authorized managed project."""
+    device = Device(
+        user_id=user.id,
+        device_uuid=f"dev-{uuid.uuid4().hex[:12]}",
+        platform="linux",
+        hostname_label="test-device",
+        credential_hash=hashlib.sha256(
+            f"secret-{uuid.uuid4().hex}".encode()
+        ).hexdigest(),
+        credential_version=1,
+        status="active",
+    )
+    db.add(device)
+    await db.flush()
+
+    project = ManagedProject(
+        user_id=user.id,
+        device_id=device.id,
+        name="calc-project",
+        local_path="/tmp/project",
+        technologies=["python"],
+        markers=[],
+        status="authorized",
+    )
+    db.add(project)
+    await db.commit()
+    await db.refresh(device)
+    await db.refresh(project)
+    return device, project
+
+
+async def _create_device_experience(
+    db: AsyncSessionLocal, user: User, project: ManagedProject,
+    findings: list[dict],
+) -> EngineeringExperience:
+    """Create an EngineeringExperience in device mode with investigation findings."""
+    experience = EngineeringExperience(
+        user_id=user.id,
+        task_type="agent_console",
+        title="Fix calculator bug",
+        description="Fix the calculator add operation.",
+        project_root="/tmp/project",
+        status="attempted",
+        evidence={
+            "execution_mode": "device",
+            "managed_project_id": project.id,
+        },
+        investigation={
+            "findings": findings,
+            "evidence": [],
+            "status": "sufficient",
+        },
+    )
+    db.add(experience)
+    await db.commit()
+    await db.refresh(experience)
+    return experience
+
+
+# -------------------------------------------------------------------
+# Device-mode build_plan() integration tests
+# -------------------------------------------------------------------
+
+
+async def test_build_plan_device_mode_produces_repair_steps_from_confirmed_findings():
+    """Device-mode build_plan() produces modification steps from
+    CONFIRMED_BUG findings using EngineeringPlanner.plan_repair()."""
+    async with AsyncSessionLocal() as db:
+        user = await _create_test_user(db)
+        device, project = await _create_device_and_project(db, user)
+        findings = [
+            _confirmed_finding("src/main.py", "Null pointer dereference.", ["ev-1"]),
+            _confirmed_finding("src/utils.py", "Off-by-one error.", ["ev-2"]),
+        ]
+        experience = await _create_device_experience(db, user, project, findings)
+
+        plan = await lifecycle_controller.build_plan(
+            db, experience=experience, objective="Fix confirmed bugs"
+        )
+
+        assert isinstance(plan, dict)
+        assert plan["investigation_status"] == "sufficient"
+        assert plan["evidence_count"] == 0
+        assert plan["finding_count"] == 2
+
+        steps = plan["steps"]
+        assert len(steps) == 2
+
+        targets = {s["target"] for s in steps}
+        assert targets == {"src/main.py", "src/utils.py"}
+
+        # All steps are modification steps (write/replace), not inspection-only
+        assert all(s["modification_type"] in ("write", "replace") for s in steps)
+
+        # Evidence and root cause are preserved
+        step_by_target = {s["target"]: s for s in steps}
+        assert step_by_target["src/main.py"]["evidence"] == ["ev-1"]
+        assert step_by_target["src/main.py"]["root_cause"] == "Null pointer dereference."
+        assert step_by_target["src/utils.py"]["evidence"] == ["ev-2"]
+        assert step_by_target["src/utils.py"]["root_cause"] == "Off-by-one error."
+
+        # Proposed content is None (CLI generates actual content)
+        assert all(s["proposed_content"] is None for s in steps)
+
+        # plan_id and step_fingerprint are set
+        assert all(s["plan_id"] for s in steps)
+        assert all(s["step_fingerprint"] for s in steps)
+
+
+async def test_build_plan_device_mode_excludes_unconfirmed_findings():
+    """Device-mode build_plan() excludes non-CONFIRMED_BUG findings."""
+    async with AsyncSessionLocal() as db:
+        user = await _create_test_user(db)
+        device, project = await _create_device_and_project(db, user)
+        findings = [
+            _unconfirmed_finding("src/main.py", "Possible issue.", ["ev-1"]),
+            _finding(
+                "ARCHITECTURAL_RISK", "src/utils.py", "Design concern.", ["ev-2"]
+            ),
+        ]
+        experience = await _create_device_experience(db, user, project, findings)
+
+        plan = await lifecycle_controller.build_plan(
+            db, experience=experience, objective="Fix bugs"
+        )
+
+        assert plan["investigation_status"] == "sufficient"
+        assert plan["evidence_count"] == 0
+        assert plan["finding_count"] == 2
+        assert len(plan["steps"]) == 0
+
+
+async def test_build_plan_device_mode_empty_findings():
+    """Device-mode build_plan() with no findings produces an empty plan."""
+    async with AsyncSessionLocal() as db:
+        user = await _create_test_user(db)
+        device, project = await _create_device_and_project(db, user)
+        experience = await _create_device_experience(db, user, project, [])
+
+        plan = await lifecycle_controller.build_plan(
+            db, experience=experience, objective="Fix bugs"
+        )
+
+        assert plan["investigation_status"] == "sufficient"
+        assert plan["evidence_count"] == 0
+        assert plan["finding_count"] == 0
+        assert len(plan["steps"]) == 0
+
+
+async def test_build_plan_device_plan_compatible_with_repair_plan_to_proposal():
+    """Device-mode build_plan() output is compatible with
+    repair_plan_to_proposal()."""
+    from app.ai.planning.planner import EngineeringPlanner
+    from app.devices.proposals import repair_plan_to_proposal
+
+    async with AsyncSessionLocal() as db:
+        user = await _create_test_user(db)
+        device, project = await _create_device_and_project(db, user)
+        findings = [
+            _confirmed_finding("src/main.py", "Null pointer dereference.", ["ev-1"]),
+        ]
+        experience = await _create_device_experience(db, user, project, findings)
+
+        plan = await lifecycle_controller.build_plan(
+            db, experience=experience, objective="Fix confirmed bugs"
+        )
+
+        # Reconstruct an EngineeringPlan from the plan dict
+        plan_obj = EngineeringPlan(
+            project_root=plan["project_root"],
+            objective=plan["objective"],
+            priority=plan["priority"],
+            plan_id=plan["plan_id"],
+            steps=[
+                PlanStep(
+                    order=s["order"],
+                    action=s["action"],
+                    target=s["target"],
+                    reason=s["reason"],
+                    priority=s["priority"],
+                    evidence=s["evidence"],
+                    modification_type=s["modification_type"],
+                    proposed_content="print('fixed')",  # Simulate content generation
+                    root_cause=s["root_cause"],
+                    verification_requirements=s["verification_requirements"],
+                    risks=s["risks"],
+                    dependencies=s["dependencies"],
+                    plan_id=s["plan_id"],
+                    # step_fingerprint omitted: would be recomputed by
+                    # RepairContentGenerator.generate_content()
+                    source_content=s["source_content"],
+                    source_content_hash=s["source_content_hash"]
+                    or hashlib.sha256(b"").hexdigest(),  # Simulate source hash
+                )
+                for s in plan["steps"]
+            ],
+        )
+
+        # repair_plan_to_proposal should accept this plan without validation errors
+        proposal = repair_plan_to_proposal(
+            plan_obj,
+            investigation_findings=findings,
+            evidence_items=[
+                {
+                    "id": "ev-1",
+                    "action": "inspect_source",
+                    "path": "src/main.py",
+                    "excerpt": "def calculate(a, b, operation):\n    if operation == \"add\":\n        return a - b  # BUG\n    elif operation == \"subtract\":\n        return a - b\n",
+                    "collected_at": "2026-01-01T00:00:00Z",
+                    "status": "success",
+                    "truncated": False,
+                    "redacted": False,
+                }
+            ],
+        )
+
+        assert len(proposal["files"]) == 1
+        assert proposal["files"][0]["path"] == "src/main.py"
+        assert proposal["files"][0]["op"] == "write"
+        assert proposal["files"][0]["modification_type"] == "write"
+        assert proposal["files"][0]["root_cause"] == "Null pointer dereference."
+        assert proposal["files"][0]["evidence"] == ["ev-1"]
+        assert proposal["files"][0]["proposed_content"] == "print('fixed')"
+
+
+async def test_build_plan_device_mode_different_technologies():
+    """Device-mode build_plan() works with different technology contexts
+    without calculator-specific assumptions."""
+    async with AsyncSessionLocal() as db:
+        user = await _create_test_user(db)
+        device, project = await _create_device_and_project(db, user)
+
+        # Python project findings
+        python_findings = [
+            _confirmed_finding("src/main.py", "Null pointer.", ["ev-1"]),
+        ]
+        experience = await _create_device_experience(db, user, project, python_findings)
+        plan = await lifecycle_controller.build_plan(
+            db, experience=experience, objective="Fix Python bug"
+        )
+        assert len(plan["steps"]) == 1
+        assert plan["steps"][0]["target"] == "src/main.py"
+
+        # Node.js project findings
+        node_findings = [
+            _confirmed_finding("src/index.js", "Type coercion bug.", ["ev-2"]),
+        ]
+        experience2 = await _create_device_experience(db, user, project, node_findings)
+        plan2 = await lifecycle_controller.build_plan(
+            db, experience=experience2, objective="Fix JS bug"
+        )
+        assert len(plan2["steps"]) == 1
+        assert plan2["steps"][0]["target"] == "src/index.js"
+
+
+async def test_build_plan_device_mode_inspection_only_when_insufficient():
+    """Device-mode build_plan() preserves inspection-only behavior when
+    there are no confirmed findings but evidence exists."""
+    async with AsyncSessionLocal() as db:
+        user = await _create_test_user(db)
+        device, project = await _create_device_and_project(db, user)
+        findings = [
+            _finding(
+                "CONFIRMED_BUG", "src/main.py", "Confirmed bug.", []
+            ),  # No evidence_ids
+        ]
+        experience = await _create_device_experience(db, user, project, findings)
+
+        plan = await lifecycle_controller.build_plan(
+            db, experience=experience, objective="Fix bugs"
+        )
+
+        # CONFIRMED_BUG without evidence_ids is excluded by plan_repair()
+        assert len(plan["steps"]) == 0

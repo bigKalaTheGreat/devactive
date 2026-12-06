@@ -1,7 +1,6 @@
 from app.ai.orchestrator import orchestrator, Decision
 from app.ai.providers.base import AIProvider
 from app.ai.providers.gemini import GeminiProvider
-from app.ai.providers.local import LocalProvider
 from app.ai.providers.baseten import BasetenProvider
 from app.core.config import settings
 from app.rag.service import rag_service
@@ -47,14 +46,26 @@ class AIService:
         Priority:
             1. Explicit provider_name argument
             2. settings.ai_provider (reads AI_PROVIDER env var via pydantic)
-        Supported values: local | gemini | baseten
-        Default: local (Phase 0 — independent reasoning)
+        Supported values: baseten | gemini | local (dev only)
+        Default: baseten (production provider)
+
+        Ollama/local AI is not part of the current production provider
+        architecture and must not be selected as a production default or
+        used as an automatic fallback.
         """
         raw = provider_name if provider_name is not None else settings.ai_provider
-        provider = str(raw).strip().lower()
+        if not raw:
+            provider = "baseten"
+        else:
+            provider = str(raw).strip().lower()
 
         if provider in ("local", "ollama"):
-            return LocalProvider()
+            raise ValueError(
+                "Ollama/local AI is not supported in the current "
+                "production provider architecture. Use 'baseten' or "
+                "'gemini'. Set AI_PROVIDER environment variable to "
+                "select a supported provider."
+            )
 
         if provider == "gemini":
             return GeminiProvider()
@@ -64,7 +75,7 @@ class AIService:
 
         raise ValueError(
             f"Unsupported AI provider: '{raw}'. "
-            f"Supported values are: local, gemini, baseten. "
+            f"Supported values are: baseten, gemini. "
             f"Set AI_PROVIDER in .env or environment."
         )
 

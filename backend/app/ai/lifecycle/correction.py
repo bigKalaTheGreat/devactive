@@ -59,6 +59,38 @@ _UNRESOLVED = ("fail", "blocked", "needs_human_review", "incomplete")
 class CorrectionController:
     """One bounded correction cycle per call."""
 
+    @staticmethod
+    async def _next_attempt_number(
+        db: AsyncSession, experience_id: int, retries: int = 3
+    ) -> int:
+        from sqlalchemy.exc import IntegrityError
+
+        for _ in range(retries):
+            result = await db.execute(
+                select(func.max(ExperienceAttempt.attempt_number))
+                .where(
+                    ExperienceAttempt.experience_id == experience_id
+                )
+            )
+            current = result.scalar() or 0
+            probe = ExperienceAttempt(
+                experience_id=experience_id,
+                attempt_number=current + 1,
+                outcome="attempted",
+            )
+            db.add(probe)
+            try:
+                await db.flush()
+            except IntegrityError:
+                await db.rollback()
+                continue
+            await db.delete(probe)
+            await db.flush()
+            return current + 1
+        raise LifecycleError(
+            "Could not allocate an attempt number; please retry."
+        )
+
     async def reserve_device_attempt(
         self,
         db: AsyncSession,

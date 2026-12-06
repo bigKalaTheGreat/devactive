@@ -118,10 +118,11 @@ Frontend
 - Next.js.
 - React.
 - TypeScript.
-Local AI
-- Ollama.
-- Local language models.
-- Embedding models.
+AI Providers (Production)
+- Baseten.
+- Google Gemini.
+
+Ollama/local AI is not part of the current production provider architecture and must not be selected as a production default or used as an automatic fallback.
 Current Engineering Knowledge Infrastructure
 For the current hackathon and until the explicitly planned post-hackathon migration:
 - PostgreSQL remains the store for the existing engineering experiences and reusable engineering knowledge.
@@ -157,7 +158,7 @@ Current hackathon priorities
 - Prepare and validate the initial cloud deployment.
 - Avoid unrelated architectural migrations or destabilising changes.
 Engineering intelligence roadmap
-Phase 0: Activate and maintain local Ollama reasoning.
+Phase 0: Configure and validate Baseten and Google Gemini production providers.
 
 Phase 1: Persistent engineering knowledge. Preserve the existing PostgreSQL implementation during the hackathon. A migration of engineering knowledge to MongoDB Atlas is planned for after the hackathon (currently targeted for next week) and must not begin without a separate approved plan.
 

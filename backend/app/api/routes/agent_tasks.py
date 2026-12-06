@@ -159,13 +159,18 @@ async def get_agent_task_status(
 @router.post("/{task_id}/investigate", response_model=dict)
 async def investigate_task(
     task_id: int,
+    payload: dict | None = None,
     current_user: BaseUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_database),
 ):
     experience = await _owned_task(db, current_user.id, task_id)
     try:
         return await lifecycle_controller.investigate(
-            db, experience=experience
+            db,
+            experience=experience,
+            investigation_results=(payload or {}).get(
+                "investigation_results"
+            ),
         )
     except Exception as exc:
         raise _map_lifecycle_error(exc) from exc
@@ -184,6 +189,32 @@ async def plan_task(
             db,
             experience=experience,
             objective=(payload or {}).get("objective"),
+        )
+    except Exception as exc:
+        raise _map_lifecycle_error(exc) from exc
+
+
+@router.post("/{task_id}/propose", response_model=dict)
+async def propose_task_repair(
+    task_id: int,
+    payload: dict | None = None,
+    current_user: BaseUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_database),
+):
+    """Generate a repair proposal from the task's investigation and
+    plan, then submit it for human review.
+
+    In device mode, the request body may include a ``proposal`` dict
+    with operations, source hashes, and proposed hashes supplied by the
+    connected CLI.
+    """
+    experience = await _owned_task(db, current_user.id, task_id)
+    try:
+        return await lifecycle_controller.propose(
+            db,
+            experience=experience,
+            requester_id=current_user.id,
+            proposal=(payload or {}).get("proposal"),
         )
     except Exception as exc:
         raise _map_lifecycle_error(exc) from exc
